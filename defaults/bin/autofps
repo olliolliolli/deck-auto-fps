@@ -5,12 +5,11 @@
 #
 # 1) автоматично налаштовує графіку гри (самонавчання між запусками)
 # 2) вмикає невидимий лог MangoHud, з якого плагін бере FPS
-# 3) підключає фрейм-генерацію lsfg-vk з керованим плагіном профілем
+# 3) помічає генерацію кадрів MAKO (mako-run стоїть у параметрах запуску перед AutoFPS)
 #
 # Головне правило: гра має запуститися ЗА БУДЬ-ЯКИХ умов. Тому:
-#  - конфіг lsfg-vk перевіряється перед запуском (lsfg-vk-cli validate);
-#  - якщо гра впала в перші секунди, наступний запуск іде в безпечнішому режимі:
-#      full → nolsfg (без генерації кадрів) → safe (без MangoHud, lsfg і змін графіки);
+#  - якщо гра двічі поспіль впала в перші секунди, наступний запуск іде в безпечному режимі
+#    (safe: без MangoHud і без змін гри);
 #  - кожен крок пишеться в ~/.cache/autofps/wrapper.log.
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
@@ -41,7 +40,7 @@ log "команда: $(printf '%q ' "$@" | cut -c1-700)"
 # --- режим для цієї гри (понижується після падінь на старті)
 MODE_FILE="$CFG/mode_$APPID"
 MODE="$(cat "$MODE_FILE" 2>/dev/null)"
-case "$MODE" in full|nolsfg|safe) ;; *) MODE=full ;; esac
+case "$MODE" in nolsfg) MODE=full ;; full|safe) ;; *) MODE=full ;; esac   # nolsfg — з часів Lossless
 log "режим: $MODE"
 
 find "$CACHE/logs" -name '*.csv' -mtime +2 -delete 2>/dev/null
@@ -53,17 +52,12 @@ if [ "$MODE" != "safe" ] && [ -f "$DIR/profiles_db.py" ]; then
   timeout 8 python3 "$DIR/profiles_db.py" fetch "$APPID" >>"$LOG" 2>&1 || true
 fi
 
-# --- чи активна генерація кадрів окремого плагіна (Decky LSFG-VK / MAKO) — потрібно ще ДО
-#     підбору графіки: ціль графіки = ліміт ÷ множник саме цього запуску
+# --- чи активна генерація кадрів MAKO — потрібно ще ДО підбору графіки: ціль графіки =
+#     ліміт ÷ множник саме цього запуску. mako-run ставить ENABLE_MAKO=1, якщо шар увімкнено
+#     (MAKO_* є і з вимкненим рендерером)
 AUTOFPS_EXT_FG=0
 AUTOFPS_FG_TOOL=""
-if [ "$(cat "$CFG/fg_mode" 2>/dev/null)" = "external" ]; then
-  if [ -z "$DISABLE_LSFGVK" ] && { [ -n "$LSFGVK_PROFILE$LSFGVK_CONFIG$LSFG_PROCESS$LSFG_CONFIG" ] || [ "$ENABLE_LSFG" = "1" ]; }; then
-    AUTOFPS_EXT_FG=1; AUTOFPS_FG_TOOL=lsfg
-  fi
-  # mako-run: ENABLE_MAKO=1 — шар MAKO увімкнено (MAKO_* є і з вимкненим рендерером)
-  if [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ]; then AUTOFPS_EXT_FG=1; AUTOFPS_FG_TOOL=mako; fi
-fi
+if [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ]; then AUTOFPS_EXT_FG=1; AUTOFPS_FG_TOOL=mako; fi
 export AUTOFPS_EXT_FG AUTOFPS_FG_TOOL
 
 # --- автопідбір графіки (не в безпечному режимі: зміни конфігів теж можуть бути причиною)
@@ -181,74 +175,11 @@ if [ "$MODE" != "safe" ]; then
   fi
 fi
 
-# --- генерація кадрів: вирішується ПРИ ЗАПУСКУ (у lsfg-vk v2 множник 1 — невалідний,
-#     тож вимкнути генерацію посеред гри не можна, лише змінити множник)
-FG_MODE="$(cat "$CFG/fg_mode" 2>/dev/null)"; [ -n "$FG_MODE" ] || FG_MODE=auto
-FG_SAVED="$(cat "$CFG/fg_$APPID" 2>/dev/null)"
-LSFG_VER="$(cat "$CFG/lsfg_version" 2>/dev/null)"
-LSFG_CONF="$CFG/lsfg-vk.toml"
-WANT=0
-EXT_FG=0
-if [ "$FG_MODE" = "external" ]; then
-  # генерацією керує окремий плагін Decky LSFG-VK (його лаунчер стоїть у параметрах запуску) —
-  # AutoFPS нічого не вмикає й не вимикає, лише помічає, чи вона активна
-  EXT_FG="$AUTOFPS_EXT_FG"   # уже визначено вище (Decky LSFG-VK / MAKO)
-  log "генерація кадрів: окремий плагін (Decky LSFG-VK / MAKO), активна: $EXT_FG"
-fi
-if [ "$FG_MODE" = "external" ]; then
-  :
-elif [ "$OPTI_FG" = "1" ]; then
-  log "генерацію кадрів робить OptiScaler — lsfg-vk у цій грі не вмикаю"
-elif [ "$MODE" = "full" ] && [ "$FG_MODE" = "always" ]; then
-  # «Завжди» — явний вибір користувача: генерація навіть під час підбору графіки
-  # (плагін ділить FPS MangoHud на множник, тож замір лишається приблизно чесним)
-  case "$FG_SAVED" in 2|3|4) WANT="$FG_SAVED" ;; *) WANT=2 ;; esac
-elif [ "$MODE" = "full" ] && [ "$FG_MODE" != "off" ] && [ "$TUNING" != "1" ]; then
-  case "$FG_SAVED" in 2|3|4) WANT="$FG_SAVED" ;; esac
-fi
-[ "$TUNING" = "1" ] && [ "$FG_MODE" != "always" ] && [ "$FG_MODE" != "external" ] && log "графіка цієї гри ще підбирається — запуск без генерації кадрів (для чесного заміру; «Генерація: завжди» вмикає її й зараз)"
-
-FG_WANT="$WANT"
-USE_LSFG=0
-if [ "$WANT" -ge 2 ] && [ -f "$LSFG_CONF" ]; then
-  sed -i "s/^multiplier = .*/multiplier = $WANT/" "$LSFG_CONF" 2>/dev/null
-  if [ "$LSFG_VER" = "2" ]; then
-    CLI="$HOME/.local/bin/lsfg-vk-cli"
-    if [ -x "$CLI" ]; then
-      if OUT="$(timeout 10 "$CLI" validate --config "$LSFG_CONF" --print 2>&1)"; then
-        case "$OUT" in
-          *"The DLL file does not exist"*|*"DLL override: (none)"*)
-            log "DLL для lsfg-vk не знайдено — генерацію кадрів вимкнено: $(echo "$OUT" | tr '\n' ' ' | cut -c1-300)" ;;
-          *) USE_LSFG=1 ;;
-        esac
-      else
-        log "конфіг lsfg-vk не пройшов перевірку — генерацію кадрів вимкнено: $(echo "$OUT" | tr '\n' ' ' | cut -c1-400)"
-      fi
-    else
-      log "lsfg-vk-cli не знайдено — генерацію кадрів не вмикаю"
-    fi
-  elif [ "$LSFG_VER" = "1" ]; then
-    USE_LSFG=1   # у v1 немає інструмента перевірки; від падіння страхує безпечний режим
-  else
-    log "lsfg-vk не знайдено — генерацію кадрів не вмикаю"
-  fi
-fi
-
-if [ "$FG_MODE" = "external" ]; then
-  :   # не чіпаємо змінні lsfg-vk окремого плагіна
-elif [ "$USE_LSFG" = 1 ] && [ "$LSFG_VER" = "2" ]; then
-  export LSFGVK_CONFIG="$LSFG_CONF"
-  export LSFGVK_PROFILE="autofps"
-elif [ "$USE_LSFG" = 1 ]; then
-  export LSFG_CONFIG="$LSFG_CONF"
-  export LSFG_PROCESS="autofps"
-  export ENABLE_LSFG=1
-else
-  # не даємо чужим налаштуванням lsfg-vk увімкнутись поверх наших
-  export DISABLE_LSFGVK=1
-  WANT=0
-fi
-log "mangohud=$USE_MANGO lsfg=$USE_LSFG (v${LSFG_VER:-?}, ×$WANT, режим FG: $FG_MODE)"
+# --- генерація кадрів — лише MAKO: AutoFPS нічого не вмикає, лише враховує множник; VRR і
+#     частотою екрана в цій грі керує MAKO
+EXT_FG="$AUTOFPS_EXT_FG"
+WANT=0; FG_WANT=0; USE_LSFG=0
+log "mangohud=$USE_MANGO, генерація кадрів MAKO: $EXT_FG"
 
 printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"lsfg":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_fg":%d,"opti_method":"%s","ext_fg":%d,"fg_tool":"%s"}\n' \
   "$APPID" "$$" "$(date +%s)" "$MODE" "$USE_MANGO" "$USE_LSFG" "$WANT" "$FG_WANT" "$OPTI_DLL" "${OPTI_FG:-0}" "$OPTI_METHOD" "$EXT_FG" "$AUTOFPS_FG_TOOL" >"$CACHE/current.json"
@@ -300,8 +231,6 @@ fi
 if [ "$DUR" -lt "$FAST_EXIT" ] && [ "${FAST_N:-0}" -ge 2 ]; then
   rm -f "$FAST_FILE" 2>/dev/null
   case "$MODE" in
-    full)   if [ "$USE_LSFG" = 1 ]; then NEXT=nolsfg; else NEXT=safe; fi ;;  # без lsfg «nolsfg» = те саме
-    nolsfg) NEXT=safe ;;
     *)      NEXT=safe ;;
   esac
   if [ "$NEXT" != "$MODE" ]; then

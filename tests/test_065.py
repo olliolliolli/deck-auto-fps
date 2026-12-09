@@ -53,20 +53,23 @@ class Audio(unittest.TestCase):
         self.assertFalse(audio.speakers_awake())
         audio.set_speakers_awake(True)
         with open(audio.rule_path(), encoding="utf-8") as f:
-            self.assertIn("session.suspend-timeout-seconds = 0", f.read())
+            rule = f.read()
+        self.assertIn("session.suspend-timeout-seconds = 0", rule)
+        self.assertIn('alsa.components = "~HDA:10ec.*"', rule)       # лише вбудована карта, не HDMI/USB
         audio.set_speakers_awake(False)
         self.assertFalse(os.path.exists(audio.rule_path()))
         self.assertEqual(self.calls, [["wireplumber"], ["wireplumber"]])
 
 
-@unittest.skipIf(sys.platform == "win32", "bash")
 class Wrapper(unittest.TestCase):
     def test_wrapper_reads_latency(self):
         script = os.path.join(ROOT, "defaults", "bin", "autofps")
         with open(script, encoding="utf-8") as f:
             text = f.read()
-        self.assertIn('case "$APPID" in 3489700) AUDIO_MS=60', text)
-        self.assertEqual(subprocess.run(["bash", "-n", script]).returncode, 0)
+        for appid, ms in audio.KNOWN.items():                  # список у обгортці = audio.KNOWN
+            self.assertIn(f"{appid}) AUDIO_MS={ms}", text)
+        if sys.platform != "win32":
+            self.assertEqual(subprocess.run(["bash", "-n", script]).returncode, 0)
 
 
 class Battery(unittest.TestCase):

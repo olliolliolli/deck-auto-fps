@@ -123,6 +123,15 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+def window_stats(vals):
+    """Одна метрика FPS для всіх рішень плагіна: середнє, 5-й/10-й перцентилі, медіана."""
+    v = [float(x) for x in vals if x is not None]
+    if not v:
+        return {"n": 0, "avg": 0.0, "p5": 0.0, "p10": 0.0, "p50": 0.0}
+    return {"n": len(v), "avg": sum(v) / len(v), "p5": percentile(v, 0.05),
+            "p10": percentile(v, 0.10), "p50": percentile(v, 0.5)}
+
+
 def percentile(values, p):
     if not values:
         return 0.0
@@ -242,27 +251,17 @@ def detect_device():
 
 
 def fg_multiplier_now(settings):
-    """Множник генерації кадрів, з яким запускається гра ЗАРАЗ (окремий плагін Decky LSFG-VK
-    або MAKO). Обгортка запуску передає AUTOFPS_EXT_FG=1, якщо їхній шар активний."""
+    """Множник генерації кадрів MAKO, з яким запускається гра ЗАРАЗ. Обгортка передає
+    AUTOFPS_EXT_FG=1, якщо шар MAKO активний (ENABLE_MAKO=1)."""
     if os.environ.get("AUTOFPS_EXT_FG") != "1":
         return 1
-    if (os.environ.get("AUTOFPS_FG_TOOL") or settings.get("fg_tool")) == "mako":
-        import mako
-        try:
-            import power
-            ac = power.on_ac()
-        except Exception:  # noqa: BLE001
-            ac = False
-        return mako.multiplier(ac, os.environ.get("SteamAppId") or os.environ.get("AUTOFPS_APPID"))
-    import re
-    text = read_text(os.path.join(HOME, ".config", "lsfg-vk", "conf.toml"))
-    cur = re.search(r'^\s*current_profile\s*=\s*"([^"]+)"', text, re.M)
-    for b in re.split(r"^\s*\[\[(?:game|profile)\]\]\s*$", text, flags=re.M)[1:]:
-        name = re.search(r'^\s*(?:exe|name)\s*=\s*"([^"]+)"', b, re.M)
-        mult = re.search(r"^\s*multiplier\s*=\s*(\d+)", b, re.M)
-        if mult and (not cur or (name and name.group(1) == cur.group(1))):
-            return max(1, int(mult.group(1)))
-    return 2
+    import mako
+    try:
+        import power
+        ac = power.on_ac()
+    except Exception:  # noqa: BLE001
+        ac = False
+    return mako.multiplier(ac, os.environ.get("SteamAppId") or os.environ.get("AUTOFPS_APPID"))
 
 
 def quality_target_why(settings, device):

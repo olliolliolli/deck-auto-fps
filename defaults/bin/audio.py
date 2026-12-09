@@ -19,7 +19,10 @@ RULE = """# AutoFPS: динаміки не засинають у тиші (кл�
 monitor.alsa.rules = [
   {
     matches = [
-      { node.name = "~alsa_output.*" }
+      {
+        node.name = "~alsa_output.pci-.*"
+        alsa.components = "~HDA:10ec.*"
+      }
     ]
     actions = {
       update-props = {
@@ -56,7 +59,7 @@ def effective(appid):
 
 
 def set_latency(appid, ms):
-    ms = int(ms)
+    ms = max(0, min(500, int(ms)))
     os.makedirs(_dir(), exist_ok=True)
     with open(os.path.join(_dir(), str(appid)), "w") as f:
         f.write(str(ms))
@@ -95,7 +98,7 @@ def set_speakers_awake(on):
 
 def restart_audio():
     """Звук спотворений / зник (напр. після сну): перезапуск PipeWire для користувача."""
-    _restart(["pipewire", "pipewire-pulse", "wireplumber"])
+    _restart(["pipewire", "pipewire-pulse", "wireplumber", "filter-chain"])
     return True
 
 

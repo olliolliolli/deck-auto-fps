@@ -34,9 +34,10 @@ type Settings = {
   mode: string;
   bat_mode?: string;
   ac_mode?: string;
-  fg_tool?: "lsfg" | "mako" | "none";
+  fg_tool?: "mako" | "none";
   auto_tdp?: "battery" | "always" | "off";
   autotune: boolean;
+  lavd_ab?: boolean;
   dock_auto?: boolean;
   dock_audio?: boolean;
   tv_max_height?: number;
@@ -55,7 +56,7 @@ type Tune = {
 };
 
 type Status = {
-  fg_launchers?: { lsfg?: string; mako?: string };
+  fg_launchers?: { mako?: string };
   device: { id: string; label: string; tiers: number[]; max_hz: number; quality_target: number; res: [number, number]; vrr?: boolean };
   settings: Settings;
   appid: string | null;
@@ -143,6 +144,7 @@ const audioState = callable<[appid?: number | null], { latency: number; known: b
 const setAudioLatency = callable<[appid: number, ms: number], { ok: boolean; error?: string }>("set_audio_latency");
 const setSpeakersAwake = callable<[on: boolean], { ok: boolean; on?: boolean; error?: string }>("set_speakers_awake");
 const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audio");
+const qamSeen = callable<[], boolean>("qam_seen");
 
 // MAKO має власний бекенд у Decky — його налаштування пишемо через його ж API (він сам перевіряє й
 // зберігає conf.toml, тож нічого не перезатирається)
@@ -250,7 +252,11 @@ function GameCard({ appid, running, enabled }: { appid: number | null; running: 
   return (
     <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
       {img ? (
-        <img src={img} style={{ width: "92px", height: "43px", objectFit: "cover", borderRadius: "6px" }} />
+        <img
+          src={img}
+          onError={(e) => ((e.target as HTMLImageElement).style.visibility = "hidden")}
+          style={{ width: "92px", height: "43px", objectFit: "cover", borderRadius: "6px", background: "#1a2233" }}
+        />
       ) : (
         <div style={{ width: "92px", height: "43px", borderRadius: "6px", background: "linear-gradient(135deg,#2b3a55,#1a2233)" }} />
       )}
@@ -597,6 +603,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
   const appid = running ?? sel;
   const [opts, reloadOpts] = useLaunchOptions(appid);
   const [busy, setBusy] = useState(false);
+  const [showSlider, setShowSlider] = useState(false);
   const [audio, setAudio] = useState<{ latency: number; known: boolean } | null>(null);
   useEffect(() => {
     setAudio(null);
@@ -663,14 +670,23 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       <ProfileCard st={st} />
 
       <Label>Ліміт FPS {ac ? "· від зарядки" : "· від батареї"}</Label>
-      <Pills options={fpsPills} value={mode} onPick={(m) => update(key, m)} />
+      <Pills
+        options={[...fpsPills, { id: "custom", label: fpsPills.some((p) => p.id === mode) ? "…" : mode }]}
+        value={fpsPills.some((p) => p.id === mode) ? mode : "custom"}
+        onPick={(m) => (m === "custom" ? setShowSlider(!showSlider) : update(key, m))}
+      />
+      {(showSlider || !fpsPills.some((p) => p.id === mode)) && (
+        <PanelSectionRow>
+          <FpsSlider label="Точний ліміт" value={mode} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(key, m)} />
+        </PanelSectionRow>
+      )}
 
       <Label>Графіка</Label>
       <PanelSectionRow>
         <DropdownItem
           rgOptions={[
-            { data: true, label: "Авто (оптимізовано)" },
-            { data: false, label: "Мої налаштування гри" },
+            { data: true, label: "Авто — підбір (усі ігри)" },
+            { data: false, label: "Не змінювати графіку (усі ігри)" },
           ]}
           selectedOption={!!s.autotune}
           onChange={(o: { data: boolean }) => update("autotune", o.data)}
@@ -689,12 +705,15 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           <Label>Звук у грі</Label>
           <PanelSectionRow>
             <DropdownItem
-              rgOptions={AUDIO_OPTS}
+              rgOptions={AUDIO_OPTS.some((o) => o.data === audio.latency) ? AUDIO_OPTS : [...AUDIO_OPTS, { data: audio.latency, label: `Буфер ${audio.latency} мс` }]}
               selectedOption={audio.latency}
               onChange={async (o: { data: number }) => {
                 const r = await setAudioLatency(appid, o.data);
                 if (r.ok) setAudio({ ...audio, latency: o.data });
-                toaster.toast({ title: "AutoFPS", body: o.data ? `Буфер звуку ${o.data} мс — з наступного запуску гри` : "Звук без змін" });
+                toaster.toast({
+                  title: "AutoFPS",
+                  body: !r.ok ? `Не вдалося: ${r.error}` : o.data ? `Буфер звуку ${o.data} мс — з наступного запуску гри` : "Звук без змін",
+                });
               }}
             />
           </PanelSectionRow>
@@ -707,7 +726,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
 
       {action && <BigButton onClick={action.run} disabled={busy}>{action.text}</BigButton>}
       <FooterNote text={footer} ok={!dlo} />
-      {!running && enabled && (
+      {enabled && (
         <DialogButton
           onClick={() => toggleAutofps(false)}
           disabled={busy}
@@ -963,7 +982,7 @@ function MakoTab() {
           </div>
           <div style={C.dim}>
             {notInstalled
-              ? "Генерація кадрів MAKO FG / Lossless для SteamOS"
+              ? "Генерація кадрів MAKO FG для SteamOS"
               : rendererOld
                 ? `Рендерер ${inst?.installed_engine_version ?? "?"} — потрібно ${inst?.expected_engine_version}`
                 : info?.update ? "Налаштування й профілі збережуться" : `Рендерер ${inst?.installed_engine_version ?? info?.renderer ?? "?"} · актуальна версія`}
@@ -1022,20 +1041,16 @@ function MakoTab() {
           <PanelSectionRow>
             <ToggleField label="Генерація кадрів" checked={!!cfg.frame_generation_enabled} onChange={(v: boolean) => set({ frame_generation_enabled: v })} />
           </PanelSectionRow>
-          <PanelSectionRow>
-            <DropdownItem
-              label="Модель"
-              description="Зміна — з наступного запуску гри"
-              rgOptions={[{ data: "mako-fg", label: "MAKO FG" }, { data: "lossless-scaling", label: "Lossless Scaling" }]}
-              selectedOption={cfg.frame_generation_model}
-              onChange={(o: { data: string }) => set({ frame_generation_model: o.data })}
-            />
-          </PanelSectionRow>
-          {cfg.frame_generation_model === "mako-fg" && (
+          {cfg.frame_generation_model !== "mako-fg" && (
             <PanelSectionRow>
-              <DropdownItem label="Режим MAKO FG" rgOptions={FG_MODES} selectedOption={cfg.mako_fg_mode} onChange={(o: { data: string }) => set({ mako_fg_mode: o.data })} />
+              <ButtonItem layout="below" description="Зараз у MAKO вибрано модель Lossless Scaling — AutoFPS працює лише з MAKO FG" onClick={() => set({ frame_generation_model: "mako-fg" })}>
+                Перейти на MAKO FG
+              </ButtonItem>
             </PanelSectionRow>
           )}
+          <PanelSectionRow>
+            <DropdownItem label="Режим MAKO FG" rgOptions={FG_MODES} selectedOption={cfg.mako_fg_mode} onChange={(o: { data: string }) => set({ mako_fg_mode: o.data })} />
+          </PanelSectionRow>
           <PanelSectionRow>
             <ToggleField label="Адаптивний множник" description="Генерує стільки кадрів, скільки треба до цілі" checked={!!cfg.adaptive} onChange={(v: boolean) => set({ adaptive: v })} />
           </PanelSectionRow>
@@ -1065,7 +1080,10 @@ function MakoTab() {
           <PanelSectionRow>
             <ToggleField label="Оверлей MAKO" checked={!!cfg.overlay} onChange={(v: boolean) => set({ overlay: v })} />
           </PanelSectionRow>
-          <Note>Ліміт справжніх кадрів ставить AutoFPS (вкладка «Гра»), тому «base FPS cap» MAKO не потрібен.</Note>
+          <Note>
+            У іграх з MAKO VRR і частотою екрана керує MAKO; AutoFPS лише тримає ліміт справжніх кадрів гри (тому «base FPS cap» у MAKO
+            лиши 0). Без MAKO усім керує AutoFPS.
+          </Note>
         </PanelSection>
       )}
       {err && !notInstalled && <Note>{err}</Note>}
@@ -1170,7 +1188,7 @@ function SoundSection() {
         <PanelSectionRow>
           <ToggleField
             label="Динаміки без клацань"
-            description="Динаміки не «засинають» у тиші — без клацання на початку звуку. Трохи більше споживання"
+            description="Лише динаміки/навушники консолі: не «засинають» у тиші — без клацання на початку звуку. Трохи більше споживання"
             checked={awake}
             disabled={busy}
             onChange={async (v: boolean) => {
@@ -1228,6 +1246,14 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             checked={(s.auto_tdp ?? "off") !== "off"}
             disabled={!st.power?.tdp_available}
             onChange={(v: boolean) => update("auto_tdp", v ? "battery" : "off")}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Планувальник LAVD (експеримент)"
+            description="Кожна гра по 2 сесії (≥5 хв) з LAVD і без — далі лишається кращий: рівніші просідання FPS або менше ват. Після гри планувальник повертається як був"
+            checked={!!s.lavd_ab}
+            onChange={(v: boolean) => update("lavd_ab", v)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
@@ -1386,6 +1412,19 @@ export default definePlugin(() => {
   const onToast = (title: string, body: string) => toaster.toast({ title, body });
   addEventListener<[string, string]>("autofps_toast", onToast);
 
+  // Кнопки Steam / «…» (меню Steam): наступна зміна ліміту FPS — вибір гравця, а не Steam
+  let keyReg: any = null;
+  let keyT = 0;
+  try {
+    keyReg = SteamClient.System.UI.RegisterForSystemKeyEvents?.(() => {
+      if (Date.now() - keyT < 3000) return;
+      keyT = Date.now();
+      qamSeen().catch(() => false);
+    });
+  } catch {
+    /* старий Steam без цієї події */
+  }
+
   // Гра запущена без AutoFPS — підказуємо один раз за запуск
   const warned = new Set<number>();
   let seenSince: Record<number, number> = {};
@@ -1467,7 +1506,7 @@ export default definePlugin(() => {
   return {
     name: "AutoFPS",
     titleView: (
-      <div className={staticClasses.Title} style={{ display: "flex", alignItems: "center", gap: "10px", width: "100%", paddingTop: 0 }}>
+      <div className={staticClasses.Title} style={{ display: "flex", alignItems: "center", gap: "10px", flex: 1, minWidth: 0, paddingTop: 0 }}>
         <div
           style={{
             width: "30px",
@@ -1497,6 +1536,11 @@ export default definePlugin(() => {
       removeEventListener("autofps_toast", onToast);
       window.clearInterval(watch);
       removeEventListener("autofps_display", onDisplay);
+      try {
+        keyReg?.unregister?.();
+      } catch {
+        /* уже знято */
+      }
     },
   };
 });

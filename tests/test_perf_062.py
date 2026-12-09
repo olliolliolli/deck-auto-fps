@@ -144,11 +144,13 @@ class Review062(unittest.TestCase):
         self.p.game_started = time.time() - 120
         self.p.resume_t = 0
         self.p._apply()
-        self.atom = {"GAMESCOPE_FPS_LIMIT": 40}                     # гравець у швидкому меню Steam
-        self.assertEqual(self.n_after(), 0)                         # перша перевірка — ще не певні
+        self.atom = {"GAMESCOPE_FPS_LIMIT": 40}                     # змінив Steam сам (меню не відкривали)
+        self.assertGreater(self.n_after(), 0)                       # — повертаємо свій
         self.assertIsNone(getattr(self.p, "limit_user", None))
-        self.assertEqual(self.n_after(), 0)                         # друга з тим самим значенням — гравець
-        self.assertEqual(self.p.limit_user, 40)
+        self.p.qam_t = time.time()                                  # гравець натискав кнопки Steam
+        self.atom = {"GAMESCOPE_FPS_LIMIT": 45}
+        self.assertEqual(self.n_after(), 0)
+        self.assertEqual(self.p.limit_user, 45)
         self.assertEqual(self.n_after(), 0)                         # і далі не перебиваємо
 
     def test_power_user_sticky(self):
