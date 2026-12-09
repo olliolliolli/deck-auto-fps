@@ -933,9 +933,12 @@ class Plugin:
 
         def job():
             cur = sch.get()
-            if cur and cur != want and sch.set(want):
-                decky.logger.info(f"планувальник CPU: {cur} → {want} (експеримент LAVD)")
-                self._on_loop(lambda: setattr(self, "sched_set", (want, cur)))
+            if cur and cur != want:
+                # спершу — запис «як було» на диск (якщо плагін упаде, при старті повернемо)
+                self._on_loop(lambda: self._remember_orig("sched", cur))
+                if sch.set(want):
+                    decky.logger.info(f"планувальник CPU: {cur} → {want} (експеримент LAVD)")
+                    self._on_loop(lambda: setattr(self, "sched_set", (want, cur)))
         self._run_io(job)
 
     def _sched_end(self):
@@ -949,6 +952,8 @@ class Plugin:
                 if sch.get() == want:
                     sch.set(orig)
             self._run_io(job)
+        if st or var:
+            self._forget_orig("sched")
         self.sched_set = None
         win = getattr(self, "sess_win", [])
         if not var or len(win) < 30:            # < 5 хв гри — не оцінка
@@ -1012,6 +1017,9 @@ class Plugin:
                 self.pw.restore(d["power"])
             if d.get("gpu") and self.gc.available:
                 self.gc.restore(d["gpu"])
+            sch = getattr(self, "sched", None)
+            if d.get("sched") and sch and sch.available and sch.get() != d["sched"]:
+                sch.set(d["sched"])           # плагін упав посеред гри з LAVD — повертаємо як було
             decky.logger.info(f"після перезапуску плагіна повернуто: {d}")
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"відновлення після перезапуску: {e}")

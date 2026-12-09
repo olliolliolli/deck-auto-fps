@@ -108,6 +108,7 @@ class Lavd(unittest.TestCase):
         p = plugin()
         p.appid, p.games = "7", {}
         p.settings["lavd_ab"] = True
+        p._remember_orig = p._forget_orig = lambda *a: None
         st = {"cur": "none"}
         p.sched = types.SimpleNamespace(available=True, get=lambda: st["cur"],
                                         set=lambda v: st.update(cur=v) or True)
