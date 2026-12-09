@@ -103,5 +103,57 @@ class Apply(unittest.TestCase):
             main.write_mango_limit, main.apply_display = orig
 
 
+
+class Review062(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.orig = (main.write_mango_limit, main.apply_display, main.get_root_atoms)
+        main.write_mango_limit = lambda v: self.calls.append(("m", v))
+        main.apply_display = lambda *a, **k: self.calls.append(("d", a))
+        self.atom = {"GAMESCOPE_FPS_LIMIT": 60}
+        main.get_root_atoms = lambda *n: dict(self.atom)
+        p = plugin()
+        p.phase, p.sfg, p.mult, p.base = "locked", 0, 1, 60
+        p._vrr = lambda: False
+        p._out_fps = lambda: 60
+        p._mango_cap_value = lambda: 0
+        p.device = dict(p.device, refresh_control=False)
+        self.p = p
+
+    def tearDown(self):
+        main.write_mango_limit, main.apply_display, main.get_root_atoms = self.orig
+
+    def n_after(self):
+        n = len(self.calls)
+        self.p._apply()
+        return len(self.calls) - n
+
+    def test_rewrite_after_restore_tv_and_external_change(self):
+        self.p._apply()
+        self.assertEqual(self.n_after(), 0)
+        self.p._restore_display()
+        self.assertGreater(self.n_after(), 0)                       # після «вимкнути/увімкнути»
+        self.p.device = main.tv_profile(self.p.device, 120, False)
+        self.assertGreater(self.n_after(), 0)                       # підключили ТВ
+        self.atom = {"GAMESCOPE_FPS_LIMIT": 30}
+        self.assertGreater(self.n_after(), 0)                       # Steam змінив ліміт — відновлюємо
+
+    def test_power_user_sticky(self):
+        p = self.p
+        p.power_user = True
+        p.tdp_state = "settled"
+        p._tdp_wanted = lambda: self.fail("не мав вирішувати живлення")
+        main.Plugin._tdp_begin(p)
+        self.assertEqual(p.tdp_state, "off")
+        p.gc = Fake()
+        p.gc.available = True
+        p.tuning, p.calib = False, None
+        p.settings["auto_gpu_clock"] = True
+        self.assertFalse(p._gpu_wanted())
+
+    def test_mangohud_log_not_disabled(self):
+        with open(os.path.join(ROOT, "defaults", "bin", "autofps"), encoding="utf-8") as f:
+            self.assertNotIn("no_display", f.read())
+
 if __name__ == "__main__":
     unittest.main()
