@@ -100,6 +100,7 @@ DEFAULT_SETTINGS = {
     "fg_tool": "mako",         # генерацію кадрів робить MAKO (Lossless/LSFG прибрано в 0.66)
     "fg_mode": "external",     # генерацією керує окремий плагін (MAKO) — AutoFPS лише враховує множник
     "mango_limiter": True,
+    "no_deck_mode": True,      # SteamDeck=0 в іграх: повні налаштування графіки, кнопки Xbox, без урізаних пресетів Deck
     "lavd_ab": False,          # експеримент: планувальник CPU LAVD — порівняти з ним і без і лишити кращий
     "lock_config": False,           # файли налаштувань графіки — «лише читання» після запису плагіном
                                     # (вимкнено: тоді гра не зберігає й керування, звук, мову з того ж файлу)          # обмежувач FPS у MangoHud, коли ліміт gamescope не діє
@@ -461,6 +462,7 @@ class Plugin:
             self.applied_limit = cur.get("GAMESCOPE_FPS_LIMIT")
             self.applied_vrr = cur.get("GAMESCOPE_VRR_ENABLED")
             self._restore_display()
+        self._write_flags()
         decky.logger.info(f"AutoFPS started on {self.device['label']}")
         self.task = asyncio.get_event_loop().create_task(self._loop())
         self._hotplug_start()
@@ -812,6 +814,19 @@ class Plugin:
             refresh = best_refresh(self.device, self.device["max_hz"] if self.phase == "probe" else out)
             self._write_display(limit, refresh, None)
         self.last_apply = time.time()
+
+    def _write_flags(self):
+        """Прапорці для обгортки запуску (bash не читає JSON): ~/.config/autofps/no_deck_mode."""
+        path = os.path.join(CFG_DIR, "no_deck_mode")
+        try:
+            if self.settings.get("no_deck_mode", True):
+                os.makedirs(CFG_DIR, exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("1")
+            elif os.path.exists(path):
+                os.remove(path)
+        except OSError as e:
+            decky.logger.warning(f"прапорці обгортки: {e}")
 
     def _fg_next(self, appid, mult):
         """Рішення про генерацію кадрів для НАСТУПНОГО запуску (читає обгортка)."""
@@ -2859,6 +2874,8 @@ class Plugin:
         return True
 
     def _after_setting(self, key, value):
+        if key == "no_deck_mode":
+            self._write_flags()
         if key in ("mode", "bat_mode", "ac_mode", "enabled"):
             self.limit_user = None           # повзунок AutoFPS — ліміт знову веде AutoFPS
         """Що змінити одразу після зміни налаштування (загального чи окремого для гри)."""

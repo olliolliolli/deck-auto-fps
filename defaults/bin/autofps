@@ -45,6 +45,13 @@ log "режим: $MODE"
 
 find "$CACHE/logs" -name '*.csv' -mtime +2 -delete 2>/dev/null
 
+# --- режим Steam Deck вимкнено (SteamOS ставить іграм SteamDeck=1: урізані пресети, сховані
+#     налаштування графіки, кнопки Deck замість Xbox). Перемикач — у меню AutoFPS → «Ще»
+if [ "$MODE" != "safe" ] && [ -f "$CFG/no_deck_mode" ]; then
+  export SteamDeck=0
+  log "режим Steam Deck вимкнено: SteamDeck=0"
+fi
+
 # --- чи гру оновлено з минулого разу (тоді графіку перевіряємо заново, FSR/твіки — нижче)
 [ -f "$DIR/gamecheck.py" ] && timeout 5 python3 "$DIR/gamecheck.py" "$APPID" "$@" >>"$LOG" 2>&1
 # --- нова гра: готовий профіль з бази AutoFPS (якщо є для цього пристрою)
