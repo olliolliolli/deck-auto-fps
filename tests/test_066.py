@@ -173,6 +173,15 @@ class LavdReview(unittest.TestCase):
         p.io.run()
         self.assertEqual(p.mem, {"sched": "none"})   # не повернули — запис лишається для старту
 
+    def test_unknown_state_keeps_record(self):
+        p = self.mk()
+        p._sched_begin()
+        p.io.run()
+        p.sched.get = lambda: None               # steamosctl не відповів
+        p._sched_end()
+        p.io.run()
+        self.assertEqual(p.mem, {"sched": "none"})
+
     def test_safe_mode_no_lavd(self):
         p = self.mk()
         p._sched_begin("safe")

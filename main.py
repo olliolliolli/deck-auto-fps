@@ -455,6 +455,12 @@ class Plugin:
                 os.remove(os.path.join(CFG_DIR, old))      # залишки Lossless (до 0.66)
             except OSError:
                 pass
+        if getattr(self, "disp_orig", None) is not None and not self._detect_game():
+            # плагін перезапустився вже після гри — наш ліміт ще стоїть у меню Steam: повернути
+            cur = get_root_atoms("GAMESCOPE_FPS_LIMIT", "GAMESCOPE_VRR_ENABLED")
+            self.applied_limit = cur.get("GAMESCOPE_FPS_LIMIT")
+            self.applied_vrr = cur.get("GAMESCOPE_VRR_ENABLED")
+            self._restore_display()
         decky.logger.info(f"AutoFPS started on {self.device['label']}")
         self.task = asyncio.get_event_loop().create_task(self._loop())
         self._hotplug_start()
@@ -983,7 +989,10 @@ class Plugin:
             return
         want, orig = st
         try:
-            if sch.get() != want or sch.set(orig):
+            cur = sch.get()
+            if cur is None:
+                return                          # стан невідомий — запис лишаємо для старту плагіна
+            if cur != want or sch.set(orig):
                 self._forget_orig("sched")
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"повернення планувальника: {e!r}")
