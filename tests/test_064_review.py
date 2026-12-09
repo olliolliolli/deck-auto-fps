@@ -109,6 +109,48 @@ class HlxReview(HlxBase):
         self.assertEqual(hlx.ensure("5"), (None, "hlx-direct"))  # звичайний режим — повернувся
         self.assertTrue(hlx.has_magic(os.path.join(g, hlx.DLL)))
 
+    def test_scaler_survives_logs_and_safe_mode(self):
+        g = self.game({"Bin/game.exe": b"MZ", "Bin/nvngx_dlss.dll": b"d"})
+        O.find_target = lambda appid, inst, name="", args=None: os.path.join(inst, "Bin")
+        hlx.install("11", g)
+        for rel in ("Bin/OptiScaler/HLX_FSR.log", "Bin/OptiScaler.log"):   # гра пограла — HLX/Opti пишуть журнали
+            with open(os.path.join(g, rel), "w") as f:
+                f.write("own runtime active: int8")
+        hlx.remove("11", keep=True)                                   # безпечний режим
+        self.assertEqual(sorted(os.listdir(os.path.join(g, "Bin"))), ["game.exe", "nvngx_dlss.dll"])
+        self.assertEqual(hlx.ensure("11"), ("dxgi", "hlx-scaler"))    # знову звичайний режим — повернувся
+        # журнал лишився (напр. гра оновилась) — це не чужий мод
+        os.makedirs(os.path.join(g, "Bin", "OptiScaler"), exist_ok=True)
+        with open(os.path.join(g, "Bin", "OptiScaler", "HLX_FSR.log"), "w") as f:
+            f.write("x")
+        hlx.remove("11", keep=True)
+        os.makedirs(os.path.join(g, "Bin", "OptiScaler"), exist_ok=True)
+        with open(os.path.join(g, "Bin", "OptiScaler", "HLX_FSR.log"), "w") as f:
+            f.write("x")
+        self.assertEqual(hlx.ensure("11"), ("dxgi", "hlx-scaler"))
+
+    def test_interrupted_replace_restored(self):
+        g = self.game({"game.exe": b"MZ", hlx.DLL: FFX})
+        orig = hlx.os.replace
+        n = {"k": 0}
+
+        def boom(a, b):
+            n["k"] += 1
+            if n["k"] == 2:                                           # друга заміна — HLX на місце оригіналу
+                orig(a, b)
+                raise KeyboardInterrupt                               # «процес убили» після заміни
+            return orig(a, b)
+        hlx.os.replace = boom
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                hlx.install("12", g)
+        finally:
+            hlx.os.replace = orig
+        hlx.remove("12")                                              # запис наміру є — відкат повний
+        with open(os.path.join(g, hlx.DLL), "rb") as f:
+            self.assertEqual(f.read(), FFX)
+        self.assertFalse(os.path.exists(os.path.join(g, hlx.AMD_COPY)))
+
     def test_helixsr_game_refused(self):
         g = self.game({"game.exe": b"MZ", hlx.DLL: FFX, "helixsr-install.json": b"{}"})
         with self.assertRaises(RuntimeError):

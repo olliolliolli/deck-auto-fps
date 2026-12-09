@@ -725,6 +725,7 @@ class Plugin:
         self.session_drops = 0        # скільки разів у цій сесії монітор знизив рівень
         self.limit_user = None        # ліміт, який гравець поставив у швидкому меню Steam
         self.limit_seen = None
+        self.skip_since = 0
         self.last_apply = 0.0
         self.tuning = False       # цей запуск — крок автопідбору графіки
         self.manual_measured = False  # фіксований FPS: замір для автопідбору вже зроблено
@@ -946,6 +947,8 @@ class Plugin:
             # VRR: частота екрана йде за грою, обмежуємо лише зверху — частотою панелі
             ok = apply_display(self.device, self.device["max_hz"], None, vrr=True)
             self.applied_limit = int(self.device["max_hz"]) if ok is not False else None
+            if ok is False:
+                self.applied_key = None      # запис не вдався — повторити при наступній перевірці
             self.last_apply = time.time()
             return
         if self.device.get("vrr"):
@@ -953,6 +956,8 @@ class Plugin:
             limit = 0 if self.phase == "probe" else out
             ok = apply_display(self.device, limit, None, vrr=True)
             self.applied_limit = int(limit) if ok is not False else None
+            if ok is False:
+                self.applied_key = None
             self.last_apply = time.time()
             return
         limit = 0 if self.phase == "probe" else out
@@ -960,6 +965,8 @@ class Plugin:
                                self.device["max_hz"] if self.phase == "probe" else out)
         ok = apply_display(self.device, limit, refresh)
         self.applied_limit = int(limit) if ok is not False else None
+        if ok is False:
+            self.applied_key = None
         if self.sfg >= 2 and self.settings["fg_mode"] != "external":
             write_lsfg(self.settings, max(2, self.mult))   # множник змінюється на льоту (лише >= 2)
         self.last_apply = time.time()

@@ -658,10 +658,16 @@ function MakoTab() {
   const cfg = resp?.config;
   const slideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (slideTimer.current) clearTimeout(slideTimer.current); }, []);
+  const pendingSlide = useRef<MakoCfg>({});
   const slide = (changes: MakoCfg) => {
     if (resp) setResp({ ...resp, config: { ...resp.config, ...changes } });
+    pendingSlide.current = { ...pendingSlide.current, ...changes };   // два повзунки поспіль — обидва
     if (slideTimer.current) clearTimeout(slideTimer.current);
-    slideTimer.current = setTimeout(() => set(changes), 500);
+    slideTimer.current = setTimeout(() => {
+      const all = pendingSlide.current;
+      pendingSlide.current = {};
+      set(all);
+    }, 500);
   };
   const set = async (changes: MakoCfg) => {
     if (!resp) return;

@@ -276,7 +276,8 @@ def _scan(install, depth=9):
 def steam_busy(appid, install):
     """Steam саме оновлює/завантажує гру — файли гри зараз чіпати не можна."""
     lib = os.path.dirname(os.path.dirname(install.rstrip("/")))
-    if os.path.isdir(os.path.join(lib, "downloading", str(appid))):
+    dl = os.path.join(lib, "downloading", str(appid))
+    if os.path.isdir(dl) and any(os.scandir(dl)):
         return "Steam завантажує оновлення гри"
     acf = os.path.join(lib, f"appmanifest_{appid}.acf")
     m = re.search(r'"StateFlags"\s+"(\d+)"', C.read_text(acf) or "")
@@ -319,6 +320,11 @@ def assess(appid, install, name=""):
 
 # ------------------------------------------------------------------ встановлення
 
+def _only_logs(p):
+    """Тека лише з журналами (HLX_FSR.log / OptiScaler.log лишаються після нашого ж прибирання)."""
+    return all(f.lower().endswith((".log", ".txt")) for _, _, fs in os.walk(p) for f in fs)
+
+
 def _backup_dir(appid):
     return os.path.join(root(), "backup", str(appid))
 
@@ -344,8 +350,11 @@ class _Tx:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         tmp = dst + TMP
         shutil.copy2(src, tmp)
+        rec = {"rel": rel, "orig": orig, "new": None, "own": own}
+        self.files.append(rec)
+        self.on_change(self.files)              # намір записано ДО заміни: обрив не лишить «нічиїх» файлів
         os.replace(tmp, dst)
-        self.files.append({"rel": rel, "orig": orig, "new": O.sha256(dst), "own": own})
+        rec["new"] = O.sha256(dst)
         self.on_change(self.files)
 
     def written(self, dst):
@@ -402,7 +411,8 @@ def install(appid, install_path, name="", log=print, offline=False):
         else:
             proxy = os.path.join(d, a["proxy"])
             busy = [f for f in FOREIGN + (a["proxy"],) if os.path.exists(os.path.join(d, f))]
-            if os.path.isdir(os.path.join(d, "OptiScaler")) or os.path.isdir(os.path.join(d, "HelixSR")):
+            opt = os.path.join(d, "OptiScaler")
+            if (os.path.isdir(opt) and not _only_logs(opt)) or os.path.isdir(os.path.join(d, "HelixSR")):
                 busy.append("OptiScaler/")
             if busy:
                 raise RuntimeError(f"у теці гри вже є {', '.join(sorted(set(busy)))} (інший мод?) — "
@@ -450,15 +460,28 @@ def _undo(appid, install, files, log=print):
         cur = O.sha256(p) if os.path.isfile(p) else None
         if f["orig"]:
             b = os.path.join(_backup_dir(appid), f["rel"])
-            if cur not in (None, f["new"]):
+            if f["new"] is not None and cur not in (None, f["new"]):
                 continue                     # гра оновила файл сама — лишаємо нове
             if os.path.isfile(b):
                 os.replace(b, p) if os.stat(b).st_dev == os.stat(os.path.dirname(p)).st_dev \
                     else shutil.copy2(b, p)
             else:
                 left.append(f["rel"])
-        elif cur is not None and (f.get("own") or cur == f["new"]):
+        elif cur is not None and (f.get("own") or f["new"] is None or cur == f["new"]):
             os.remove(p)
+    # журнали HLX/OptiScaler у наших теках (інакше тека OptiScaler/ лишається)
+    own_dirs = {os.path.dirname(os.path.join(install, f["rel"])) for f in files if f.get("own")}
+    for dd in own_dirs:
+        try:
+            names = os.listdir(dd)
+        except OSError:
+            continue
+        for n in names:
+            if n.lower().endswith(".log") and re.search(r"(?i)hlx|optiscaler", n):
+                try:
+                    os.remove(os.path.join(dd, n))
+                except OSError:
+                    pass
     # порожні теки, що лишились від OptiScaler/
     for f in files:
         d = os.path.dirname(os.path.join(install, f["rel"]))
