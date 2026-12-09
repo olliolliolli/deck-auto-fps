@@ -1340,6 +1340,9 @@ def bridge_install(appid, install_path, game_name="", args=None, settings=None, 
     appid = str(appid)
     if not install_path or not os.path.isdir(install_path):
         raise RuntimeError("не знайдено теку гри")
+    ac = has_anticheat(install_path) or C.game_facts(appid).get("ac")
+    if ac:
+        raise RuntimeError(f"у грі є античит ({ac}) — підміна бібліотек може призвести до бану")
     src_bridge = bridge_dll()
     if not src_bridge:
         raise RuntimeError("у цій збірці AutoFPS немає моста FSR2→FSR4")
@@ -1622,6 +1625,16 @@ def ensure(appid, args, settings=None, log=print):
     appid = str(appid)
     game = load_game(appid)
     if not game.get("enabled"):
+        return None, False
+    inst = game.get("install") or ""
+    ac = C.game_facts(appid).get("ac") or (os.path.isdir(inst) and has_anticheat(inst))
+    if ac:
+        # античит (у т.ч. без маркера в теці: VAC, ACE…) — підміна бібліотек загрожує баном
+        uninstall(appid, log)
+        g = load_game(appid)
+        g.update(enabled=False, error=f"у грі є античит ({ac}) — FSR 4 / OptiScaler вимкнено")
+        save_game(appid, g)
+        log(f"OptiScaler: у грі античит ({ac}) — прибрано з гри")
         return None, False
     settings = settings or C.load_json(C.SETTINGS_FILE, {})
     if settings.get("opti_upscaler") == "fsr4lite" and game.get("method") in ("direct", "bridge")             and not game.get("manual") and game.get("install"):

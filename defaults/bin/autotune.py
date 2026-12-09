@@ -101,7 +101,7 @@ UE_DELTAS = [
     {"ShadowQuality": 1, "ViewDistanceQuality": 2, "ShadingQuality": 2},
     {"GlobalIlluminationQuality": 1, "ReflectionQuality": 1, "PostProcessQuality": 1},
     {"ResolutionQuality": 85, "EffectsQuality": 1, "FoliageQuality": 1},
-    {"ShadowQuality": 0},
+    {"ShadowQuality": 0, "ResolutionQuality": 80, "PostProcessQuality": 0},  # тіні не нижче 1 — крок пост-обробки
     {"ResolutionQuality": 75, "GlobalIlluminationQuality": 0, "ReflectionQuality": 0,
      "PostProcessQuality": 0},
     {"ResolutionQuality": 67, "ViewDistanceQuality": 1, "FoliageQuality": 0,
@@ -1533,7 +1533,7 @@ def run(appid, args, device=None, log=print):
             return
     else:
         entry.pop("write_failures", None)
-    if settings.get("lock_config", False) or entry.get("force_ini") or C.game_facts(appid).get("ro"):
+    if settings.get("lock_config", False) or entry.get("force_ini"):
         # «лише читання»: гра не перезапише підібране (ні з меню, ні при виході, ні з хмари);
         # для ігор, що самі відновлюють графіку зі свого сейва (force_ini), — завжди
         files = [cfg] + (adapter.overlays(cfg) if hasattr(adapter, "overlays") else [])

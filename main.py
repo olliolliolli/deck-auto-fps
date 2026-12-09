@@ -2531,7 +2531,7 @@ class Plugin:
             write_lsfg(self.settings, max(2, self.mult))
         if key == "fg_mode":
             self._write_fg_mode()
-        if key == "lock_config" and not value:
+        if (key == "lock_config" and not value) or (key == "autotune" and not value):
             self._unlock_game_files()
         if key == "mango_limiter" and self.appid:
             if not value:
@@ -2817,7 +2817,8 @@ class Plugin:
                 "target": (g.get("target", "") or "").replace(install, "").lstrip("/") or "корінь гри",
                 "engine": O.ENGINE_PROFILES[engine]["label"],
                 "unsupported": prof.get("unsupported", ""),
-                "anticheat": (O.has_anticheat(install) or "") if install and os.path.isdir(install) else "",
+                "anticheat": ((O.has_anticheat(install) if install and os.path.isdir(install) else "")
+                              or C.game_facts(a).get("ac") or ""),
                 "check": g.get("check") or None,
                 "dll_tried": g.get("dll_tried", []), "dll_ok": g.get("dll_ok", ""),
                 "disabled_reason": g.get("disabled_reason", ""),
