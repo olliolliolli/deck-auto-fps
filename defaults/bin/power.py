@@ -322,3 +322,5 @@ class GpuClock:
             self.set_clock(snap["clock"])
         elif snap.get("level"):
             self.tdp._run("set-gpu-performance-level", snap["level"])
+        else:
+            self.set_auto()                 # знімок не прочитано — безпечно: «авто»

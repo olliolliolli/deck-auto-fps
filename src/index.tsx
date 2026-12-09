@@ -1660,8 +1660,8 @@ export default definePlugin(() => {
     if (warned.has(running) || Date.now() - seenSince[running] < 20000) return;
     try {
       const status = await getStatus();
+      warned.add(running);                 // перевірка — один раз на запуск гри
       if (status.appid === null) {
-        warned.add(running);
         toaster.toast({
           title: "AutoFPS не працює в цій грі",
           body: "Гру запущено без AutoFPS. Відкрий меню плагіна → Підключення до гри → Увімкнути, і перезапусти гру",
