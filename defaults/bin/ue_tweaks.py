@@ -36,9 +36,7 @@ TWEAKS = [
     ("D3D12.PSO.DiskCache", "1"),
     ("D3D12.PSO.DriverOptimizedDiskCache", "1"),
     # рівніший час кадру
-    ("r.GTSyncType", "1"),
     ("r.OneFrameThreadLag", "1"),
-    ("r.Streaming.LimitPoolSizeToVRAM", "1"),
     # дешеві ефекти, яких на 7–8" екрані майже не видно
     ("r.MotionBlurQuality", "0"),
     ("r.SceneColorFringeQuality", "0"),

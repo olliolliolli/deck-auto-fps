@@ -1304,7 +1304,7 @@ function Content() {
               { data: "battery", label: "Лише від батареї" },
               { data: "off", label: "Вимкнено" },
             ]}
-            selectedOption={s.auto_tdp ?? "always"}
+            selectedOption={s.auto_tdp ?? "battery"}
             onChange={(o: { data: string }) => update("auto_tdp", o.data)}
           />
         </PanelSectionRow>
@@ -1321,7 +1321,7 @@ function Content() {
                   " — найнижча фіксована частота, з якою FPS і кадри рівні (як «Ручна частота GPU» у Steam)"
             }
             disabled={!st.power?.gpu?.available}
-            checked={s.auto_gpu_clock ?? true}
+            checked={s.auto_gpu_clock ?? false}
             onChange={(v: boolean) => update("auto_gpu_clock", v)}
           />
         </PanelSectionRow>
@@ -1654,14 +1654,15 @@ export default definePlugin(() => {
     }
     if (running === null) {
       seenSince = {};
+      warned.clear();                      // наступний запуск гри — перевірити знову
       return;
     }
     seenSince[running] ??= Date.now();
     if (warned.has(running) || Date.now() - seenSince[running] < 20000) return;
     try {
       const status = await getStatus();
+      warned.add(running);                 // перевірка — один раз на запуск гри
       if (status.appid === null) {
-        warned.add(running);
         toaster.toast({
           title: "AutoFPS не працює в цій грі",
           body: "Гру запущено без AutoFPS. Відкрий меню плагіна → Підключення до гри → Увімкнути, і перезапусти гру",
