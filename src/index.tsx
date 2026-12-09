@@ -100,10 +100,11 @@ type HlxGame = {
   anticheat: string;
   engine: string;
   capcom: boolean;
+  busy?: string;
   old_opti?: boolean;
   verdict: { ok: boolean; detail: string } | null;
 };
-type HlxStatus = { installed: string | null; latest: string | null; update: boolean; check_error: string; game: HlxGame | null };
+type HlxStatus = { installed: string | null; latest: string | null; update: boolean; verified?: boolean; check_error: string; game: HlxGame | null };
 type MakoInfo = {
   installed: boolean;
   plugin: string | null;
@@ -480,9 +481,13 @@ function FsrTab() {
   const appid = useSelected();
   const [st, setSt] = useState<HlxStatus | null>(null);
   const [busy, setBusy] = useState("");
+  const seq = useRef(0);
   const load = () => {
+    const n = ++seq.current;
     setSt(null);
-    hlxStatus(appid).then(setSt).catch(() => setSt(null));
+    hlxStatus(appid)
+      .then((r) => n === seq.current && setSt(r))
+      .catch(() => n === seq.current && setSt(null));
   };
   useEffect(load, [appid]);
   const g = st?.game;
@@ -526,12 +531,15 @@ function FsrTab() {
         (g.route === "direct" ? "Замість FSR 3.1 гри. У грі вибери AMD FSR." : "Через OptiScaler HelixSR. У грі вибери DLSS (або FSR).") +
         (g.verdict ? (g.verdict.ok ? `\n✓ Працює: ${g.verdict.detail}` : `\n⚠ ${g.verdict.detail}`) : "\nПеревірка — після першої гри") +
         (g.error ? `\n⚠ ${g.error}` : "");
-    } else if (g.anticheat || (!g.route && g.why)) {
-      title = g.anticheat ? "Недоступно: античит" : "FSR 4 Lite недоступний";
-      desc = g.why;
     } else if (g.helixsr) {
       title = "Уже встановлено через HelixSR";
       desc = "Цю гру налаштував плагін HelixSR — AutoFPS її не чіпає. Прибери там, якщо хочеш керувати тут.";
+    } else if (g.anticheat || (!g.route && g.why)) {
+      title = g.anticheat ? "Недоступно: античит" : "FSR 4 Lite недоступний";
+      desc = g.why;
+    } else if (g.busy) {
+      title = "Зачекай";
+      desc = `${g.busy} — FSR 4 можна буде ввімкнути після цього`;
     } else {
       canEnable = !!g.route;
       title = g.capcom && g.route === "direct" ? "Capcom: FSR 3.1 → FSR 4 Lite + REFramework" : "FSR 4 Lite вимкнено";
@@ -570,7 +578,7 @@ function FsrTab() {
         <div style={C.card}>
           <div style={{ fontSize: "13px" }}>{ver}</div>
           <div style={C.dim}>
-            {st?.update && st.latest ? `Доступна ${st.latest}` : st?.latest ? "Актуальна версія" : st?.check_error ? `Перевірка: ${st.check_error}` : "FSR 4.1.2 Lite (INT8) від HelixSR для RDNA2/3"}
+            {st?.update && st.latest ? `Доступна ${st.latest}${st.verified ? "" : " (ще не перевірена AutoFPS)"}` : st?.latest ? "Актуальна версія" : st?.check_error ? `Перевірка: ${st.check_error}` : "FSR 4.1.2 Lite (INT8) від HelixSR для RDNA2/3"}
           </div>
         </div>
         {st?.update && (
@@ -619,17 +627,23 @@ function MakoTab() {
   const [busy, setBusy] = useState("");
   const [opts, reloadOpts] = useLaunchOptions(appid);
 
+  const cfgSeq = useRef(0);
   const loadCfg = async () => {
+    const n = ++cfgSeq.current;
     try {
       const pr = await makoCall<{ current_profile: string; profile_details: { profile_name: string; display_name: string; steam_app_id: string | number | null }[] }>("get_profiles");
       const own = pr.profile_details?.find((p) => appid !== null && String(p.steam_app_id) === String(appid));
       const name = own?.profile_name ?? pr.profile_details?.find((p) => p.profile_name === "mako")?.profile_name ?? pr.current_profile;
+      const cfgResp = await makoCall<MakoProfileResp>("get_profile_config", name, "");
+      const inst = await makoCall<MakoInstall>("check_mako_installed");
+      if (n !== cfgSeq.current) return;          // уже вибрано іншу гру
       setProfile(name);
       setProfLabel(own ? `${own.display_name} (профіль гри)` : "Default");
-      setResp(await makoCall<MakoProfileResp>("get_profile_config", name, ""));
-      setInst(await makoCall<MakoInstall>("check_mako_installed"));
+      setResp(cfgResp);
+      setInst(inst);
       setErr("");
     } catch (e) {
+      if (n !== cfgSeq.current) return;
       setErr("MAKO не відповідає — плагін вимкнено або не встановлено");
       setResp(null);
     }
@@ -642,6 +656,13 @@ function MakoTab() {
   }, [appid]);
 
   const cfg = resp?.config;
+  const slideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (slideTimer.current) clearTimeout(slideTimer.current); }, []);
+  const slide = (changes: MakoCfg) => {
+    if (resp) setResp({ ...resp, config: { ...resp.config, ...changes } });
+    if (slideTimer.current) clearTimeout(slideTimer.current);
+    slideTimer.current = setTimeout(() => set(changes), 500);
+  };
   const set = async (changes: MakoCfg) => {
     if (!resp) return;
     setResp({ ...resp, config: { ...resp.config, ...changes } });
@@ -655,7 +676,7 @@ function MakoTab() {
   };
 
   const installPlugin = async (update: boolean) => {
-    if (!info?.url) return;
+    if (!info?.url || !info.sha256) return;
     setBusy("Decky завантажує MAKO…");
     try {
       // Decky сам покаже вікно підтвердження, завантажить (перевірить sha256) і встановить
@@ -697,7 +718,10 @@ function MakoTab() {
                 : info?.update ? "Налаштування й профілі збережуться" : `Рендерер ${inst?.installed_engine_version ?? info?.renderer ?? "?"} · актуальна версія`}
           </div>
         </div>
-        {(notInstalled || info?.update) && info?.url && (
+        {(notInstalled || info?.update) && info?.url && !info.sha256 && (
+          <Note>GitHub не дав контрольну суму релізу — оновлення з AutoFPS вимкнено, онови через Decky</Note>
+        )}
+        {(notInstalled || info?.update) && info?.url && !!info.sha256 && (
           <PanelSectionRow>
             <ButtonItem layout="below" disabled={!!busy} onClick={() => installPlugin(!notInstalled)}>
               {busy || (notInstalled ? `Встановити MAKO ${info.latest}` : `⬆ Оновити MAKO до ${info.latest}`)}
@@ -766,11 +790,11 @@ function MakoTab() {
           </PanelSectionRow>
           {cfg.adaptive ? (
             <PanelSectionRow>
-              <SliderField label={`Ціль: ${cfg.target_fps} FPS`} value={cfg.target_fps} min={30} max={120} step={5} onChange={(v: number) => set({ target_fps: v })} />
+              <SliderField label={`Ціль: ${cfg.target_fps} FPS`} value={cfg.target_fps} min={30} max={120} step={5} onChange={(v: number) => slide({ target_fps: v })} />
             </PanelSectionRow>
           ) : (
             <PanelSectionRow>
-              <SliderField label={`Множник: ×${cfg.multiplier}`} value={cfg.multiplier} min={2} max={4} step={1} notchCount={3} notchTicksVisible onChange={(v: number) => set({ multiplier: v })} />
+              <SliderField label={`Множник: ×${cfg.multiplier}`} value={cfg.multiplier} min={2} max={4} step={1} notchCount={3} notchTicksVisible onChange={(v: number) => slide({ multiplier: v })} />
             </PanelSectionRow>
           )}
           <PanelSectionRow>
@@ -781,7 +805,7 @@ function MakoTab() {
               min={0.25}
               max={1}
               step={0.05}
-              onChange={(v: number) => set({ flow_scale: Math.round(v * 100) / 100 })}
+              onChange={(v: number) => slide({ flow_scale: Math.round(v * 100) / 100 })}
             />
           </PanelSectionRow>
           <PanelSectionRow>

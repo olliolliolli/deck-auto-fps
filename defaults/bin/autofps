@@ -107,6 +107,11 @@ if [ "$MODE" != "safe" ] && [ -f "$DIR/optiscaler.py" ]; then
     esac
   done < <(echo "$OPTI_OUT" | sed -n 's/^ENV=//p')
 fi
+if [ "$MODE" = "safe" ] && [ -f "$DIR/hlx.py" ]; then
+  # безпечний режим: HLX FSR 4 / REFramework прибрати з теки гри (Proton вантажить їх і без override);
+  # гра лишається «увімкненою» — повернеться, коли режим знову стане звичайним
+  timeout 60 python3 "$DIR/hlx.py" suspend "$APPID" >>"$LOG" 2>&1 || log "hlx suspend: помилка (ігнорую)"
+fi
 if [ -n "$OPTI_DLL" ]; then
   export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}${OPTI_DLL}=n,b"
 fi

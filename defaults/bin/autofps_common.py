@@ -248,7 +248,12 @@ def fg_multiplier_now(settings):
         return 1
     if settings.get("fg_tool") == "mako":
         import mako
-        return mako.multiplier()
+        try:
+            import power
+            ac = power.on_ac()
+        except Exception:  # noqa: BLE001
+            ac = False
+        return mako.multiplier(ac, os.environ.get("SteamAppId") or os.environ.get("AUTOFPS_APPID"))
     import re
     text = read_text(os.path.join(HOME, ".config", "lsfg-vk", "conf.toml"))
     cur = re.search(r'^\s*current_profile\s*=\s*"([^"]+)"', text, re.M)

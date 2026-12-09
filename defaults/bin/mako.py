@@ -75,22 +75,33 @@ def check_latest(force=False):
     return lat
 
 
-def _profile(conf_text, power="handheld"):
-    """Поля поточного профілю MAKO (з [profile.handheld]/[profile.docked], якщо розділено)."""
+META = os.path.join(os.path.dirname(CONF), "profile-metadata.json")
+
+
+def _profile(conf_text, power="handheld", appid=None):
+    """Поля профілю MAKO для гри (профіль з її steam_app_id, інакше поточний), з
+    [profile.handheld]/[profile.docked], якщо розділено за джерелом живлення."""
     try:
         import tomllib
         data = tomllib.loads(conf_text)
     except Exception:  # noqa: BLE001
         return {}
     cur = data.get("current_profile", "mako")
+    if appid:
+        meta = C.load_json(META, {})
+        profs = meta.get("profiles", meta) if isinstance(meta, dict) else {}
+        for name, m in (profs.items() if isinstance(profs, dict) else []):
+            if isinstance(m, dict) and str(m.get("steam_app_id") or "") == str(appid):
+                cur = name
+                break
     prof = next((p for p in data.get("profile", []) if p.get("name") == cur), None) or {}
     variant = prof.get(power) if isinstance(prof.get(power), dict) else {}
     return {**{k: v for k, v in prof.items() if not isinstance(v, dict)}, **variant}
 
 
-def multiplier(ac=False):
+def multiplier(ac=False, appid=None):
     """Скільки кадрів на екрані на один кадр гри з MAKO (1 — генерацію вимкнено)."""
-    p = _profile(C.read_text(CONF), "docked" if ac else "handheld")
+    p = _profile(C.read_text(CONF), "docked" if ac else "handheld", appid)
     if not p:
         return 2
     if p.get("frame_generation_enabled") is False or p.get("frame_generation_provisioned") is False:

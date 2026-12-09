@@ -145,7 +145,9 @@ class Review062(unittest.TestCase):
         self.p.resume_t = 0
         self.p._apply()
         self.atom = {"GAMESCOPE_FPS_LIMIT": 40}                     # гравець у швидкому меню Steam
-        self.assertEqual(self.n_after(), 0)
+        self.assertEqual(self.n_after(), 0)                         # перша перевірка — ще не певні
+        self.assertIsNone(getattr(self.p, "limit_user", None))
+        self.assertEqual(self.n_after(), 0)                         # друга з тим самим значенням — гравець
         self.assertEqual(self.p.limit_user, 40)
         self.assertEqual(self.n_after(), 0)                         # і далі не перебиваємо
 
