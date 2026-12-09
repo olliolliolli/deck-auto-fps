@@ -1758,7 +1758,7 @@ class Plugin:
         """Вікна по 10 с. Беремо лише «чисту гру»: GPU завантажений (≥ 80%) або гра впирається
         в ліміт; без сильних ривків. Завантаження, заставки, меню й компіляція шейдерів
         (FPS падає до одиниць на десятки секунд) — відкидаються, а з решти береться медіана."""
-        if not self.tuning or self.calib is not None:
+        if not self.tuning or self.calib is not None or self._just_resumed(now):
             self.tm_raw = []
             return
         if now - self.game_started < self.TM_SKIP_S:
@@ -2021,6 +2021,25 @@ class Plugin:
                     await self._blocking(self._opti_check_bg, False)
                 except Exception as e:  # noqa: BLE001
                     decky.logger.warning(f"OptiScaler check failed: {e}")
+            # сон: різниця BOOTTIME − monotonic росте на тривалість сну (без root і DBus)
+            try:
+                slept = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+            except (AttributeError, OSError):
+                slept = 0.0
+            gap, self._slept = slept - getattr(self, "_slept", slept), slept
+            if gap > 2.0:
+                self._on_resume(gap)
+            if time.monotonic() < getattr(self, "resume_hold", 0):
+                # система ще прокидається (steamos-manager, Xwayland, PipeWire, SD) — нічого не
+                # викликаємо, щоб не «підвісити» меню Decky
+                await asyncio.sleep(1.0)
+                continue
+            if getattr(self, "resume_reapply", False):
+                self.resume_reapply = False
+                try:
+                    await self._blocking(self._reapply_after_resume)
+                except Exception as e:  # noqa: BLE001
+                    decky.logger.warning(f"після сну: {e!r}")
             t0 = time.monotonic()
             try:
                 self._tick()
@@ -2033,6 +2052,46 @@ class Plugin:
             await asyncio.sleep(max(0.2, 1.0 - dt))
 
     SETTLE_S = 45          # перші секунди після старту — логотипи/меню/завантаження, не міряємо
+    RESUME_HOLD_S = 8      # після пробудження — пауза плагіна, поки система прокидається
+    RESUME_QUIET_S = 20    # і ще стільки FPS не беремо до рішень (ривки після сну)
+
+    def _on_resume(self, gap):
+        """Пробудження після сну: лише прапорці й очищення буферів (без викликів процесів)."""
+        decky.logger.info(f"пробудження після сну ({gap:.0f} с)")
+        self.resume_hold = time.monotonic() + self.RESUME_HOLD_S
+        self.resume_reapply = True
+        self.resume_t = time.time()
+        for k in ("samples", "tdp_samples", "gpu_samples", "gpu_hw", "tm_raw"):
+            if isinstance(getattr(self, k, None), list):
+                setattr(self, k, [])
+        self.tdp_bad = 0
+        self.bad_windows = 0
+        self.mon_avgs = []
+        self.applied_key = None                  # ліміт перезаписати (система могла скинути)
+        if getattr(self, "phase", None) in ("warmup", "probe"):
+            self.phase, self.phase_t = "warmup", time.time()   # замір FPS — з нуля, після сну
+        elif getattr(self, "phase", None) == "waiting":
+            self.phase_t += gap                  # час сну — не «3 хв без кнопки»
+        # після сну ТВ/док могли відключити без події DRM — перевірити екран ще раз
+        try:
+            asyncio.get_event_loop().call_later(self.RESUME_HOLD_S + 6, self._hotplug_check)
+        except RuntimeError:
+            pass
+
+    def _reapply_after_resume(self):
+        """Через кілька секунд після пробудження — повернути наші налаштування, якщо система
+        їх скинула (SteamOS відомо скидала ліміти живлення після сну). Виконується в потоці."""
+        if self.appid is None:
+            return
+        tdp, gpu, pw, gc = self.tdp_cur, self.gpu_cur, self.pw, self.gc
+        if pw.available and tdp is not None and self.tdp_state != "off":
+            pw.apply(tdp)
+        if gc.available and gpu is not None and (gc.level() != "manual" or gc.clock() != gpu):
+            gc.set_clock(gpu)
+        decky.logger.info("після сну: налаштування живлення перевірено")
+
+    def _just_resumed(self, now=None):
+        return (now or time.time()) - getattr(self, "resume_t", 0) < self.RESUME_QUIET_S
 
     def _perf_window(self, now, span=12.0):
         """Чи останні span с — «чиста гра», придатна для рішень про живлення / частоту GPU.
@@ -2040,6 +2099,8 @@ class Plugin:
         секунди після старту, меню без обмеження FPS (вище ліміту), завантаження (GPU не
         завантажений і FPS у рази нижчий за звичний)."""
         w = [x for x in self.samples if now - x[0] <= span]
+        if self._just_resumed(now):
+            return False, 0.0, None
         if now - self.game_started < self.SETTLE_S or len(w) < 10:
             return False, None, None
         fps = [x[1] for x in w]
@@ -2132,7 +2193,7 @@ class Plugin:
         if not cur:
             self._report_rollback()         # журнал пише звіт уже після виходу з гри
             if self.appid is not None:
-                self._version_health()
+                self.loop.run_in_executor(None, self._version_health)
                 self._opti_selfcheck(now)
                 self._report_crash()
                 if self.tuning and self.tm_pending and self.tm_saved_n == 0:
@@ -2390,6 +2451,9 @@ class Plugin:
         # Steam може перезаписати ліміт — підтверджуємо раз на 5 с
         if now - self.last_apply > 5:
             self._apply()
+        if self._just_resumed(now):
+            self.samples = []                    # ривки після сну — не привід знижувати рівень
+            return
         window = [s for s in self.samples if now - s[0] <= 10]
         if now - self.phase_t < 10 or len(window) < 10:
             return
@@ -2721,13 +2785,19 @@ class Plugin:
     def _hotplug_check(self):
         self.hp_pending = False
         ext = C.external_display()
+        if not ext and getattr(self, "hp_ext", None) and \
+                time.monotonic() < getattr(self, "resume_hold", 0) + 5:
+            # після сну док/ТВ з'являється не одразу — не повертаємо звук і екран на консоль передчасно
+            self.hp_pending = True
+            asyncio.get_event_loop().call_later(5.0, self._hotplug_check)
+            return
         if ext == getattr(self, "hp_ext", None):
             decky.logger.info("телевізор: подія екрана, стан без змін")
             return
         self.hp_ext = ext
         decky.logger.info(f"телевізор: {'підключено ' + str(ext) if ext else 'відключено'}")
         self._tv_apply(ext)
-        self._dock_audio(bool(ext))
+        asyncio.get_event_loop().run_in_executor(None, self._dock_audio, bool(ext))
         emit = getattr(decky, "emit", None)
         loop = getattr(self, "loop", None) or asyncio.get_event_loop()
         if emit:

@@ -152,10 +152,30 @@ def _check_enabled():
     return _item("enabled", "ok", "Керування FPS увімкнено")
 
 
+def _check_sd_sleep():
+    """SD-картка відвалюється після сну (SteamOS#2233, Legion Go S): у журналі ядра mmc … -110."""
+    import subprocess
+    try:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
+        out = subprocess.run(["journalctl", "-k", "-b", "--no-pager", "-g", "mmc0.*(-110|stuck)"],
+                             env=env, capture_output=True, text=True, timeout=5).stdout
+    except Exception:  # noqa: BLE001
+        return None
+    if "mmc0" in out:
+        return _item("sd_sleep", "warn", "SD-картка збоїть після сну",
+                     "Після пробудження зчитувач SD не відповідав (відома проблема SteamOS на Legion Go S). "
+                     "Гра з картки може зависнути після сну — ігри, які кладеш у сон, тримай на внутрішньому SSD.")
+    return None
+
+
 def check(appid=None):
     items = [_check_launcher(), _check_mangohud(), _check_fg(), _check_enabled()]
     if appid and str(appid) not in ("0", ""):
         items += _check_game(str(appid))
+    sd = _check_sd_sleep()
+    if sd:
+        items.append(sd)
     lg = _check_log()
     if lg:
         items.append(lg)
