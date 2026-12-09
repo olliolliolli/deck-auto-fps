@@ -293,6 +293,8 @@ def run_unity(cmd, appid, args, log=print):
     if not install:
         return
     want = cmd == "apply" and settings.get("unity_tweak", True) and not entry.get("restore_pending")
+    if want and C.game_facts(str(appid)).get("ac"):
+        want = False                       # античит: файли гри не змінюємо
     files = entry.get("files", {})
     if not want:
         for path, saved in files.items():

@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""MAKO Frame Generation (github.com/eugeniosegala/MAKO, GPL-3): AutoFPS лише керує офіційною
+установкою — версії, перевірка оновлень, множник генерації з його conf.toml. Код MAKO не копіюємо;
+оновлення ставить сам Decky (utilities/install_plugin), налаштування пише сам MAKO через свій API."""
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import autofps_common as C  # noqa: E402
+
+REPO = "eugeniosegala/MAKO"
+API = f"https://api.github.com/repos/{REPO}/releases?per_page=15"
+CHECK_TTL = 6 * 3600
+PLUGIN_NAME = "MAKO - Frame Generation"
+PLUGIN_DIR = os.path.join(C.HOME, "homebrew", "plugins", "Mako")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(C.HOME, ".config"), "mako-render",
+                    "conf.toml")
+ENGINE = os.path.join(C.HOME, ".local", "share", "mako-render", "installed-engine.json")
+RUN = os.path.join(C.HOME, ".local", "bin", "mako-run")
+
+
+def state_file():
+    return os.path.join(C.CFG_DIR, "mako.json")
+
+
+def _vt(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3]) or (0,)
+
+
+def plugin_version():
+    for name in ("package.json", "plugin.json"):
+        v = C.load_json(os.path.join(PLUGIN_DIR, name), {}).get("version")
+        if v:
+            return str(v)
+    return None
+
+
+def renderer_version():
+    return C.load_json(ENGINE, {}).get("version")
+
+
+def check_latest(force=False):
+    """Останній plugin-v* реліз MAKO (кеш 6 год): {version, url, sha256, size, page, error}."""
+    st = C.load_json(state_file(), {})
+    lat = st.get("latest") or {}
+    if not force and time.time() - lat.get("checked_at", 0) < CHECK_TTL:
+        return lat
+    try:
+        import optiscaler as O
+        rels = json.loads(O.http_get(API, timeout=20))
+        best = None
+        for rel in rels:
+            tag = rel.get("tag_name", "")
+            if not tag.startswith("plugin-v") or rel.get("draft") or rel.get("prerelease"):
+                continue
+            ver = tag[len("plugin-v"):]
+            asset = next((a for a in rel.get("assets", [])
+                          if re.fullmatch(r"MAKO-Decky-v[\d.]+\.zip", a.get("name", ""))), None)
+            if asset and (best is None or _vt(ver) > _vt(best[0])):
+                best = (ver, asset, rel.get("html_url", ""))
+        if not best:
+            raise RuntimeError("немає релізу plugin-v* з MAKO-Decky-*.zip")
+        ver, asset, page = best
+        d = str(asset.get("digest") or "")
+        lat = {"version": ver, "url": asset["browser_download_url"], "size": int(asset.get("size") or 0),
+               "sha256": d.split(":", 1)[1] if d.startswith("sha256:") else "", "page": page,
+               "checked_at": time.time(), "error": ""}
+    except Exception as e:  # noqa: BLE001
+        lat = dict(lat, checked_at=time.time(), error=str(e)[:200])
+    st["latest"] = lat
+    C.save_json(state_file(), st)
+    return lat
+
+
+def _profile(conf_text, power="handheld"):
+    """Поля поточного профілю MAKO (з [profile.handheld]/[profile.docked], якщо розділено)."""
+    try:
+        import tomllib
+        data = tomllib.loads(conf_text)
+    except Exception:  # noqa: BLE001
+        return {}
+    cur = data.get("current_profile", "mako")
+    prof = next((p for p in data.get("profile", []) if p.get("name") == cur), None) or {}
+    variant = prof.get(power) if isinstance(prof.get(power), dict) else {}
+    return {**{k: v for k, v in prof.items() if not isinstance(v, dict)}, **variant}
+
+
+def multiplier(ac=False):
+    """Скільки кадрів на екрані на один кадр гри з MAKO (1 — генерацію вимкнено)."""
+    p = _profile(C.read_text(CONF), "docked" if ac else "handheld")
+    if not p:
+        return 2
+    if p.get("frame_generation_enabled") is False or p.get("frame_generation_provisioned") is False:
+        return 1
+    if p.get("adaptive"):
+        return max(2, int(p.get("adaptive_max_multiplier") or 2))
+    return max(1, int(p.get("multiplier") or 2))
+
+
+def status():
+    lat = C.load_json(state_file(), {}).get("latest") or {}
+    pv = plugin_version()
+    return {"plugin": pv, "renderer": renderer_version(), "installed": bool(pv),
+            "run": os.path.isfile(RUN), "latest": lat.get("version"), "url": lat.get("url", ""),
+            "sha256": lat.get("sha256", ""), "check_error": lat.get("error", ""),
+            "update": bool(pv and lat.get("version") and _vt(lat["version"]) > _vt(pv)),
+            "name": PLUGIN_NAME}

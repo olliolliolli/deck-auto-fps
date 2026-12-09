@@ -145,6 +145,15 @@ def bottleneck(entry, last, target):
         new = "cpu"
     else:
         new = prev
+    if prev and new != prev:
+        # перемикання драбини стирає історію — лише якщо дві сесії поспіль кажуть те саме
+        if entry.get("bound_vote") != new:
+            entry["bound_vote"] = new
+            new = prev
+        else:
+            entry.pop("bound_vote", None)
+    else:
+        entry.pop("bound_vote", None)
     entry["bound"] = new
     entry["gpu_load"] = round(float(gpu))
     return new
@@ -1142,7 +1151,7 @@ def first_guess(target, device, n):
     return max(0, min(n - 1, int(round(frac * (n - 1)))))
 
 
-def decide(entry, target, n):
+def decide(entry, target, n, floor=0):
     """Повертає (нова_сходинка, пояснення). Змінює entry на місці.
 
     Усі заміри гри (на будь-якій сходинці й за будь-якої цілі) — це модель «FPS від сходинки».
@@ -1180,12 +1189,15 @@ def decide(entry, target, n):
 
     want = predict_level(hist, target, n, lvl)
     lo = max(failed) + 1 if failed else 0           # вище за якістю — вже не тягнули
+    lo = max(lo, min(int(floor or 0), n - 1))       # вище за налаштування гравця — ніколи
     hi = min(ok) if ok else n - 1                   # нижче за якістю — вже тягнули
     want = max(lo, min(hi, want))
     if lvl in ok and 0.97 <= r <= 1.2 and want < lvl:
         want = lvl                                  # малий запас — не ганяємось
     if want == lvl and lvl in failed:
         want = min(n - 1, lvl + 1)
+    if want < lvl and lvl <= floor:
+        want = lvl                                  # уже на налаштуваннях гравця — вище не йдемо
     if want == lvl:
         entry["converged"] = True
         if lvl in failed:
@@ -1439,6 +1451,7 @@ def run(appid, args, device=None, log=print):
         if entry.get("history"):
             entry["level"] = predict_level(entry["history"], target, int(entry.get("steps") or 12),
                                            int(entry.get("level", 0)))
+            entry["level"] = max(int(entry["level"]), int(entry.get("user_level") or 0))
         entry["target"] = target
 
     scale = lowres_scale(device) if getattr(adapter, "lowres_supported", True) \
@@ -1457,6 +1470,9 @@ def run(appid, args, device=None, log=print):
         for k in ("history", "failed", "ok", "converged", "ineffective", "last", "start_scaled"):
             entry.pop(k, None)
     entry["ladder_sig"] = sig
+    user_lvl = nearest_level(entry["original"], ladder)
+    if user_lvl is not None:
+        entry["user_level"] = user_lvl
     if RE_FSR2_KEY in ladder[0] and not entry.get("start_scaled") and not entry.get("history"):
         # старт: найнижчий дозволений режим FSR за повних (портативних) налаштувань
         modes_n = sum(1 for st in ladder if all(st.get(k) == ladder[0].get(k) for k in ladder[0] if k != RE_FSR2_KEY))
@@ -1466,11 +1482,13 @@ def run(appid, args, device=None, log=print):
     if not entry.get("start_scaled") and not entry.get("history"):
         # старт — від того, що стоїть у меню гри (напр. ти виставив максимум і натиснув
         # «Підібрати заново»); не вдалося порівняти — типова стартова сходинка пристрою
-        entry["level"] = first_guess(target, device, len(ladder))
+        # старт — з налаштувань гравця (гра без плагіна виглядала б так само); знижуємо лише,
+        # якщо FPS не дотягує до цілі. Не вдалося порівняти — типова сходинка пристрою
+        entry["level"] = user_lvl if user_lvl is not None else first_guess(target, device, len(ladder))
         entry.pop("last", None)
         entry.pop("start_from_user", None)
     entry["start_scaled"] = True
-    level, note = decide(entry, target, len(ladder))
+    level, note = decide(entry, target, len(ladder), entry.get("user_level") or 0)
 
     # Підбір на повній роздільності завершено → чи не краще ≈HD з вищою графікою?
     if track == "native" and entry.get("converged") and not entry.get("ineffective") \

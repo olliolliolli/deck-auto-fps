@@ -17,6 +17,8 @@ class Bottleneck(unittest.TestCase):
     def test_detect(self):
         e = {}
         self.assertEqual(A.bottleneck(e, {"p10": 40, "gpu": 98}, 50), "gpu")
+        # перемикання драбини — лише після двох однакових сесій поспіль
+        self.assertEqual(A.bottleneck(e, {"p10": 40, "gpu": 60}, 50), "gpu")
         self.assertEqual(A.bottleneck(e, {"p10": 40, "gpu": 60}, 50), "cpu")
         self.assertEqual(e["gpu_load"], 60)
         # GPU недовантажена, але ціль досягнута — це не упор, лишаємо як було

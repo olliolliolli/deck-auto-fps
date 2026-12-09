@@ -247,7 +247,8 @@ def fg_multiplier_now(settings):
     if os.environ.get("AUTOFPS_EXT_FG") != "1":
         return 1
     if settings.get("fg_tool") == "mako":
-        return 2
+        import mako
+        return mako.multiplier()
     import re
     text = read_text(os.path.join(HOME, ".config", "lsfg-vk", "conf.toml"))
     cur = re.search(r'^\s*current_profile\s*=\s*"([^"]+)"', text, re.M)
