@@ -82,6 +82,11 @@ def _check_fg():
                      f"У MAKO стоїть власний ліміт кадрів ({p['base_fps_cap']}). Тоді ліміт тримають два "
                      "плагіни одночасно і FPS може «пиляти». Постав у MAKO «Base FPS cap» = 0 — "
                      "ліміт тримає AutoFPS.")
+    if p and p.get("adaptive"):
+        return _item("fg", "warn", "MAKO: адаптивний множник",
+                     f"AutoFPS рахує ліміт за найбільшим множником ({p.get('adaptive_max_multiplier', 3)}×) — "
+                     "реальні кадри гри можуть бути обмежені нижче, ніж треба. Для рівного ліміту краще "
+                     "фіксований множник у вкладці MAKO.")
     return _item("fg", "ok", "Генерацію кадрів робить MAKO")
 
 
@@ -110,7 +115,7 @@ def _check_game(appid):
         if info:
             out.append(_item("facts", "ok", "PCGamingWiki: " + info[:120]))
     mode = _read(os.path.join(C.CFG_DIR, f"mode_{appid}"))
-    if mode in ("nolsfg", "safe"):
+    if mode == "safe":
         what = "у безпечному режимі (AutoFPS нічого не змінює)"
         out.append(_item("mode", "warn", f"Гра запускається {what}",
                          "Режим знизився після двох швидких закриттів гри поспіль. Якщо гра вже "

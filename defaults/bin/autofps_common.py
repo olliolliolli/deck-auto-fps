@@ -11,7 +11,6 @@ CURRENT_FILE = os.path.join(CACHE_DIR, "current.json")
 SETTINGS_FILE = os.path.join(CFG_DIR, "settings.json")
 GAMES_FILE = os.path.join(CFG_DIR, "games.json")
 TUNE_FILE = os.path.join(CFG_DIR, "tune.json")
-LSFG_CONF = os.path.join(CFG_DIR, "lsfg-vk.toml")
 PROFILES_DIR = os.path.join(CFG_DIR, "profiles")
 GAME_SETTINGS_FILE = os.path.join(CFG_DIR, "game_settings.json")
 
@@ -67,7 +66,7 @@ def unlock_files(paths):
 def set_home(home):
     """Бекенд Decky знає домашню теку користувача явно — перевизначаємо шляхи."""
     global HOME, CFG_DIR, CACHE_DIR, LOG_DIR, CURRENT_FILE, SETTINGS_FILE
-    global GAMES_FILE, TUNE_FILE, LSFG_CONF, PROFILES_DIR, GAME_SETTINGS_FILE
+    global GAMES_FILE, TUNE_FILE, PROFILES_DIR, GAME_SETTINGS_FILE
     HOME = home
     CFG_DIR = os.path.join(HOME, ".config", "autofps")
     CACHE_DIR = os.path.join(HOME, ".cache", "autofps")
@@ -76,7 +75,6 @@ def set_home(home):
     SETTINGS_FILE = os.path.join(CFG_DIR, "settings.json")
     GAMES_FILE = os.path.join(CFG_DIR, "games.json")
     TUNE_FILE = os.path.join(CFG_DIR, "tune.json")
-    LSFG_CONF = os.path.join(CFG_DIR, "lsfg-vk.toml")
     PROFILES_DIR = os.path.join(CFG_DIR, "profiles")
     GAME_SETTINGS_FILE = os.path.join(CFG_DIR, "game_settings.json")
 

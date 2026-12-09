@@ -144,14 +144,23 @@ class Review062(unittest.TestCase):
         self.p.game_started = time.time() - 120
         self.p.resume_t = 0
         self.p._apply()
-        self.atom = {"GAMESCOPE_FPS_LIMIT": 40}                     # змінив Steam сам (меню не відкривали)
-        self.assertGreater(self.n_after(), 0)                       # — повертаємо свій
+        self.atom = {"GAMESCOPE_FPS_LIMIT": 40}                     # хтось змінив ліміт
+        self.assertEqual(self.n_after(), 0)                         # перша перевірка — чекаємо
         self.assertIsNone(getattr(self.p, "limit_user", None))
-        self.p.qam_t = time.time()                                  # гравець натискав кнопки Steam
+        self.assertEqual(self.n_after(), 0)                         # те саме вдруге (кнопки не відомі) — гравець
+        self.assertEqual(self.p.limit_user, 40)
+
+    def test_steam_rewrite_restored_when_keys_work(self):
+        self.p.game_started = time.time() - 120
+        self.p.resume_t = 0
+        self.p.keys_ok = True                                       # події кнопок працюють
+        self.p._apply()
+        self.atom = {"GAMESCOPE_FPS_LIMIT": 40}                     # змінив Steam (меню не відкривали)
+        self.assertGreater(self.n_after(), 0)                       # — повертаємо свій
+        self.p.qam_t = time.time()                                  # гравець відкрив меню
         self.atom = {"GAMESCOPE_FPS_LIMIT": 45}
         self.assertEqual(self.n_after(), 0)
         self.assertEqual(self.p.limit_user, 45)
-        self.assertEqual(self.n_after(), 0)                         # і далі не перебиваємо
 
     def test_power_user_sticky(self):
         p = self.p

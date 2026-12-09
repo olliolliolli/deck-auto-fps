@@ -58,6 +58,9 @@ fi
 AUTOFPS_EXT_FG=0
 AUTOFPS_FG_TOOL=""
 if [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ]; then AUTOFPS_EXT_FG=1; AUTOFPS_FG_TOOL=mako; fi
+if [ -n "$LSFGVK_PROFILE$LSFGVK_CONFIG$LSFG_PROCESS" ] || [ "$ENABLE_LSFG" = "1" ]; then
+  log "увага: у грі шар Lossless (Decky LSFG-VK) — AutoFPS його не підтримує й генерацію не враховує"
+fi
 export AUTOFPS_EXT_FG AUTOFPS_FG_TOOL
 
 # --- автопідбір графіки (не в безпечному режимі: зміни конфігів теж можуть бути причиною)

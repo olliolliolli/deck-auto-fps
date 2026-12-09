@@ -144,7 +144,7 @@ const audioState = callable<[appid?: number | null], { latency: number; known: b
 const setAudioLatency = callable<[appid: number, ms: number], { ok: boolean; error?: string }>("set_audio_latency");
 const setSpeakersAwake = callable<[on: boolean], { ok: boolean; on?: boolean; error?: string }>("set_speakers_awake");
 const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audio");
-const qamSeen = callable<[], boolean>("qam_seen");
+const qamSeen = callable<[key?: number], boolean>("qam_seen");
 
 // MAKO має власний бекенд у Decky — його налаштування пишемо через його ж API (він сам перевіряє й
 // зберігає conf.toml, тож нічого не перезатирається)
@@ -959,8 +959,16 @@ function MakoTab() {
 
   const toggleGame = async (on: boolean) => {
     if (appid === null) return;
+    let launcher = MAKO_RUN;
+    try {
+      const lo = await makoCall<{ launch_option?: string }>("get_launch_option");
+      const m = (lo?.launch_option ?? "").match(/^(\S*mako-run)\b/);
+      if (m) launcher = m[1];                    // той самий запис, що ставить сам MAKO
+    } catch {
+      /* MAKO не відповів — стандартний шлях */
+    }
     const cur = await readLaunchOptions(appid);
-    const ok = await writeOpts(appid, on ? addWrapper(cur, MAKO_RUN) : removeFgLaunchers(cur));
+    const ok = await writeOpts(appid, on ? addWrapper(cur, launcher) : removeFgLaunchers(cur));
     if (ok) {
       if (on) {
         await setGameEnabled(appid, true);
@@ -1081,8 +1089,8 @@ function MakoTab() {
             <ToggleField label="Оверлей MAKO" checked={!!cfg.overlay} onChange={(v: boolean) => set({ overlay: v })} />
           </PanelSectionRow>
           <Note>
-            У іграх з MAKO VRR і частотою екрана керує MAKO; AutoFPS лише тримає ліміт справжніх кадрів гри (тому «base FPS cap» у MAKO
-            лиши 0). Без MAKO усім керує AutoFPS.
+            У іграх з MAKO AutoFPS не чіпає VRR і частоту екрана — VRR іде за перемикачем Steam (MAKO «follow-steam»), а AutoFPS
+            лише тримає ліміт справжніх кадрів гри (тому «base FPS cap» у MAKO лиши 0). Без MAKO усім керує AutoFPS.
           </Note>
         </PanelSection>
       )}
@@ -1416,10 +1424,10 @@ export default definePlugin(() => {
   let keyReg: any = null;
   let keyT = 0;
   try {
-    keyReg = SteamClient.System.UI.RegisterForSystemKeyEvents?.(() => {
+    keyReg = SteamClient.System.UI.RegisterForSystemKeyEvents?.((e: { eKey?: number }) => {
       if (Date.now() - keyT < 3000) return;
       keyT = Date.now();
-      qamSeen().catch(() => false);
+      qamSeen(e?.eKey ?? -1).catch(() => false);   // перевірено на Legion Go S: «…» → eKey 1
     });
   } catch {
     /* старий Steam без цієї події */

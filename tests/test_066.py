@@ -127,6 +127,96 @@ class Lavd(unittest.TestCase):
         self.assertEqual(p.sched_variant, "none")                 # наступна — без LAVD
 
 
+class FakeIO:
+    """Черга, яку тест «прокручує» вручну — як справжній потік io, але детерміновано."""
+    def __init__(self):
+        self.q = []
+
+    def submit(self, fn):
+        self.q.append(fn)
+
+    def run(self):
+        while self.q:
+            self.q.pop(0)()
+
+
+class LavdReview(unittest.TestCase):
+    def mk(self):
+        p = plugin()
+        p.appid, p.games, p.io = "7", {}, FakeIO()
+        p.settings["lavd_ab"] = True
+        p.mem = {}
+        p._remember_orig = lambda k, v: p.mem.setdefault(k, v)
+        p._forget_orig = lambda k: p.mem.pop(k, None)
+        p.st = {"cur": "none"}
+        p.sched = types.SimpleNamespace(available=True, get=lambda: p.st["cur"],
+                                        set=lambda v: p.st.update(cur=v) or True)
+        p.sess_win = []
+        return p
+
+    def test_end_before_begin_job_ran_still_restores(self):
+        p = self.mk()
+        p._sched_begin()
+        p._sched_end()                           # гра закрилась, черга ще не відпрацювала
+        self.assertEqual(p.st["cur"], "none")
+        p.io.run()
+        self.assertEqual(p.st["cur"], "none")    # FIFO: спершу lavd, потім повернення
+        self.assertEqual(p.mem, {})              # запис забуто лише після повернення
+
+    def test_record_kept_if_restore_fails(self):
+        p = self.mk()
+        p._sched_begin()
+        p.io.run()
+        self.assertEqual(p.mem, {"sched": "none"})   # на диску — до зміни
+        p.sched.set = lambda v: False
+        p._sched_end()
+        p.io.run()
+        self.assertEqual(p.mem, {"sched": "none"})   # не повернули — запис лишається для старту
+
+    def test_safe_mode_no_lavd(self):
+        p = self.mk()
+        p._sched_begin("safe")
+        p.io.run()
+        self.assertEqual(p.st["cur"], "none")
+        self.assertIsNone(p.sched_variant)
+
+    def test_crash_with_lavd_picks_none(self):
+        p = self.mk()
+        p._save = []
+        p._sched_begin()
+        p.io.run()
+        orig = main._save_json
+        main._save_json = lambda *a: None
+        try:
+            p._sched_end(crashed=True)
+        finally:
+            main._save_json = orig
+        self.assertEqual(p.games["7"]["sched"]["pick"], "none")
+
+    def test_decide_same_conditions_only(self):
+        D = main.Plugin._sched_decide
+        ab = {"lavd": [{"p5": 60, "cond": "ac:60:1"}, {"p5": 60, "cond": "ac:60:1"}],
+              "none": [{"p5": 40, "cond": "bat:60:1"}, {"p5": 40, "cond": "bat:60:1"}]}
+        self.assertIsNone(D(ab))                 # різні умови (зарядка/батарея) — не порівнюємо
+
+
+class RestartDisplay(unittest.TestCase):
+    def test_disp_orig_survives_restart(self):
+        import json
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        p = plugin()
+        p.RESTORE_FILE = os.path.join(tmp, "r.json")
+        with open(p.RESTORE_FILE, "w") as f:
+            json.dump({"display": {"GAMESCOPE_FPS_LIMIT": 0}}, f)
+        p.pw = types.SimpleNamespace(available=False)
+        p.gc = types.SimpleNamespace(available=False)
+        p._restore_after_restart()
+        self.assertEqual(p.disp_orig, {"GAMESCOPE_FPS_LIMIT": 0})   # не наш ліміт як «оригінал»
+        with open(p.RESTORE_FILE) as f:
+            self.assertIn("display", json.load(f))
+
+
 class Watts(unittest.TestCase):
     def test_lower_level_not_cheaper_settles(self):
         p = plugin()
@@ -153,7 +243,7 @@ class NoLossless(unittest.TestCase):
         for rel in ("main.py", "defaults/bin/autofps", "defaults/bin/autofps_common.py", "src/index.tsx"):
             with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
                 text = f.read()
-            for bad in ("write_lsfg", "lsfg_status", "LSFGVK_CONFIG", "lsfg-vk-cli", "fg_allow_3x"):
+            for bad in ("write_lsfg", "lsfg_status", "export LSFGVK_CONFIG", "lsfg-vk-cli", "fg_allow_3x"):
                 self.assertNotIn(bad, text, f"{rel}: {bad}")
 
     def test_wrapper_detects_mako(self):
