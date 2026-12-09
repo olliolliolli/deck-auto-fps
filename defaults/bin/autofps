@@ -202,12 +202,27 @@ fi
 
 # --- запуск (дочірнім процесом, щоб знати, чи гра не впала одразу)
 START=$(date +%s)
+# Вихід через меню Steam шле обгортці SIGTERM — без перехоплення вона гинула раніше за гру й
+# не виконувала дій після гри (журнал, роздільність 16:10, падіння). Тепер сигнал іде грі, а ми чекаємо.
+GAME_PID=""
+on_signal() { [ -n "$GAME_PID" ] && kill -TERM "$GAME_PID" 2>/dev/null; log "сигнал від Steam — завершую гру"; }
+trap on_signal TERM INT HUP
+# фонова команда в bash без job control стартує з ігнорованими SIGINT/SIGQUIT — повертаємо
+# стандартну реакцію (Steam зупиняє гру саме через SIGINT)
+DEFSIG=()
+env --default-signal=INT true >/dev/null 2>&1 && DEFSIG=(env --default-signal=INT,QUIT)
 if [ "$USE_MANGO" = 1 ]; then
-  mangohud "$@"
+  "${DEFSIG[@]}" mangohud "$@" <&0 &
 else
-  "$@"
+  "${DEFSIG[@]}" "$@" <&0 &
 fi
-RC=$?
+GAME_PID=$!
+RC=0
+while :; do
+  wait "$GAME_PID"; RC=$?
+  kill -0 "$GAME_PID" 2>/dev/null || break     # wait перервав сигнал — гра ще працює, чекаємо далі
+done
+trap - TERM INT HUP
 DUR=$(( $(date +%s) - START ))
 log "гра завершилась через ${DUR} с, код $RC"
 [ -f "$DIR/journal.py" ] && timeout 20 python3 "$DIR/journal.py" end "$APPID" "$DUR" "$RC" "$FAST_EXIT" >>"$LOG" 2>&1
@@ -216,15 +231,15 @@ log "гра завершилась через ${DUR} с, код $RC"
 #     щоб не затримувати Steam
 if [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ]; then
   REG="${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/Steam/steamapps/compatdata/$APPID}/pfx/user.reg"
-  (
+  # окремою сесією (setsid): Steam не має вважати гру «ще запущеною», поки ми чекаємо wineserver
+  setsid -f bash -c '
     for _ in $(seq 1 30); do
       pgrep -x wineserver >/dev/null 2>&1 || break
       sleep 1
     done
     sleep 2
-    timeout 10 python3 "$DIR/res_fix.py" restore "$APPID" "$@"
-  ) >>"$LOG" 2>&1 </dev/null &
-  disown 2>/dev/null
+    timeout 10 python3 "$0" restore "$@"
+  ' "$DIR/res_fix.py" "$APPID" "$@" >>"$LOG" 2>&1 </dev/null
 fi
 
 # Одне швидке закриття — ще не падіння (користувач міг вийти сам: Steam завершує гру

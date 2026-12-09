@@ -244,6 +244,8 @@ class LogReader:
         self.cols = None
         self.buf = ""
         self.hw = []      # [(частота GPU МГц, частота CPU МГц, навантаження GPU %)] — забирає _tick
+        self.swap_min = None  # підкачка (ГБ) за сесію: мінімум і пік — гра вичерпала пам'ять?
+        self.swap_peak = 0.0
 
     def reset(self):
         self.__init__()
@@ -295,6 +297,10 @@ class LogReader:
                 gpu = None
                 if "gpu_load" in self.cols:
                     gpu = float(parts[self.cols["gpu_load"]])
+                if "swap_used" in self.cols:
+                    sw = float(parts[self.cols["swap_used"]])
+                    self.swap_min = sw if self.swap_min is None else min(self.swap_min, sw)
+                    self.swap_peak = max(self.swap_peak, sw)
                 if 0 < fps < 1000:
                     out.append((fps, gpu))
                     clk = float(parts[self.cols["gpu_core_clock"]]) if "gpu_core_clock" in self.cols else None
@@ -967,6 +973,106 @@ class Plugin:
         if spl and prof and P.PowerCtl.spl.get(prof) != spl:
             P.PowerCtl.spl[prof] = spl
             _save_json(os.path.join(CFG_DIR, "spl.json"), P.PowerCtl.spl)
+
+    MEM_SWAP_GB = 3.0     # гра додала стільки підкачки…
+    MEM_STALL_S = 5.0     # …і система справді простоювала через пам'ять (PSI full) — тоді знижуємо текстури
+
+    @staticmethod
+    def _psi_full_s():
+        """Скільки секунд з завантаження всі задачі стояли через нестачу пам'яті (/proc/pressure/memory)."""
+        try:
+            with open("/proc/pressure/memory") as f:
+                for ln in f:
+                    if ln.startswith("full"):
+                        return int(ln.rsplit("total=", 1)[1]) / 1e6
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+
+    def _memory_check(self):
+        """Після гри: якщо вона загнала систему в підкачку — з наступного запуску текстури на рівень
+        нижче (найбільший споживач пам'яті на APU зі спільною пам'яттю)."""
+        r = getattr(self, "reader", None)
+        if not r or r.swap_min is None or not self.appid:
+            return
+        grew = r.swap_peak - r.swap_min
+        psi0, psi1 = getattr(self, "psi0", None), self._psi_full_s()
+        stall = (psi1 - psi0) if psi0 is not None and psi1 is not None else 0.0
+        dur = max(1.0, time.time() - self.game_started)
+        hungry = grew >= self.MEM_SWAP_GB and stall >= max(self.MEM_STALL_S, 0.005 * dur)
+        drop = {}
+
+        def upd(e):
+            if not e.get("engine", "").startswith("unreal") or not self.settings.get("autotune", True):
+                return
+            old = int(e.get("mem_drop", 0))
+            if hungry:
+                e["mem_ok"] = 0
+                if old < 2:
+                    e["mem_drop"] = old + 1
+                    drop["n"] = old + 1
+            elif old and dur >= 600:
+                e["mem_ok"] = int(e.get("mem_ok", 0)) + 1
+                if e["mem_ok"] >= 3:            # 3 довгі сесії без простою — текстури назад на рівень
+                    e["mem_drop"], e["mem_ok"] = old - 1, 0
+        self._modify_tune(self.appid, upd)
+        decky.logger.info(f"пам'ять: підкачка +{grew:.1f} ГБ (пік {r.swap_peak:.1f}), простій {stall:.1f} с"
+                          f" — mem_drop={drop.get('n', '-')}")
+        if drop:
+            self._notify("AutoFPS: гра вичерпала пам'ять",
+                         f"Підкачка доходила до {r.swap_peak:.1f} ГБ, система простоювала {stall:.0f} с — "
+                         "з наступного запуску текстури на рівень нижче")
+
+    UI_MEM_WARN_MB = 3000     # інтерфейс Steam (steamwebhelper) більший — попередити (далі підвисання)
+
+    @staticmethod
+    def _steamui_mb():
+        """Найбільший процес steamwebhelper (МБ анонімної пам'яті) — без root, з /proc."""
+        best = 0
+        for d in glob.glob("/proc/[0-9]*"):
+            try:
+                with open(os.path.join(d, "comm")) as f:
+                    if f.read().strip() != "steamwebhelper":
+                        continue
+                with open(os.path.join(d, "status")) as f:
+                    for ln in f:
+                        if ln.startswith("RssAnon:"):
+                            best = max(best, int(ln.split()[1]) // 1024)
+                            break
+            except (OSError, ValueError, IndexError):
+                continue
+        return best
+
+    def _steamui_watch(self, now):
+        """Раз на хвилину: журнал пам'яті інтерфейсу Steam (щоб знайти, після чого він роздувається),
+        і одне попередження за сесію інтерфейсу, якщо він перевищив поріг."""
+        if now - getattr(self, "ui_mem_t", 0) < 60:
+            return
+        self.ui_mem_t = now
+        mb = self._steamui_mb()
+        if not mb:
+            return
+        path = os.path.join(CACHE_DIR, "steamui_mem.log")
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 200000:
+                with open(path, encoding="utf-8") as f:
+                    tail = f.readlines()[-500:]
+                with open(path, "w", encoding="utf-8") as f:
+                    f.writelines(tail)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%F %T')} {mb} MB гра={self.appid or '-'} фаза={self.phase}\n")
+        except OSError:
+            pass
+        last = getattr(self, "ui_mem_last", 0)
+        if mb < last * 0.5:
+            self.ui_mem_warned = False        # інтерфейс перезапустився — можна попередити знову
+        self.ui_mem_last = mb
+        if mb >= self.UI_MEM_WARN_MB and not getattr(self, "ui_mem_warned", False):
+            self.ui_mem_warned = True
+            decky.logger.warning(f"інтерфейс Steam займає {mb} МБ")
+            self._notify("AutoFPS: інтерфейс Steam роздувся",
+                         f"Він займає {mb / 1024:.1f} ГБ пам'яті (норма — до 0,5 ГБ), тому може підвиснути, "
+                         "особливо після виходу з гри. Перезапусти Steam: кнопка живлення → «Перезапустити Steam»")
 
     def _not_cheaper(self, nxt):
         """Нижча сходинка за замірами з батареї не економить ≥0,5 Вт — тоді лишаємо запас FPS."""
@@ -2309,6 +2415,7 @@ class Plugin:
         now = time.time()
         cur = self._detect_game()
 
+        self._steamui_watch(now)
         if not cur:
             self._report_rollback()         # журнал пише звіт уже після виходу з гри
             if self.appid is not None:
@@ -2320,6 +2427,7 @@ class Plugin:
                     self._record_tune(self.tm_pending[0])
                     decky.logger.info(f"замір графіки при виході: {self.tm_pending[0]:.1f} FPS "
                                       f"({self.tm_pending[1]} вікон)")
+                self._memory_check()
                 crash = _load_json(os.path.join(CACHE_DIR, "last_crash.json"), None) or {}
                 self._sched_end(crashed=str(crash.get("appid")) == str(self.appid)
                                 and int(crash.get("t", 0)) >= int(self.game_started))
@@ -2352,6 +2460,7 @@ class Plugin:
                 decky.logger.info(f"окремі налаштування гри: {self.settings.overlay}")
             self.sfg = their_multiplier() if cur.get("ext_fg") else 0     # множник MAKO
             decky.logger.info(f"game start: {json.dumps(cur)}")
+            self.psi0 = self._psi_full_s()
             self._sched_begin(cur.get("mode", "full"))
             if self.sfg >= 2:
                 self.mult = self.sfg

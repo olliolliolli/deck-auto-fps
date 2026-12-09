@@ -1211,6 +1211,21 @@ def decide(entry, target, n, floor=0):
     return want, f"≈{p10:.0f} FPS на сходинці {lvl + 1} при цілі {target}: {verb} до сходинки {want + 1}/{n}"
 
 
+def mem_limited(values, drop):
+    """Гра вичерпувала пам'ять (підкачка): текстури й стрімінг на drop рівнів нижче (не нижче 0)."""
+    if not drop:
+        return values
+    out = dict(values)
+    for k, v in values.items():
+        name = k.split(".", 1)[-1].lower()
+        if "texture" in name or name == "streamingquality":
+            try:
+                out[k] = str(max(0, int(float(v)) - drop))
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
 def nearest_level(values, ladder):
     """Сходинка драбини, найближча до поточних налаштувань гри (None — не порівняти)."""
     best, best_d = None, None
@@ -1529,7 +1544,7 @@ def run(appid, args, device=None, log=print):
                     "роздільність. " + (nat.get("note") or ""))
         entry["decision_note"] = note
 
-    values = ladder[level]
+    values = mem_limited(ladder[level], int(entry.get("mem_drop", 0)))
     adapter.write(cfg, values)
     # перевірка запису: прочитати файл назад — чи справді в ньому те, що ми записали
     try:
