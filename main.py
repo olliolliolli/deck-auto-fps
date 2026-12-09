@@ -2068,21 +2068,26 @@ class Plugin:
         self.bad_windows = 0
         self.mon_avgs = []
         self.applied_key = None                  # ліміт перезаписати (система могла скинути)
-        if getattr(self, "phase", None) == "waiting":
+        if getattr(self, "phase", None) in ("warmup", "probe"):
+            self.phase, self.phase_t = "warmup", time.time()   # замір FPS — з нуля, після сну
+        elif getattr(self, "phase", None) == "waiting":
             self.phase_t += gap                  # час сну — не «3 хв без кнопки»
-        if getattr(self, "game_started", 0):
-            self.game_started += gap             # і не «вже давно граємо»
+        # після сну ТВ/док могли відключити без події DRM — перевірити екран ще раз
+        try:
+            asyncio.get_event_loop().call_later(self.RESUME_HOLD_S + 6, self._hotplug_check)
+        except RuntimeError:
+            pass
 
     def _reapply_after_resume(self):
         """Через кілька секунд після пробудження — повернути наші налаштування, якщо система
         їх скинула (SteamOS відомо скидала ліміти живлення після сну). Виконується в потоці."""
         if self.appid is None:
             return
-        if self.pw.available and self.tdp_cur is not None and self.tdp_state not in ("off",):
-            self.pw.apply(self.tdp_cur)
-        if self.gc.available and self.gpu_cur is not None:
-            if self.gc.level() != "manual" or self.gc.clock() != self.gpu_cur:
-                self.gc.set_clock(self.gpu_cur)
+        tdp, gpu, pw, gc = self.tdp_cur, self.gpu_cur, self.pw, self.gc
+        if pw.available and tdp is not None and self.tdp_state != "off":
+            pw.apply(tdp)
+        if gc.available and gpu is not None and (gc.level() != "manual" or gc.clock() != gpu):
+            gc.set_clock(gpu)
         decky.logger.info("після сну: налаштування живлення перевірено")
 
     def _just_resumed(self, now=None):
@@ -2188,7 +2193,7 @@ class Plugin:
         if not cur:
             self._report_rollback()         # журнал пише звіт уже після виходу з гри
             if self.appid is not None:
-                self._version_health()
+                self.loop.run_in_executor(None, self._version_health)
                 self._opti_selfcheck(now)
                 self._report_crash()
                 if self.tuning and self.tm_pending and self.tm_saved_n == 0:
@@ -2446,6 +2451,9 @@ class Plugin:
         # Steam може перезаписати ліміт — підтверджуємо раз на 5 с
         if now - self.last_apply > 5:
             self._apply()
+        if self._just_resumed(now):
+            self.samples = []                    # ривки після сну — не привід знижувати рівень
+            return
         window = [s for s in self.samples if now - s[0] <= 10]
         if now - self.phase_t < 10 or len(window) < 10:
             return

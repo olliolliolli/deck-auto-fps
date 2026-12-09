@@ -47,6 +47,15 @@ class Resume(unittest.TestCase):
         self.assertTrue(p.resume_reapply)
         self.assertGreater(p.resume_hold, time.monotonic())
 
+    def test_game_started_not_shifted_and_probe_restarts(self):
+        p = plugin()
+        p._on_resume(600)
+        self.assertEqual(p.game_started, 50.0)             # інакше OptiScaler «не завантажився»
+        p = plugin()
+        p.phase = "probe"
+        p._on_resume(600)
+        self.assertEqual(p.phase, "warmup")
+
     def test_no_decisions_right_after_resume(self):
         p = plugin()
         p._on_resume(600)

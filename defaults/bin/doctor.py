@@ -156,8 +156,10 @@ def _check_sd_sleep():
     """SD-картка відвалюється після сну (SteamOS#2233, Legion Go S): у журналі ядра mmc … -110."""
     import subprocess
     try:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
         out = subprocess.run(["journalctl", "-k", "-b", "--no-pager", "-g", "mmc0.*(-110|stuck)"],
-                             capture_output=True, text=True, timeout=5).stdout
+                             env=env, capture_output=True, text=True, timeout=5).stdout
     except Exception:  # noqa: BLE001
         return None
     if "mmc0" in out:
