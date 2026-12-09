@@ -3,6 +3,7 @@
 import logging
 import os
 import sys
+import time
 import types
 import unittest
 
@@ -135,8 +136,20 @@ class Review062(unittest.TestCase):
         self.assertGreater(self.n_after(), 0)                       # після «вимкнути/увімкнути»
         self.p.device = main.tv_profile(self.p.device, 120, False)
         self.assertGreater(self.n_after(), 0)                       # підключили ТВ
+        self.p.game_started = time.time()
         self.atom = {"GAMESCOPE_FPS_LIMIT": 30}
-        self.assertGreater(self.n_after(), 0)                       # Steam змінив ліміт — відновлюємо
+        self.assertGreater(self.n_after(), 0)                       # Steam змінив ліміт при старті — відновлюємо
+
+    def test_user_limit_respected(self):
+        self.p.game_started = time.time() - 120
+        self.p.resume_t = 0
+        self.p._apply()
+        self.atom = {"GAMESCOPE_FPS_LIMIT": 40}                     # гравець у швидкому меню Steam
+        self.assertEqual(self.n_after(), 0)                         # перша перевірка — ще не певні
+        self.assertIsNone(getattr(self.p, "limit_user", None))
+        self.assertEqual(self.n_after(), 0)                         # друга з тим самим значенням — гравець
+        self.assertEqual(self.p.limit_user, 40)
+        self.assertEqual(self.n_after(), 0)                         # і далі не перебиваємо
 
     def test_power_user_sticky(self):
         p = self.p

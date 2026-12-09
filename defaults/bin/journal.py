@@ -43,7 +43,7 @@ def _session_dir(appid, session):
 def _ours(path):
     """Файли самого AutoFPS (конфіги, кеш, журнал) не журналюються."""
     p = os.path.realpath(path)
-    for d in (C.CFG_DIR, C.CACHE_DIR):
+    for d in (C.CFG_DIR, C.CACHE_DIR, os.path.join(C.HOME, ".local", "share", "autofps")):
         d = os.path.realpath(d)
         if p == d or p.startswith(d + os.sep):
             return True

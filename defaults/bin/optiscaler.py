@@ -1913,6 +1913,17 @@ def analyze_direct(appid, game, duration, crashed, log=print):
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "ensure":
         try:
+            import hlx
+            if hlx.load_game(sys.argv[2]).get("enabled"):
+                # HLX FSR 4 Lite (HelixSR) — окремий шлях, старий OptiScaler AutoFPS тут не потрібен
+                stem, method = hlx.ensure(sys.argv[2], log=lambda m: print(m, file=sys.stderr))
+                print(f"DLL={stem or ''}")
+                print("FG=0")
+                print(f"METHOD={method if (stem or method) else ''}")
+                return
+        except Exception as e:  # noqa: BLE001
+            print(f"HLX error: {e!r}", file=sys.stderr)
+        try:
             stem, fg = ensure(sys.argv[2], sys.argv[3:], log=lambda m: print(m, file=sys.stderr))
             method, env = launch_extras(sys.argv[2])
         except Exception as e:  # noqa: BLE001

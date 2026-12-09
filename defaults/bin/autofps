@@ -107,10 +107,21 @@ if [ "$MODE" != "safe" ] && [ -f "$DIR/optiscaler.py" ]; then
     esac
   done < <(echo "$OPTI_OUT" | sed -n 's/^ENV=//p')
 fi
+if [ "$MODE" = "safe" ] && [ -f "$DIR/hlx.py" ]; then
+  # безпечний режим: HLX FSR 4 / REFramework прибрати з теки гри (Proton вантажить їх і без override);
+  # гра лишається «увімкненою» — повернеться, коли режим знову стане звичайним
+  timeout 60 python3 "$DIR/hlx.py" suspend "$APPID" >>"$LOG" 2>&1 || log "hlx suspend: помилка (ігнорую)"
+fi
 if [ -n "$OPTI_DLL" ]; then
   export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}${OPTI_DLL}=n,b"
 fi
-if [ "$OPTI_METHOD" = "bridge" ]; then
+if [ "$OPTI_METHOD" = "hlx-direct" ]; then
+  export SteamDeck=0
+  log "HLX FSR 4 Lite: замість FSR 3.1 гри (у грі вибери AMD FSR)${OPTI_DLL:+, override ${OPTI_DLL}=n,b}"
+elif [ "$OPTI_METHOD" = "hlx-scaler" ]; then
+  export SteamDeck=0
+  log "HLX FSR 4 Lite через OptiScaler HelixSR (${OPTI_DLL}=n,b; у грі вибери DLSS або FSR)"
+elif [ "$OPTI_METHOD" = "bridge" ]; then
   log "FSR 4 через міст FSR2→FSR4 (dinput8 з теки гри; у грі має бути ввімкнено FSR 2)"
 elif [ "$OPTI_METHOD" = "direct" ]; then
   export SteamDeck=0

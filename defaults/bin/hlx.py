@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""HLX FSR 4 Lite (HelixSR, github.com/lonewolf0622/HelixSR) — FSR 4.1.2 Lite (INT8) для RDNA2/3.
+
+Як у HelixSR-Decky (MIT), але в AutoFPS:
+  • direct — у грі є окрема amd_fidelityfx_upscaler_dx12.dll з FFX API (FSR 3.1): оригінал лишається
+    поруч як *.amd.dll (HLX передає йому роботу як запасний шлях), на її місці — HLX. У грі вибрати FSR.
+  • scaler — у грі DLSS / XeSS / FSR 2 / монолітна amd_fidelityfx_dx12.dll: OptiScaler зі збірки
+    HelixSR (dxgi.dll + тека OptiScaler/ з HLX). У грі вибрати DLSS (або FSR).
+  • Capcom (RE Engine) з FSR 3.1 — direct + REFramework (лише dinput8.dll з nightly praydog):
+    без нього HLX у цих іграх падає на старті.
+Файли беремо з офіційного релізу (перевірка sha256 від GitHub), або з уже перевіреного пакета
+HelixSR-Decky, якщо він є на пристрої. Сторонній код з архіву не виконується.
+
+Запуск: hlx.py ensure <appid>   — перед грою (з обгортки), друкує DLL=/METHOD=
+        hlx.py suspend <appid>  — безпечний режим: прибрати файли з гри, лишити увімкненим
+"""
+import glob
+import json
+import mmap
+import os
+import re
+import shutil
+import sys
+import time
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import autofps_common as C  # noqa: E402
+import optiscaler as O  # noqa: E402
+
+REPO = "lonewolf0622/HelixSR"
+API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
+CHECK_TTL = 6 * 3600
+# перевірені релізи: sha256 архіву і самої бібліотеки HLX (з HelixSR-Decky 0.1.53)
+KNOWN = {
+    "3.4.1": {"sha256": "31ab3fcee0aa385712c123c6717dc579c60aeaeff40f705dbe91753f96ac46da",
+              "size": 294792182,
+              "dll": "8b3def5f363e3221c484ef6d196360c4695ac0ea66c02d8a88c26f51fc63fc94"},
+}
+DLL = "amd_fidelityfx_upscaler_dx12.dll"
+AMD_COPY = "amd_fidelityfx_upscaler_dx12.amd.dll"
+HLX_REL = "HLX-FSR4/" + DLL
+SCALER = "helixsr-scaler/"
+MAGIC = b"HLXFSR4D"
+FFX_EXPORTS = (b"ffxCreateContext", b"ffxDestroyContext", b"ffxDispatch", b"ffxQuery")
+# вхід для OptiScaler: DLSS / XeSS / FSR 2 / FSR 3.1 одним файлом
+SCALER_INPUTS = {"nvngx_dlss.dll", "libxess.dll", "ffx_fsr2_api_x64.dll", "ffx_fsr2_api_dx12_x64.dll",
+                 "amd_fidelityfx_dx12.dll", "sl.interposer.dll"}
+# Capcom (RE Engine) з FSR 3.1, де HLX без REFramework падає (перевірено HelixSR) + решта RE Engine
+REF_GAMES = {"3764200", "2246340", "3357650", "2638890", "2054970"}
+PROXY = {"1174180": "winmm.dll"}          # RDR2: dxgi.dll не вантажиться
+SCALER_INI = {"Upscalers.Dx12Upscaler": "ffx", "FSR.UpscalerIndex": "0",   # 0 = HLX, 1 = рідний AMD
+              "Menu.UseHQFont": "false", "Log.LogToFile": "true", "Log.LogLevel": "2"}
+MARK = "AUTOFPS_HLX.json"
+SKIP_DIRS = {"optiscaler", "__installer", "redist", "_commonredist"}
+# файли/теки, які ставлять інші моди FSR (як у HelixSR manager.py) — поверх них не ставимо
+FOREIGN = ("dxgi.dll", "winmm.dll", "version.dll", "OptiScaler.ini", "fakenvapi.dll", "nvngx.dll")
+TMP = ".autofps.tmp"
+
+
+# ------------------------------------------------------------------ шляхи й стан
+
+def root():
+    return os.path.join(C.HOME, ".local", "share", "autofps", "hlx")
+
+
+def state_file():
+    return os.path.join(C.CFG_DIR, "hlx.json")
+
+
+def game_file(appid):
+    return os.path.join(C.CFG_DIR, "hlx_games", f"{appid}.json")
+
+
+def load_game(appid):
+    return C.load_json(game_file(appid), {})
+
+
+def save_game(appid, g):
+    C.save_json(game_file(appid), g)
+
+
+def _vt(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3]) or (0,)
+
+
+def has_magic(path):
+    try:
+        with open(path, "rb") as f:
+            f.seek(-24, os.SEEK_END)
+            return f.read(8) == MAGIC
+    except OSError:
+        return False
+
+
+def package(ver):
+    return os.path.join(root(), re.sub(r"[^0-9.]", "", ver))
+
+
+def installed_version():
+    best = None
+    for d in glob.glob(os.path.join(root(), "*")):
+        ver = os.path.basename(d)
+        if re.fullmatch(r"\d+\.\d+\.\d+", ver) and has_magic(os.path.join(d, HLX_REL)) and \
+                os.path.isfile(os.path.join(d, SCALER, "OptiScaler.dll")):
+            if best is None or _vt(ver) > _vt(best):
+                best = ver
+    return best
+
+
+# ------------------------------------------------------------------ оновлення
+
+def check_latest(force=False):
+    """Останній реліз HelixSR (кеш 6 год). {version, url, sha256, size, checked_at, error}."""
+    st = C.load_json(state_file(), {})
+    lat = st.get("latest") or {}
+    if not force and time.time() - lat.get("checked_at", 0) < CHECK_TTL:
+        return lat
+    try:
+        rel = json.loads(O.http_get(API_LATEST, timeout=20))
+        tag = rel.get("tag_name", "")
+        ver = tag.lstrip("v")
+        asset = next((a for a in rel.get("assets", []) if a.get("name") == f"HelixSR-{ver}.zip"), None)
+        if not re.fullmatch(r"\d+\.\d+\.\d+", ver) or not asset or rel.get("prerelease") or rel.get("draft"):
+            raise RuntimeError(f"у релізі {tag} немає HelixSR-{ver}.zip")
+        d = str(asset.get("digest") or "")
+        lat = {"version": ver, "url": asset["browser_download_url"], "size": int(asset.get("size") or 0),
+               "sha256": d.split(":", 1)[1] if d.startswith("sha256:") else "",
+               "checked_at": time.time(), "error": ""}
+    except Exception as e:  # noqa: BLE001
+        lat = dict(lat, checked_at=time.time(), error=str(e)[:200])
+    st["latest"] = lat
+    C.save_json(state_file(), st)
+    return lat
+
+
+def update_available():
+    lat = check_latest()
+    cur = installed_version()
+    return bool(lat.get("version")) and (cur is None or _vt(lat["version"]) > _vt(cur))
+
+
+def _helixsr_packages(ver):
+    """Уже перевірені пакети HelixSR-Decky (тієї ж версії) — без завантаження 300 МБ."""
+    sf = os.path.join(C.HOME, "homebrew", "settings", "HelixSR-Decky", "settings.json")
+    out = []
+    for p in (C.load_json(sf, {}).get("variant_packages_v1") or {}).values():
+        if isinstance(p, dict) and p.get("version") == ver and os.path.isdir(p.get("path", "")):
+            out.append(p)
+    return out
+
+
+def _wanted(name):
+    return name.startswith("HLX-FSR4/") or name.startswith(SCALER) or name in ("LICENSE", "THIRD_PARTY_NOTICES.md")
+
+
+def _finish(tmp, ver, log):
+    if not has_magic(os.path.join(tmp, HLX_REL)):
+        raise RuntimeError("у пакеті немає готової бібліотеки HLX FSR 4")
+    known = KNOWN.get(ver, {}).get("dll")
+    if known and O.sha256(os.path.join(tmp, HLX_REL)) != known:
+        raise RuntimeError("контрольна сума HLX FSR 4 не збігається з перевіреною")
+    dest = package(ver)
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(tmp, dest)
+    for d in glob.glob(os.path.join(root(), "*")):       # старі версії більше не потрібні
+        if d != dest and re.fullmatch(r"\d+\.\d+\.\d+", os.path.basename(d)):
+            shutil.rmtree(d, ignore_errors=True)
+    st = C.load_json(state_file(), {})
+    st["installed"] = ver
+    C.save_json(state_file(), st)
+    log(f"HLX FSR 4 Lite {ver} готовий")
+    return ver
+
+
+def _import(pkg, ver, log):
+    known = KNOWN.get(ver, {}).get("sha256")
+    if known and pkg.get("release_sha256") and pkg["release_sha256"] != known:
+        raise RuntimeError("пакет HelixSR зібрано з іншого (перевиданого) архіву")
+    tmp = package(ver) + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    files = pkg.get("files") or {}
+    for rel, sha in files.items():
+        if not _wanted(rel):
+            continue
+        src = os.path.join(pkg["path"], rel)
+        if not os.path.isfile(src) or O.sha256(src) != sha:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise RuntimeError(f"пакет HelixSR змінено: {rel}")
+        dst = os.path.join(tmp, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+    log(f"HLX FSR 4 Lite {ver}: узято перевірений пакет HelixSR-Decky")
+    return _finish(tmp, ver, log)
+
+
+def download(log=print):
+    """Найновіший HLX FSR 4 Lite → ~/.local/share/autofps/hlx/<версія>. Повертає версію."""
+    lat = check_latest(force=True)
+    ver = lat.get("version") or installed_version()
+    if not ver:
+        raise RuntimeError(lat.get("error") or "немає даних про реліз HelixSR")
+    if installed_version() == ver:
+        return ver
+    os.makedirs(root(), exist_ok=True)
+    for pkg in _helixsr_packages(ver):
+        try:
+            return _import(pkg, ver, log)
+        except Exception as e:  # noqa: BLE001
+            log(f"пакет HelixSR-Decky не підійшов: {e}")
+    known = KNOWN.get(ver, {})
+    want_sha = lat.get("sha256") or known.get("sha256")
+    if not want_sha:
+        raise RuntimeError("GitHub не дав контрольну суму релізу — не встановлюю неперевірене")
+    if known.get("sha256") and lat.get("sha256") and known["sha256"] != lat["sha256"]:
+        raise RuntimeError(f"архів HelixSR {ver} перевидано — контрольна сума не та, що перевірена")
+    size = lat.get("size") or known.get("size") or 300 << 20
+    cache = os.path.join(C.HOME, ".cache", "autofps")
+    os.makedirs(cache, exist_ok=True)
+    if shutil.disk_usage(cache).free < size * 1.6:
+        raise RuntimeError(f"мало місця: потрібно ~{size * 1.6 / 2**20:.0f} МБ на внутрішньому диску")
+    arc = os.path.join(cache, f"HelixSR-{ver}.zip")
+    tmp = package(ver) + ".tmp"
+    try:
+        log(f"завантажую HelixSR {ver} (~{size / 2**20:.0f} МБ)")
+        O.http_get(lat.get("url") or f"https://github.com/{REPO}/releases/download/v{ver}/HelixSR-{ver}.zip",
+                   arc, timeout=3600)
+        if O.sha256(arc) != want_sha:
+            raise RuntimeError("контрольна сума архіву HelixSR не збігається — відкинуто")
+        shutil.rmtree(tmp, ignore_errors=True)
+        with zipfile.ZipFile(arc) as z:
+            for info in z.infolist():
+                parts = info.filename.replace("\\", "/").split("/", 1)
+                if len(parts) < 2 or info.is_dir():
+                    continue
+                rel = parts[1]
+                if not _wanted(rel):
+                    continue
+                if rel.startswith("/") or ".." in rel.split("/") or (info.external_attr >> 16) & 0o170000 == 0o120000 \
+                        or info.file_size > 256 << 20:
+                    raise RuntimeError(f"небезпечний файл в архіві: {rel}")
+                dst = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with z.open(info) as src, open(dst, "wb") as out:
+                    shutil.copyfileobj(src, out, 1 << 20)
+        return _finish(tmp, ver, log)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if os.path.exists(arc):
+            os.remove(arc)
+
+
+# ------------------------------------------------------------------ аналіз гри
+
+def _ffx_api(path):
+    """Окрема бібліотека FSR 3.1 з FFX API (не монолітна, не HLX)."""
+    if has_magic(path):
+        return False
+    try:
+        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            return all(m.find(e) >= 0 for e in FFX_EXPORTS)
+    except (OSError, ValueError):
+        return False
+
+
+def _scan(install, depth=9):
+    """[(тека, {імена файлів у нижньому регістрі: справжнє ім'я})] без службових тек."""
+    base = install.rstrip("/").count("/")
+    for r, dirs, files in os.walk(install):
+        if r.count("/") - base >= depth:
+            dirs[:] = []
+        dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS and not d.lower().endswith("mod files")]
+        yield r, {f.lower(): f for f in files}
+
+
+def steam_busy(appid, install):
+    """Steam саме оновлює/завантажує гру — файли гри зараз чіпати не можна."""
+    lib = os.path.dirname(os.path.dirname(install.rstrip("/")))
+    dl = os.path.join(lib, "downloading", str(appid))
+    if os.path.isdir(dl) and any(os.scandir(dl)):
+        return "Steam завантажує оновлення гри"
+    acf = os.path.join(lib, f"appmanifest_{appid}.acf")
+    m = re.search(r'"StateFlags"\s+"(\d+)"', C.read_text(acf) or "")
+    if m and int(m.group(1)) != 4:
+        return "гра не повністю встановлена або оновлюється в Steam"
+    return ""
+
+
+def assess(appid, install, name=""):
+    """Що можна зробити з грою. route: direct | scaler | None (why — чому ні)."""
+    appid = str(appid)
+    res = {"route": None, "why": "", "dir": "", "proxy": "", "ref": False, "helixsr": False,
+           "anticheat": "", "engine": "generic"}
+    if not install or not os.path.isdir(install):
+        res["why"] = "теку гри не знайдено (гру не встановлено?)"
+        return res
+    ac = O.has_anticheat(install) or C.game_facts(appid).get("ac") or ""
+    if ac:
+        res.update(anticheat=str(ac), why=f"у грі античит ({ac}) — підміна бібліотек може дати бан")
+        return res
+    res["engine"] = O.detect_engine(install)
+    direct, inputs = [], False
+    for r, low in _scan(install):
+        if "helixsr-install.json" in low:
+            res["helixsr"] = True
+        if DLL in low and "/engine/" not in (r.lower() + "/") and _ffx_api(os.path.join(r, low[DLL])):
+            direct.append(r)
+        if SCALER_INPUTS & set(low):
+            inputs = True
+    exe_dir = O.find_target(appid, install, name)
+    if direct:
+        direct.sort(key=lambda d: (d != exe_dir, d.count("/")))
+        res.update(route="direct", dir=direct[0], ref=appid in REF_GAMES)
+    elif inputs:
+        res.update(route="scaler", dir=exe_dir, proxy=PROXY.get(appid, "dxgi.dll"))
+    else:
+        res["why"] = "у грі немає FSR 3.1, DLSS чи XeSS — FSR 4 нема що підмінити"
+    return res
+
+
+# ------------------------------------------------------------------ встановлення
+
+def _only_logs(p):
+    """Тека лише з журналами (HLX_FSR.log / OptiScaler.log лишаються після нашого ж прибирання)."""
+    return all(f.lower().endswith((".log", ".txt")) for _, _, fs in os.walk(p) for f in fs)
+
+
+def _backup_dir(appid):
+    return os.path.join(root(), "backup", str(appid))
+
+
+class _Tx:
+    """Записує кожен змінений файл гри: оригінал (sha) → бекап, новий sha — для чесного відкату."""
+
+    def __init__(self, appid, install, on_change=None):
+        self.appid, self.install, self.files = str(appid), install, []
+        self.on_change = on_change or (lambda files: None)
+
+    def rel(self, path):
+        return os.path.relpath(path, self.install)
+
+    def place(self, src, dst, own=False):
+        rel = self.rel(dst)
+        orig = None
+        if os.path.isfile(dst):
+            orig = O.sha256(dst)
+            b = os.path.join(_backup_dir(self.appid), rel)
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            shutil.copy2(dst, b)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = dst + TMP
+        shutil.copy2(src, tmp)
+        rec = {"rel": rel, "orig": orig, "new": None, "own": own}
+        self.files.append(rec)
+        self.on_change(self.files)              # намір записано ДО заміни: обрив не лишить «нічиїх» файлів
+        os.replace(tmp, dst)
+        rec["new"] = O.sha256(dst)
+        self.on_change(self.files)
+
+    def written(self, dst):
+        """Файл, який ми щойно створили/змінили на місці (ini) — новий sha."""
+        for f in self.files:
+            if f["rel"] == self.rel(dst):
+                f["new"] = O.sha256(dst)
+        self.on_change(self.files)
+
+
+def _ref_cached(tag):
+    p = os.path.join(O.root_dir(), "reframework", "nightly", "unified", re.sub(r"[^\w.-]", "_", tag or ""), "dinput8.dll")
+    return p if tag and os.path.isfile(p) else None
+
+
+def install(appid, install_path, name="", log=print, offline=False):
+    """offline=True — перед запуском гри: без завантажень (лише те, що вже є на диску)."""
+    appid = str(appid)
+    prev = load_game(appid)
+    ver = installed_version()
+    if not ver:
+        if offline:
+            raise RuntimeError("HLX FSR 4 Lite не завантажено — увімкни ще раз у меню AutoFPS")
+        ver = download(log)
+    busy = steam_busy(appid, install_path)
+    if busy:
+        raise RuntimeError(busy)
+    a = assess(appid, install_path, name)
+    if not a["route"]:
+        raise RuntimeError(a["why"])
+    if a["helixsr"]:
+        raise RuntimeError("цю гру вже налаштував плагін HelixSR — прибери її там спершу")
+    if O.load_game(appid).get("enabled"):
+        O.uninstall(appid, log)                       # старий FSR 4 / OptiScaler AutoFPS — прибрати
+    if prev.get("files"):
+        remove(appid, log, keep=True)
+    pkg = package(ver)
+    d = a["dir"]
+    g = {"enabled": True, "route": a["route"], "version": ver, "install": install_path, "name": name,
+         "dir": d, "proxy": a.get("proxy", ""), "ref": bool(a["ref"]), "ref_tag": prev.get("ref_tag", ""),
+         "files": [], "t": int(time.time()), "error": "", "pending": True}
+
+    def progress(files):
+        g["files"] = list(files)
+        save_game(appid, g)
+    tx = _Tx(appid, install_path, progress)
+    try:
+        if a["route"] == "direct":
+            cur = os.path.join(d, next(f for f in os.listdir(d) if f.lower() == DLL))
+            if os.path.exists(os.path.join(d, AMD_COPY)):
+                raise RuntimeError(f"у грі вже є {AMD_COPY} — інший мод FSR 4? Прибери його спершу")
+            tx.place(cur, os.path.join(d, AMD_COPY))           # оригінал AMD поруч — запасний шлях HLX
+            tx.place(os.path.join(pkg, HLX_REL), cur)
+        else:
+            proxy = os.path.join(d, a["proxy"])
+            busy = [f for f in FOREIGN + (a["proxy"],) if os.path.exists(os.path.join(d, f))]
+            opt = os.path.join(d, "OptiScaler")
+            if (os.path.isdir(opt) and not _only_logs(opt)) or os.path.isdir(os.path.join(d, "HelixSR")):
+                busy.append("OptiScaler/")
+            if busy:
+                raise RuntimeError(f"у теці гри вже є {', '.join(sorted(set(busy)))} (інший мод?) — "
+                                   "FSR 4 не ставлю поверх")
+            src = os.path.join(pkg, SCALER)
+            tx.place(os.path.join(src, "OptiScaler.dll"), proxy, own=True)
+            for f in glob.glob(os.path.join(src, "OptiScaler", "**", "*"), recursive=True):
+                if os.path.isfile(f):
+                    tx.place(f, os.path.join(d, os.path.relpath(f, src)), own=True)
+            ini = os.path.join(d, "OptiScaler.ini")
+            tx.place(os.path.join(src, "OptiScaler.ini"), ini, own=True)
+            O.ini_set(ini, SCALER_INI)
+            tx.written(ini)
+        if a["ref"]:
+            exe_dir = O.find_target(appid, install_path, name)
+            dst = os.path.join(exe_dir, "dinput8.dll")
+            if os.path.exists(dst):
+                log("REFramework: dinput8.dll уже є в грі — лишаю як є")
+            else:
+                dll = _ref_cached(g["ref_tag"])
+                if not dll:
+                    if offline:
+                        raise RuntimeError("REFramework не знайдено в кеші — увімкни FSR 4 ще раз у меню")
+                    dll, g["ref_tag"] = O.fetch_reframework("nightly", "REFramework.zip", log)
+                tx.place(dll, dst, own=True)
+        mark = os.path.join(d, MARK)
+        with open(mark, "w") as f:
+            json.dump({"appid": appid, "version": ver, "route": a["route"]}, f)
+        tx.files.append({"rel": tx.rel(mark), "orig": None, "new": O.sha256(mark), "own": True})
+    except Exception:
+        _undo(appid, install_path, tx.files, log)
+        g.update(files=[], enabled=bool(prev.get("enabled")), pending=False)
+        save_game(appid, g)
+        raise
+    g.update(files=tx.files, pending=False)
+    save_game(appid, g)
+    log(f"HLX FSR 4 Lite {ver} у {name or appid}: {a['route']}" + (" + REFramework" if a["ref"] else ""))
+    return g
+
+
+def _undo(appid, install, files, log=print):
+    left = []
+    for f in reversed(files):
+        p = os.path.join(install, f["rel"])
+        cur = O.sha256(p) if os.path.isfile(p) else None
+        if f["orig"]:
+            b = os.path.join(_backup_dir(appid), f["rel"])
+            if f["new"] is not None and cur not in (None, f["new"]):
+                continue                     # гра оновила файл сама — лишаємо нове
+            if os.path.isfile(b):
+                os.replace(b, p) if os.stat(b).st_dev == os.stat(os.path.dirname(p)).st_dev \
+                    else shutil.copy2(b, p)
+            else:
+                left.append(f["rel"])
+        elif cur is not None and (f.get("own") or f["new"] is None or cur == f["new"]):
+            os.remove(p)
+    # журнали HLX/OptiScaler у наших теках (інакше тека OptiScaler/ лишається)
+    own_dirs = {os.path.dirname(os.path.join(install, f["rel"])) for f in files if f.get("own")}
+    for dd in own_dirs:
+        try:
+            names = os.listdir(dd)
+        except OSError:
+            continue
+        for n in names:
+            if n.lower().endswith(".log") and re.search(r"(?i)hlx|optiscaler", n):
+                try:
+                    os.remove(os.path.join(dd, n))
+                except OSError:
+                    pass
+    # порожні теки, що лишились від OptiScaler/
+    for f in files:
+        d = os.path.dirname(os.path.join(install, f["rel"]))
+        while d.startswith(install) and d != install:
+            try:
+                os.rmdir(d)
+            except OSError:
+                break
+            d = os.path.dirname(d)
+    shutil.rmtree(_backup_dir(appid), ignore_errors=True)
+    if left:
+        log(f"HLX: не знайшов бекап для {', '.join(left)}")
+    return left
+
+
+def remove(appid, log=print, keep=False):
+    appid = str(appid)
+    g = load_game(appid)
+    if not g:
+        return g
+    if g.get("files"):
+        _undo(appid, g.get("install", ""), g["files"], log)
+    g.update(files=[], enabled=bool(keep and g.get("enabled")), t=int(time.time()), pending=False)
+    save_game(appid, g)
+    log(f"HLX FSR 4 Lite прибрано з {g.get('name') or appid}, оригінальні файли повернуто")
+    return g
+
+
+def _intact(g):
+    """Файли на місці й не замінені грою (після оновлення гри Steam повертає оригінали)."""
+    files = g.get("files") or []
+    if not files or g.get("pending"):
+        return False
+    inst = g.get("install", "")
+    d = os.path.relpath(g.get("dir") or inst, inst)
+    main = {os.path.normpath(os.path.join(d, DLL)), os.path.normpath(os.path.join(d, "OptiScaler", DLL))}
+    for f in files:
+        p = os.path.join(inst, f["rel"])
+        if not os.path.isfile(p):
+            return False
+        if os.path.normpath(f["rel"]) in main and not has_magic(p):
+            return False
+    return True
+
+
+def ensure(appid, log=print):
+    """Перед запуском: (override для Wine | None, метод). Перевстановлює після оновлення гри/HLX."""
+    appid = str(appid)
+    g = load_game(appid)
+    if not g.get("enabled"):
+        return None, ""
+    inst = g.get("install", "")
+    ac = (os.path.isdir(inst) and O.has_anticheat(inst)) or C.game_facts(appid).get("ac")
+    if ac:
+        remove(appid, log)
+        g = load_game(appid)
+        g.update(enabled=False, error=f"у грі античит ({ac}) — FSR 4 вимкнено")
+        save_game(appid, g)
+        return None, ""
+    cur = installed_version()
+    if not _intact(g) or (cur and cur != g.get("version")):
+        why = "нова версія HLX" if _intact(g) else "файли змінено (оновлення гри?)"
+        log(f"HLX: перевстановлюю — {why}")
+        try:
+            remove(appid, log, keep=True)
+            g = install(appid, inst, g.get("name", ""), log, offline=True)
+        except Exception as e:  # noqa: BLE001
+            g = load_game(appid)
+            g["error"] = str(e)
+            save_game(appid, g)
+            log(f"HLX: не вдалося — {e}; гра запуститься без FSR 4")
+            return None, ""
+    stems = []
+    if g.get("route") == "scaler":
+        stems.append(os.path.splitext(g.get("proxy") or "dxgi.dll")[0])
+    if g.get("ref"):
+        stems.append("dinput8")
+    return (",".join(stems) or None), "hlx-" + g.get("route", "")
+
+
+def verdict(appid):
+    """Чи HLX справді запрацював у грі: журнал HLX_FSR.log / OptiScaler.log новіший за установку."""
+    g = load_game(str(appid))
+    d = g.get("dir", "")
+    if not g.get("enabled") or not d:
+        return None
+    for p in (os.path.join(d, "OptiScaler", "HLX_FSR.log"), os.path.join(d, "HLX_FSR.log"),
+              os.path.join(d, "OptiScaler.log")):
+        try:
+            if os.path.getmtime(p) < g.get("t", 0):
+                continue
+            with open(p, "rb") as f:
+                f.seek(max(0, os.path.getsize(p) - 400000))
+                text = f.read().decode("utf-8", "ignore")
+        except OSError:
+            continue
+        if "own runtime active" in text or "HLX FSR 4" in text:
+            m = re.search(r"own runtime active: (\S+)", text)
+            return {"ok": True, "detail": m.group(1) if m else "HLX FSR 4"}
+        if p.endswith("HLX_FSR.log"):
+            return {"ok": False, "detail": text.strip().splitlines()[-1][:160] if text.strip() else ""}
+    return None
+
+
+def status(appid=None, install_path="", name=""):
+    lat = C.load_json(state_file(), {}).get("latest") or {}
+    cur = installed_version()
+    out = {"installed": cur, "latest": lat.get("version"), "check_error": lat.get("error", ""),
+           "verified": bool(lat.get("version") in KNOWN),
+           "update": bool(lat.get("version")) and (cur is None or _vt(lat["version"]) > _vt(cur)),
+           "game": None}
+    if appid:
+        g = load_game(str(appid))
+        a = assess(appid, g.get("install") or install_path, name or g.get("name", ""))
+        out["game"] = {"enabled": bool(g.get("enabled")), "route": g.get("route") or a["route"],
+                       "ref": bool(g.get("ref") if g.get("enabled") else a["ref"]),
+                       "version": g.get("version", ""), "error": g.get("error", ""),
+                       "why": a["why"], "helixsr": a["helixsr"], "anticheat": a["anticheat"],
+                       "engine": a["engine"], "verdict": verdict(appid),
+                       "capcom": str(appid) in REF_GAMES, "busy": steam_busy(appid, g.get("install") or install_path)
+                       if (g.get("install") or install_path) else ""}
+    return out
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "suspend":
+        if load_game(sys.argv[2]).get("files"):
+            remove(sys.argv[2], log=lambda m: print(m, file=sys.stderr), keep=True)
+        return
+    if len(sys.argv) >= 3 and sys.argv[1] == "ensure":
+        stem, method = ensure(sys.argv[2], log=lambda m: print(m, file=sys.stderr))
+        print(f"DLL={stem or ''}")
+        print(f"METHOD={method}")
+
+
+if __name__ == "__main__":
+    main()
