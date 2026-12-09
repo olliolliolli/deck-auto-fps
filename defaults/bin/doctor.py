@@ -97,8 +97,12 @@ def _check_game(appid):
     f = C.game_facts(appid)
     if f.get("ac"):
         out.append(_item("anticheat", "warn", f"У грі античит: {f['ac']}",
-                         "Підміну бібліотек (FSR 4 / OptiScaler) для цієї гри плагін не робить — "
+                         "FSR 4 / OptiScaler у цій грі плагін не ставить і прибирає, якщо стояв, — "
                          "можливий бан у мережевій грі. Підбір FPS і графіки працює."))
+    if f.get("ro"):
+        out.append(_item("ro_hint", "ok", "PCGamingWiki: гра може скидати свої налаштування",
+                         "Якщо графіка «повертається» після перезапуску — увімкни «Лише читання» для файлу "
+                         "налаштувань у меню AutoFPS (у ньому можуть бути й звук та керування)."))
     if f:
         info = ", ".join(x for x in (f.get("e"), ("DirectX " + "/".join(f["dx"])) if f.get("dx") else "",
                                      "Vulkan" if f.get("vk") else "", f.get("up")) if x)

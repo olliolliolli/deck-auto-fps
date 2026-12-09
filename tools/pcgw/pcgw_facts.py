@@ -5,6 +5,7 @@ import sys
 
 SRC, OUT = sys.argv[1], sys.argv[2]
 NO = {"", "false", "unknown", "none", "n/a", "no"}
+NOT_AC = {"steam", "vmprotect", "crackproof", "starforce mmog", "denuvo", "denuvo anti-tamper"}
 
 
 def main():
@@ -23,13 +24,17 @@ def main():
                 rec["dx"] = sorted({d.split(".")[0] for d in dx}, key=int)
             if api.get("vulkan versions", "").strip().lower() not in NO:
                 rec["vk"] = 1
-            if r.get("upscaling", "").strip().lower() not in NO:
-                rec["up"] = r["upscaling"][:80]
+            up = re.sub(r"<!--.*?-->", "", r.get("upscaling", ""), flags=re.S).strip()
+            if up.lower() not in NO:
+                rec["up"] = up[:80]
             if r.get("framegen", "").strip().lower() not in NO:
                 rec["fg"] = r["framegen"][:60]
-            ac = r.get("anticheat", "").strip()
-            if ac.lower() not in NO:
-                rec["ac"] = re.sub(r"\[\[|\]\]|\{\{[^}]*\}\}", "", ac)[:60]
+            ac = re.sub(r"<!--.*?-->|\[\[|\]\]|\{\{[^}]*\}\}", "", r.get("anticheat", ""), flags=re.S).strip()
+            parts = [x.strip() for x in ac.split(",") if x.strip()]
+            # DRM/захист від копіювання — не античит (не банить за сторонні DLL)
+            real = [x for x in parts if x.lower() not in NOT_AC]
+            if real and ac.lower() not in NO:
+                rec["ac"] = ", ".join(real)[:60]
             if r.get("readonly"):
                 rec["ro"] = 1
             if rec:
