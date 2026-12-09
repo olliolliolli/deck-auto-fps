@@ -71,17 +71,23 @@ def _check_mangohud():
 
 
 def _check_fg():
-    mode = _read(os.path.join(C.CFG_DIR, "fg_mode")) or "auto"
-    if mode == "off":
-        return _item("fg", "ok", "Генерацію кадрів вимкнено в налаштуваннях")
-    if mode == "external":
-        return _item("fg", "ok", "Генерацією кадрів керує окремий плагін (Decky LSFG-VK / MAKO)")
-    ver = _read(os.path.join(C.CFG_DIR, "lsfg_version"))
-    if ver in ("1", "2"):
-        return _item("fg", "ok", f"lsfg-vk v{ver} знайдено")
-    return _item("fg", "warn", "lsfg-vk не встановлено",
-                 "Генерація кадрів не працюватиме. Встанови Lossless Scaling у Steam і плагін "
-                 "Decky LSFG-VK, у ньому натисни «Install lsfg-vk».")
+    import mako
+    if not os.path.isfile(mako.RUN):
+        return _item("fg", "warn", "MAKO не встановлено",
+                     "Генерацію кадрів робить MAKO. Встанови його на вкладці MAKO і натисни "
+                     "«Встановити рендерер».")
+    p = mako._profile(_read(mako.CONF))
+    if p and int(p.get("base_fps_cap") or 0):
+        return _item("fg", "warn", "MAKO теж обмежує FPS",
+                     f"У MAKO стоїть власний ліміт кадрів ({p['base_fps_cap']}). Тоді ліміт тримають два "
+                     "плагіни одночасно і FPS може «пиляти». Постав у MAKO «Base FPS cap» = 0 — "
+                     "ліміт тримає AutoFPS.")
+    if p and p.get("adaptive"):
+        return _item("fg", "warn", "MAKO: адаптивний множник",
+                     f"AutoFPS рахує ліміт за найбільшим множником ({p.get('adaptive_max_multiplier', 3)}×) — "
+                     "реальні кадри гри можуть бути обмежені нижче, ніж треба. Для рівного ліміту краще "
+                     "фіксований множник у вкладці MAKO.")
+    return _item("fg", "ok", "Генерацію кадрів робить MAKO")
 
 
 def _check_game(appid):
@@ -109,8 +115,8 @@ def _check_game(appid):
         if info:
             out.append(_item("facts", "ok", "PCGamingWiki: " + info[:120]))
     mode = _read(os.path.join(C.CFG_DIR, f"mode_{appid}"))
-    if mode in ("nolsfg", "safe"):
-        what = "без генерації кадрів" if mode == "nolsfg" else "у безпечному режимі (AutoFPS нічого не змінює)"
+    if mode == "safe":
+        what = "у безпечному режимі (AutoFPS нічого не змінює)"
         out.append(_item("mode", "warn", f"Гра запускається {what}",
                          "Режим знизився після двох швидких закриттів гри поспіль. Якщо гра вже "
                          "стабільна — поверни повний режим.", f"reset_mode:{appid}"))

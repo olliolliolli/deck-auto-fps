@@ -115,11 +115,52 @@ PROFILE_LABEL = {"low-power": "Тихий (Lenovo, ≈8 Вт)", "quiet": "Тих
                  "performance": "Продуктивний (≈25 Вт)"}
 
 
+def current_spl():
+    """Тривалий ліміт потужності поточного профілю з прошивки (Lenovo: ppt_pl1_spl, Вт) — без root."""
+    for f in glob.glob("/sys/class/firmware-attributes/*/attributes/ppt_pl1_spl/current_value"):
+        v = _read(f)
+        if v.isdigit():
+            return int(v)
+    return None
+
+
+class CpuSched:
+    """Планувальник процесора через steamos-manager (без root): none | lavd (sched_ext)."""
+
+    def __init__(self, tdp):
+        self.tdp = tdp
+        out = tdp._run("get-available-cpu-schedulers") if tdp.cli else None
+        self.options = [w.strip("- ").strip() for w in (out or "").splitlines() if w.strip().startswith("-")]
+        self.available = "lavd" in self.options and "none" in self.options
+
+    def get(self):
+        out = self.tdp._run("get-cpu-scheduler") or ""
+        return out.split()[-1] if out.split() else None
+
+    def set(self, name):
+        return self.tdp._run("set-cpu-scheduler", name) is not None
+
+
 def _hwmon(name):
     for d in glob.glob("/sys/class/hwmon/hwmon*"):
         if _read(os.path.join(d, "name")) == name:
             return d
     return None
+
+
+def battery_power():
+    """(вати всієї системи з батареї, запас енергії Вт·год, розряджається?) — без root."""
+    for d in glob.glob("/sys/class/power_supply/BAT*"):
+        st = _read(os.path.join(d, "status"))
+        pw, en = _read(os.path.join(d, "power_now")), _read(os.path.join(d, "energy_now"))
+        if not (pw.isdigit() and en.isdigit()):
+            cur, ch, volt = (_read(os.path.join(d, f)) for f in ("current_now", "charge_now", "voltage_now"))
+            if cur.isdigit() and ch.isdigit() and volt.isdigit():
+                pw, en = str(int(cur) * int(volt) // 10**6), str(int(ch) * int(volt) // 10**6)
+            else:
+                continue
+        return int(pw) / 1e6, int(en) / 1e6, st == "Discharging"
+    return None, None, False
 
 
 def telemetry():
@@ -212,6 +253,8 @@ class PowerCtl:
             return min(range(len(self.levels)), key=lambda i: abs(self.levels[i]["watts"] - key))
         return None
 
+    spl = {}        # профіль → справжній ліміт потужності (Вт), дізнаємось, коли профіль активний
+
     def label(self, i):
         if i is None or not self.levels:
             return "—"
@@ -219,6 +262,8 @@ class PowerCtl:
         if "watts" in lv:
             return f"TDP {lv['watts']} Вт"
         s = PROFILE_LABEL.get(lv["profile"], lv["profile"])
+        if self.spl.get(lv["profile"]):
+            s = s.split(" (")[0] + f" ({self.spl[lv['profile']]} Вт)"
         if lv.get("boost") is not None:
             s += ", турбо CPU " + ("так" if lv["boost"] else "ні")
         return s

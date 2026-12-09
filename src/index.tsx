@@ -14,7 +14,7 @@ import {
 } from "@decky/ui";
 import { addEventListener, callable, definePlugin, removeEventListener, toaster } from "@decky/api";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { FaTachometerAlt } from "react-icons/fa";
+import { FaCog, FaLeaf, FaMagic } from "react-icons/fa";
 import {
   addWrapper,
   hasWrapper,
@@ -34,9 +34,10 @@ type Settings = {
   mode: string;
   bat_mode?: string;
   ac_mode?: string;
-  fg_tool?: "lsfg" | "mako" | "none";
+  fg_tool?: "mako" | "none";
   auto_tdp?: "battery" | "always" | "off";
   autotune: boolean;
+  lavd_ab?: boolean;
   dock_auto?: boolean;
   dock_audio?: boolean;
   tv_max_height?: number;
@@ -55,7 +56,7 @@ type Tune = {
 };
 
 type Status = {
-  fg_launchers?: { lsfg?: string; mako?: string };
+  fg_launchers?: { mako?: string };
   device: { id: string; label: string; tiers: number[]; max_hz: number; quality_target: number; res: [number, number]; vrr?: boolean };
   settings: Settings;
   appid: string | null;
@@ -78,6 +79,8 @@ type Status = {
     mode: string;
   };
   graphics_target?: number;
+  battery?: { watts: number; wh: number; discharging: boolean; minutes: number | null } | null;
+  render?: string;
 };
 
 type Game = { appid: number; name: string; enabled: boolean; seen: number; opti: boolean };
@@ -137,6 +140,11 @@ const hlxDisable = callable<[appid: number], { ok: boolean; error?: string }>("h
 const hlxUpdate = callable<[], { ok: boolean; error?: string; version?: string }>("hlx_update");
 const optiDisable = callable<[appid: number], { ok: boolean; error?: string }>("opti_disable");
 const makoStatus = callable<[force?: boolean], MakoInfo>("mako_status");
+const audioState = callable<[appid?: number | null], { latency: number; known: boolean; speakers_awake: boolean }>("audio_state");
+const setAudioLatency = callable<[appid: number, ms: number], { ok: boolean; error?: string }>("set_audio_latency");
+const setSpeakersAwake = callable<[on: boolean], { ok: boolean; on?: boolean; error?: string }>("set_speakers_awake");
+const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audio");
+const qamSeen = callable<[key?: number], boolean>("qam_seen");
 
 // MAKO має власний бекенд у Decky — його налаштування пишемо через його ж API (він сам перевіряє й
 // зберігає conf.toml, тож нічого не перезатирається)
@@ -149,11 +157,20 @@ function makoCall<T>(method: string, ...args: unknown[]): Promise<T> {
 // ------------------------------------------------------------------ вигляд
 
 const C = {
-  card: { background: "rgba(255,255,255,0.05)", borderRadius: "10px", padding: "10px 12px" } as const,
-  dim: { fontSize: "12px", lineHeight: "16px", opacity: 0.65 } as const,
+  card: { background: "rgba(255,255,255,0.05)", borderRadius: "12px", padding: "10px 12px" } as const,
+  dim: { fontSize: "12px", lineHeight: "16px", color: "#9aa7b8" } as const,
+  label: {
+    fontSize: "11px",
+    fontWeight: 700,
+    letterSpacing: "0.08em",
+    color: "#8fa3bf",
+    textTransform: "uppercase",
+    margin: "12px 0 6px",
+  } as const,
   accent: "#1a9fff",
-  ok: "#5ad36b",
+  ok: "#4cd964",
   warn: "#ffb547",
+  pill: "rgba(255,255,255,0.08)",
 };
 
 const PHASE: Record<string, string> = {
@@ -170,6 +187,10 @@ function Note({ children }: { children: any }) {
   return <div style={{ ...C.dim, padding: "2px 0 6px" }}>{children}</div>;
 }
 
+function Label({ children }: { children: any }) {
+  return <div style={C.label}>{children}</div>;
+}
+
 function hhmm(t: number): string {
   const d = new Date(t * 1000);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -180,34 +201,221 @@ function runningAppId(): number | null {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-function StatusCard({ st }: { st: Status }) {
-  const p = st.power;
-  const running = !!st.appid;
-  const fps = st.fps_now != null ? Math.round(st.fps_now) : null;
-  const phaseColor = st.phase === "locked" ? C.ok : st.phase === "disabled" ? C.warn : C.accent;
-  const bits = [
-    p?.battery != null ? `${p.ac ? "🔌" : "🔋"} ${p.battery}%` : p?.ac ? "🔌" : "",
-    p?.telemetry?.temp != null ? `${p.hot ? "🔥" : ""}${p.telemetry.temp} °C` : "",
-    p?.telemetry?.watts ? `${p.telemetry.watts} Вт` : "",
-    p?.level ?? "",
-  ].filter(Boolean);
+// обкладинка гри з локального кешу Steam (без інтернету)
+function appOverview(appid: number): any {
+  try {
+    return (window as any).appStore?.GetAppOverviewByAppID(appid) ?? null;
+  } catch {
+    return null;
+  }
+}
+function gameImage(appid: number): string | null {
+  const o = appOverview(appid);
+  if (o?.header_filename) return `/assets/${appid}/${o.header_filename}`;
+  try {
+    const v = (window as any).appStore?.GetCachedVerticalCapsuleURL?.(o);
+    if (Array.isArray(v) && v.length) return v[0];
+  } catch {
+    /* немає в кеші */
+  }
+  return null;
+}
+function gameTitle(appid: number): string {
+  return appOverview(appid)?.display_name ?? gameNames[appid] ?? `Гра ${appid}`;
+}
+
+function Check({ color, size = 18 }: { color: string; size?: number }) {
   return (
-    <div style={C.card}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-        <div style={{ fontSize: "13px", fontWeight: 600 }}>{running ? gameNames[Number(st.appid)] ?? `Гра ${st.appid}` : "Гра не запущена"}</div>
-        {running && <div style={{ fontSize: "11px", color: phaseColor }}>{PHASE[st.phase] ?? st.phase}</div>}
+    <div
+      style={{
+        width: size,
+        height: size,
+        minWidth: size,
+        borderRadius: "50%",
+        background: color,
+        color: "#fff",
+        fontSize: size * 0.62,
+        fontWeight: 800,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      ✓
+    </div>
+  );
+}
+
+function GameCard({ appid, running, enabled }: { appid: number | null; running: boolean; enabled: boolean | null }) {
+  if (appid === null) return <div style={{ ...C.card, ...C.dim }}>Вибери гру нижче</div>;
+  const img = gameImage(appid);
+  return (
+    <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+      {img ? (
+        <img
+          src={img}
+          onError={(e) => ((e.target as HTMLImageElement).style.visibility = "hidden")}
+          style={{ width: "92px", height: "43px", objectFit: "cover", borderRadius: "6px", background: "#1a2233" }}
+        />
+      ) : (
+        <div style={{ width: "92px", height: "43px", borderRadius: "6px", background: "linear-gradient(135deg,#2b3a55,#1a2233)" }} />
+      )}
+      <div style={{ minWidth: 0 }}>
+        <div style={{ fontSize: "15px", fontWeight: 700, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+          {gameTitle(appid)}
+        </div>
+        <div style={{ display: "flex", gap: "6px", alignItems: "center", marginTop: "3px", ...C.dim }}>
+          {running ? (
+            <>
+              <Check color={C.ok} size={15} /> Запущена
+            </>
+          ) : enabled ? (
+            <>
+              <Check color={C.accent} size={15} /> AutoFPS увімкнено
+            </>
+          ) : enabled === false ? (
+            "AutoFPS не увімкнено"
+          ) : (
+            "…"
+          )}
+        </div>
       </div>
-      {running && (
-        <div style={{ display: "flex", alignItems: "baseline", gap: "8px", margin: "4px 0 2px" }}>
-          <div style={{ fontSize: "28px", fontWeight: 700, lineHeight: "30px" }}>{fps ?? "—"}</div>
-          <div style={C.dim}>
-            FPS · ціль {st.base || "—"}
-            {st.mult > 1 ? ` ×${st.mult} → ${st.out}` : ""}
+    </div>
+  );
+}
+
+function ProfileCard({ st }: { st: Status }) {
+  const running = !!st.appid;
+  const auto = ["auto", "vrr"].includes(st.power?.mode ?? st.settings.mode);
+  const fps = st.power?.mode === "vrr" ? `VRR до ${st.device.max_hz}` : st.base ? `${st.base} FPS` : "—";
+  const watts = st.battery?.discharging ? st.battery.watts : st.power?.telemetry?.watts;
+  const sub = [
+    running ? fps : `ліміт: ${auto ? "авто" : `${st.power?.mode} FPS`}`,
+    st.mult > 1 ? `FG ×${st.mult}` : "",
+    watts ? `${Math.round(watts)} Вт` : "",
+    st.render ?? "",
+  ].filter(Boolean);
+  const title = running ? (PHASE[st.phase] ?? st.phase) : "готово до гри";
+  return (
+    <div
+      style={{
+        border: `2px solid ${C.accent}`,
+        background: "rgba(26,159,255,0.10)",
+        borderRadius: "12px",
+        padding: "10px 12px",
+        display: "flex",
+        gap: "10px",
+        alignItems: "center",
+        marginTop: "10px",
+      }}
+    >
+      <Check color={C.accent} size={26} />
+      <div style={{ minWidth: 0 }}>
+        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+          <div style={{ fontSize: "15px", fontWeight: 800, textTransform: "uppercase" }}>{title}</div>
+          <div
+            style={{
+              fontSize: "10px",
+              fontWeight: 800,
+              padding: "2px 7px",
+              borderRadius: "999px",
+              background: C.accent,
+              color: "#fff",
+              textTransform: "uppercase",
+            }}
+          >
+            {auto ? "авто" : "вручну"}
           </div>
         </div>
-      )}
-      <div style={C.dim}>{bits.join(" · ") || st.device.label}</div>
-      {running && st.message && <div style={{ ...C.dim, marginTop: "4px" }}>{st.message}</div>}
+        <div style={{ ...C.dim, marginTop: "2px" }}>
+          {sub.join(" • ")}
+          {running && st.fps_now != null ? ` • зараз ${Math.round(st.fps_now)}` : ""}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Кнопки-«пігулки» (як у концепті): навігація геймпадом вліво/вправо. */
+function Pills({ options, value, onPick }: { options: { id: string; label: string }[]; value: string; onPick: (id: string) => void }) {
+  return (
+    <Focusable style={{ display: "flex", gap: "6px" }} flow-children="horizontal">
+      {options.map((o) => (
+        <DialogButton
+          key={o.id}
+          onClick={() => onPick(o.id)}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            padding: "8px 0",
+            borderRadius: "10px",
+            fontSize: "14px",
+            fontWeight: 700,
+            background: o.id === value ? C.accent : C.pill,
+            color: o.id === value ? "#fff" : "#dfe6ef",
+          }}
+        >
+          {o.label}
+        </DialogButton>
+      ))}
+    </Focusable>
+  );
+}
+
+function BigButton({ children, onClick, disabled }: { children: any; onClick: () => void; disabled?: boolean }) {
+  return (
+    <DialogButton
+      disabled={disabled}
+      onClick={onClick}
+      style={{
+        width: "100%",
+        marginTop: "12px",
+        padding: "12px 0",
+        borderRadius: "10px",
+        background: disabled ? C.pill : C.accent,
+        color: "#fff",
+        fontSize: "15px",
+        fontWeight: 800,
+        textTransform: "uppercase",
+        letterSpacing: "0.03em",
+      }}
+    >
+      {children}
+    </DialogButton>
+  );
+}
+
+function FooterNote({ text, ok = true }: { text: string; ok?: boolean }) {
+  if (!text) return null;
+  return (
+    <div style={{ display: "flex", gap: "6px", alignItems: "center", justifyContent: "center", marginTop: "8px", ...C.dim }}>
+      {ok ? <Check color={C.ok} size={14} /> : <span style={{ color: C.warn }}>⚠</span>}
+      <span>{text}</span>
+    </div>
+  );
+}
+
+function BatteryRow({ st, eco }: { st: Status; eco: boolean }) {
+  const b = st.battery;
+  const pct = st.power?.battery ?? null;
+  const fill = pct == null ? 0.5 : Math.max(0.05, pct / 100);
+  const col = pct != null && pct <= 20 ? "#ff6b6b" : C.ok;
+  let text = pct != null ? `${pct}%` : "—";
+  if (st.power?.ac) text = `Від зарядки${pct != null ? ` · ${pct}%` : ""}`;
+  else if (b?.minutes) text = `Ще ~${Math.floor(b.minutes / 60)} год ${String(b.minutes % 60).padStart(2, "0")} хв`;
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+      <div style={{ display: "flex", alignItems: "center" }}>
+        <div style={{ width: "30px", height: "15px", border: "2px solid #cfd8e3", borderRadius: "4px", padding: "1px" }}>
+          <div style={{ width: `${fill * 100}%`, height: "100%", background: col, borderRadius: "2px" }} />
+        </div>
+        <div style={{ width: "3px", height: "7px", background: "#cfd8e3", borderRadius: "0 2px 2px 0" }} />
+      </div>
+      <div style={{ flex: 1, fontSize: "16px", fontWeight: 600 }}>
+        {text}
+        {b?.discharging && b.watts ? <span style={{ ...C.dim, fontWeight: 400 }}> · {b.watts} Вт</span> : null}
+      </div>
+      <FaLeaf color={eco ? C.ok : "#556070"} size={18} />
     </div>
   );
 }
@@ -219,10 +427,18 @@ const TABS = [
   { id: "more", label: "Ще" },
 ];
 let lastTab = "game";
+const tabListeners = new Set<(t: string) => void>();
+function openTab(t: string) {
+  lastTab = t;
+  tabListeners.forEach((f) => f(t));
+}
 
 function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
   return (
-    <Focusable style={{ display: "flex", gap: "4px", margin: "8px 0 4px" }} flow-children="horizontal">
+    <Focusable
+      style={{ display: "flex", gap: "4px", padding: "4px", background: "rgba(255,255,255,0.05)", borderRadius: "12px" }}
+      flow-children="horizontal"
+    >
       {TABS.map((t) => (
         <DialogButton
           key={t.id}
@@ -232,9 +448,10 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
             minWidth: 0,
             padding: "6px 2px",
             fontSize: "12px",
-            lineHeight: "16px",
-            opacity: tab === t.id ? 1 : 0.5,
-            borderBottom: `2px solid ${tab === t.id ? C.accent : "transparent"}`,
+            fontWeight: 700,
+            borderRadius: "9px",
+            background: tab === t.id ? C.accent : "transparent",
+            color: tab === t.id ? "#fff" : "#9aa7b8",
           }}
         >
           {t.label}
@@ -332,43 +549,6 @@ async function ensureAutofps(appid: number): Promise<boolean> {
   return ok;
 }
 
-function LaunchRow({ appid }: { appid: number }) {
-  const [opts, reload] = useLaunchOptions(appid);
-  const [busy, setBusy] = useState(false);
-  if (opts === null) return <Note>Читаю параметри запуску…</Note>;
-  const dlo = /\.dlo\/run/.test(opts);
-  const on = hasWrapper(opts) && !isOldWrapper(opts);
-  if (dlo) return <Note>⚠ Цією грою керує Decky Launch Options — AutoFPS не змінює її параметри запуску</Note>;
-  return (
-    <>
-      <PanelSectionRow>
-        <ButtonItem
-          layout="below"
-          disabled={busy}
-          description={opts ? opts : "Параметрів запуску немає"}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              const cur = await readLaunchOptions(appid);
-              const turnOn = !hasWrapper(cur) || isOldWrapper(cur);
-              const ok = await writeOpts(appid, turnOn ? addWrapper(cur, "") : removeWrapper(cur));
-              if (ok) {
-                await setGameEnabled(appid, turnOn);
-                toaster.toast({ title: "AutoFPS", body: turnOn ? "Увімкнено — діє з наступного запуску гри" : "Вимкнено" });
-              }
-            } finally {
-              setBusy(false);
-              reload();
-            }
-          }}
-        >
-          {isOldWrapper(opts) ? "Оновити параметр запуску" : on ? "✓ AutoFPS увімкнено · вимкнути" : "Увімкнути AutoFPS у цій грі"}
-        </ButtonItem>
-      </PanelSectionRow>
-    </>
-  );
-}
-
 // ------------------------------------------------------------------ вкладка «Гра»
 
 const FPS_MIN = 15;
@@ -400,7 +580,6 @@ function FpsSlider({ label, value, maxHz, vrr, onCommit }: { label: string; valu
   );
 }
 
-const ENGINE: Record<string, string> = { unreal: "Unreal Engine", unity: "Unity", re_engine: "RE Engine", unknown: "Гра" };
 const TUNE_STATE: Record<string, string> = {
   tuning: "підбирається",
   done: "підібрано",
@@ -410,68 +589,153 @@ const TUNE_STATE: Record<string, string> = {
   user: "твої налаштування",
 };
 
+const AUDIO_OPTS = [
+  { data: 0, label: "Звичайний" },
+  { data: 30, label: "Буфер 30 мс" },
+  { data: 50, label: "Буфер 50 мс" },
+  { data: 60, label: "Буфер 60 мс" },
+  { data: 90, label: "Буфер 90 мс" },
+];
+
 function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
-  const appid = useSelected();
+  const sel = useSelected();
+  const running = st.appid ? Number(st.appid) : null;
+  const appid = running ?? sel;
+  const [opts, reloadOpts] = useLaunchOptions(appid);
+  const [busy, setBusy] = useState(false);
+  const [showSlider, setShowSlider] = useState(false);
+  const [audio, setAudio] = useState<{ latency: number; known: boolean } | null>(null);
+  useEffect(() => {
+    setAudio(null);
+    if (appid !== null) audioState(appid).then(setAudio).catch(() => setAudio(null));
+  }, [appid]);
+
   const s = st.settings;
   const ac = !!st.power?.ac;
   const key: keyof Settings = ac ? "ac_mode" : "bat_mode";
-  const cur = !s[key] || s[key] === "same" ? s.mode : (s[key] as string);
+  const mode = !s[key] || s[key] === "same" ? s.mode : (s[key] as string);
   const t = st.tune;
+  const enabled = opts === null ? null : hasWrapper(opts) && !isOldWrapper(opts);
+  const dlo = !!opts && /\.dlo\/run/.test(opts);
+  const fpsPills = [
+    { id: "auto", label: "Авто" },
+    { id: "30", label: "30" },
+    { id: "40", label: "40" },
+    { id: "60", label: "60" },
+    ...(st.device.vrr ? [{ id: "vrr", label: "VRR" }] : []),
+  ];
+
+  const toggleAutofps = async (turnOn: boolean) => {
+    if (appid === null) return;
+    setBusy(true);
+    try {
+      const cur = await readLaunchOptions(appid);
+      const ok = await writeOpts(appid, turnOn ? addWrapper(cur, "") : removeWrapper(cur));
+      if (ok) {
+        await setGameEnabled(appid, turnOn);
+        toaster.toast({ title: "AutoFPS", body: turnOn ? "Увімкнено — діє з наступного запуску гри" : "Вимкнено для цієї гри" });
+      }
+    } finally {
+      setBusy(false);
+      reloadOpts();
+    }
+  };
+
+  // головна кнопка — те, що зараз найпотрібніше
+  let action: { text: string; run: () => void } | null = null;
+  if (appid !== null && !dlo && enabled === false) action = { text: "Увімкнути AutoFPS", run: () => toggleAutofps(true) };
+  else if (running && st.phase === "waiting")
+    action = {
+      text: "▶ Почати підбір",
+      run: async () => {
+        await startTuning();
+        toaster.toast({ title: "AutoFPS", body: "Підбір почався — грай як звичайно ~30 с" });
+      },
+    };
+  else if (running && !["idle", "waiting"].includes(st.phase)) action = { text: "Переміряти FPS", run: () => reprobe() };
+
+  const footer = dlo
+    ? "Цією грою керує Decky Launch Options"
+    : running
+      ? st.message
+      : enabled
+        ? "Профіль збережено для цієї гри"
+        : "";
+
   return (
-    <>
-      <PanelSection>
-        <GamePicker />
-        {appid !== null && <LaunchRow key={appid} appid={appid} />}
-      </PanelSection>
-      <PanelSection title="Ліміт FPS">
+    <PanelSection>
+      <Label>Поточна гра</Label>
+      <GameCard appid={appid} running={!!running} enabled={enabled} />
+      {!running && <GamePicker />}
+      <ProfileCard st={st} />
+
+      <Label>Ліміт FPS {ac ? "· від зарядки" : "· від батареї"}</Label>
+      <Pills
+        options={[...fpsPills, { id: "custom", label: fpsPills.some((p) => p.id === mode) ? "…" : mode }]}
+        value={fpsPills.some((p) => p.id === mode) ? mode : "custom"}
+        onPick={(m) => (m === "custom" ? setShowSlider(!showSlider) : update(key, m))}
+      />
+      {(showSlider || !fpsPills.some((p) => p.id === mode)) && (
         <PanelSectionRow>
-          <FpsSlider label={ac ? "🔌 Від зарядки" : "🔋 Від батареї"} value={cur} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(key, m)} />
+          <FpsSlider label="Точний ліміт" value={mode} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(key, m)} />
         </PanelSectionRow>
-        <Note>Справжні кадри гри — генерація кадрів множить їх зверху. Другий режим живлення — у «Ще».</Note>
-        {st.appid && st.phase === "waiting" && (
-          <PanelSectionRow>
-            <ButtonItem layout="below" onClick={async () => { await startTuning(); toaster.toast({ title: "AutoFPS", body: "Підбір почався — грай як звичайно ~30 с" }); }}>
-              ▶ Почати підбір
-            </ButtonItem>
-          </PanelSectionRow>
-        )}
-        {st.appid && !["idle", "waiting"].includes(st.phase) && (
-          <PanelSectionRow>
-            <ButtonItem layout="below" onClick={() => reprobe()}>Переміряти FPS</ButtonItem>
-          </PanelSectionRow>
-        )}
-      </PanelSection>
+      )}
+
+      <Label>Графіка</Label>
+      <PanelSectionRow>
+        <DropdownItem
+          rgOptions={[
+            { data: true, label: "Авто — підбір (усі ігри)" },
+            { data: false, label: "Не змінювати графіку (усі ігри)" },
+          ]}
+          selectedOption={!!s.autotune}
+          onChange={(o: { data: boolean }) => update("autotune", o.data)}
+        />
+      </PanelSectionRow>
       {t && (
-        <PanelSection title="Графіка">
-          <div style={C.card}>
-            <div style={{ fontSize: "13px" }}>
-              {ENGINE[t.engine ?? "unknown"] ?? "Гра"} · {TUNE_STATE[t.state] ?? t.state}
-              {t.steps && t.level !== null ? ` · ${t.level + 1}/${t.steps}` : ""}
-            </div>
-            <div style={C.dim}>
-              {[t.bound === "cpu" ? "упор у процесор" : t.bound === "gpu" ? "упор у відеокарту" : "", t.summary, t.note].filter(Boolean).join(" — ")}
-            </div>
-          </div>
-          {t.engine && t.engine !== "unknown" && (
-            <PanelSectionRow>
-              <ButtonItem layout="below" onClick={async () => { const r = await retune(t.appid); toaster.toast({ title: "AutoFPS", body: r.message }); }}>
-                Підібрати графіку заново
-              </ButtonItem>
-            </PanelSectionRow>
-          )}
-        </PanelSection>
+        <Note>
+          {[TUNE_STATE[t.state] ?? t.state, t.bound === "cpu" ? "упор у процесор" : t.bound === "gpu" ? "упор у відеокарту" : "", t.summary]
+            .filter(Boolean)
+            .join(" · ")}
+        </Note>
       )}
-      {st.events.length > 0 && (
-        <PanelSection title="Останні дії">
-          {st.events.slice(0, 3).map((e, i) => (
-            <div key={`${e.t}-${i}`} style={{ padding: "2px 0 6px" }}>
-              <div style={{ fontSize: "12px" }}>{hhmm(e.t)} · {e.title.replace(/^AutoFPS:?\s*/, "")}</div>
-              <div style={C.dim}>{e.body}</div>
-            </div>
-          ))}
-        </PanelSection>
+
+      {appid !== null && audio && (
+        <>
+          <Label>Звук у грі</Label>
+          <PanelSectionRow>
+            <DropdownItem
+              rgOptions={AUDIO_OPTS.some((o) => o.data === audio.latency) ? AUDIO_OPTS : [...AUDIO_OPTS, { data: audio.latency, label: `Буфер ${audio.latency} мс` }]}
+              selectedOption={audio.latency}
+              onChange={async (o: { data: number }) => {
+                const r = await setAudioLatency(appid, o.data);
+                if (r.ok) setAudio({ ...audio, latency: o.data });
+                toaster.toast({
+                  title: "AutoFPS",
+                  body: !r.ok ? `Не вдалося: ${r.error}` : o.data ? `Буфер звуку ${o.data} мс — з наступного запуску гри` : "Звук без змін",
+                });
+              }}
+            />
+          </PanelSectionRow>
+          <Note>Тріщить звук (напр. при стрільбі)? Більший буфер прибирає тріск ціною невеликої затримки{audio.known ? ". Для цієї гри — увімкнено за замовчуванням" : ""}</Note>
+        </>
       )}
-    </>
+
+      <Label>Батарея</Label>
+      <BatteryRow st={st} eco={(s.auto_tdp ?? "off") !== "off"} />
+
+      {action && <BigButton onClick={action.run} disabled={busy}>{action.text}</BigButton>}
+      <FooterNote text={footer} ok={!dlo} />
+      {enabled && (
+        <DialogButton
+          onClick={() => toggleAutofps(false)}
+          disabled={busy}
+          style={{ marginTop: "8px", width: "100%", padding: "6px 0", background: "transparent", color: "#9aa7b8", fontSize: "12px" }}
+        >
+          Вимкнути AutoFPS у цій грі
+        </DialogButton>
+      )}
+    </PanelSection>
   );
 }
 
@@ -695,8 +959,16 @@ function MakoTab() {
 
   const toggleGame = async (on: boolean) => {
     if (appid === null) return;
+    let launcher = MAKO_RUN;
+    try {
+      const lo = await makoCall<{ launch_option?: string }>("get_launch_option");
+      const m = (lo?.launch_option ?? "").match(/^(\S*mako-run)\b/);
+      if (m) launcher = m[1];                    // той самий запис, що ставить сам MAKO
+    } catch {
+      /* MAKO не відповів — стандартний шлях */
+    }
     const cur = await readLaunchOptions(appid);
-    const ok = await writeOpts(appid, on ? addWrapper(cur, MAKO_RUN) : removeFgLaunchers(cur));
+    const ok = await writeOpts(appid, on ? addWrapper(cur, launcher) : removeFgLaunchers(cur));
     if (ok) {
       if (on) {
         await setGameEnabled(appid, true);
@@ -718,7 +990,7 @@ function MakoTab() {
           </div>
           <div style={C.dim}>
             {notInstalled
-              ? "Генерація кадрів MAKO FG / Lossless для SteamOS"
+              ? "Генерація кадрів MAKO FG для SteamOS"
               : rendererOld
                 ? `Рендерер ${inst?.installed_engine_version ?? "?"} — потрібно ${inst?.expected_engine_version}`
                 : info?.update ? "Налаштування й профілі збережуться" : `Рендерер ${inst?.installed_engine_version ?? info?.renderer ?? "?"} · актуальна версія`}
@@ -777,20 +1049,16 @@ function MakoTab() {
           <PanelSectionRow>
             <ToggleField label="Генерація кадрів" checked={!!cfg.frame_generation_enabled} onChange={(v: boolean) => set({ frame_generation_enabled: v })} />
           </PanelSectionRow>
-          <PanelSectionRow>
-            <DropdownItem
-              label="Модель"
-              description="Зміна — з наступного запуску гри"
-              rgOptions={[{ data: "mako-fg", label: "MAKO FG" }, { data: "lossless-scaling", label: "Lossless Scaling" }]}
-              selectedOption={cfg.frame_generation_model}
-              onChange={(o: { data: string }) => set({ frame_generation_model: o.data })}
-            />
-          </PanelSectionRow>
-          {cfg.frame_generation_model === "mako-fg" && (
+          {cfg.frame_generation_model !== "mako-fg" && (
             <PanelSectionRow>
-              <DropdownItem label="Режим MAKO FG" rgOptions={FG_MODES} selectedOption={cfg.mako_fg_mode} onChange={(o: { data: string }) => set({ mako_fg_mode: o.data })} />
+              <ButtonItem layout="below" description="Зараз у MAKO вибрано модель Lossless Scaling — AutoFPS працює лише з MAKO FG" onClick={() => set({ frame_generation_model: "mako-fg" })}>
+                Перейти на MAKO FG
+              </ButtonItem>
             </PanelSectionRow>
           )}
+          <PanelSectionRow>
+            <DropdownItem label="Режим MAKO FG" rgOptions={FG_MODES} selectedOption={cfg.mako_fg_mode} onChange={(o: { data: string }) => set({ mako_fg_mode: o.data })} />
+          </PanelSectionRow>
           <PanelSectionRow>
             <ToggleField label="Адаптивний множник" description="Генерує стільки кадрів, скільки треба до цілі" checked={!!cfg.adaptive} onChange={(v: boolean) => set({ adaptive: v })} />
           </PanelSectionRow>
@@ -820,7 +1088,10 @@ function MakoTab() {
           <PanelSectionRow>
             <ToggleField label="Оверлей MAKO" checked={!!cfg.overlay} onChange={(v: boolean) => set({ overlay: v })} />
           </PanelSectionRow>
-          <Note>Ліміт справжніх кадрів ставить AutoFPS (вкладка «Гра»), тому «base FPS cap» MAKO не потрібен.</Note>
+          <Note>
+            У іграх з MAKO AutoFPS не чіпає VRR і частоту екрана — VRR іде за перемикачем Steam (MAKO «follow-steam»), а AutoFPS
+            лише тримає ліміт справжніх кадрів гри (тому «base FPS cap» у MAKO лиши 0). Без MAKO усім керує AutoFPS.
+          </Note>
         </PanelSection>
       )}
       {err && !notInstalled && <Note>{err}</Note>}
@@ -913,6 +1184,50 @@ function HealthPanel({ appid }: { appid: string | null }) {
   );
 }
 
+function SoundSection() {
+  const [awake, setAwake] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    audioState(null).then((r) => setAwake(r.speakers_awake)).catch(() => setAwake(null));
+  }, []);
+  return (
+    <PanelSection title="Звук">
+      {awake !== null && (
+        <PanelSectionRow>
+          <ToggleField
+            label="Динаміки без клацань"
+            description="Лише динаміки/навушники консолі: не «засинають» у тиші — без клацання на початку звуку. Трохи більше споживання"
+            checked={awake}
+            disabled={busy}
+            onChange={async (v: boolean) => {
+              setBusy(true);
+              const r = await setSpeakersAwake(v);
+              if (r.ok) setAwake(!!r.on);
+              else toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${r.error}` });
+              setBusy(false);
+            }}
+          />
+        </PanelSectionRow>
+      )}
+      <PanelSectionRow>
+        <ButtonItem
+          layout="below"
+          disabled={busy}
+          description="Якщо звук хрипить чи зник (напр. після сну). У запущеній грі звук може зникнути до її перезапуску"
+          onClick={async () => {
+            setBusy(true);
+            const r = await restartAudio();
+            toaster.toast({ title: "AutoFPS", body: r.ok ? "Звук перезапущено" : `Не вдалося: ${r.error}` });
+            setBusy(false);
+          }}
+        >
+          Перезапустити звук
+        </ButtonItem>
+      </PanelSectionRow>
+    </PanelSection>
+  );
+}
+
 function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
   const s = st.settings;
   const ac = !!st.power?.ac;
@@ -939,6 +1254,14 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             checked={(s.auto_tdp ?? "off") !== "off"}
             disabled={!st.power?.tdp_available}
             onChange={(v: boolean) => update("auto_tdp", v ? "battery" : "off")}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Планувальник LAVD (експеримент)"
+            description="Кожна гра по 2 сесії (≥5 хв) з LAVD і без — далі лишається кращий: рівніші просідання FPS або менше ват. Після гри планувальник повертається як був"
+            checked={!!s.lavd_ab}
+            onChange={(v: boolean) => update("lavd_ab", v)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
@@ -980,7 +1303,33 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             Повернути оригінальну графіку гри
           </ButtonItem>
         </PanelSectionRow>
+        {st.tune?.appid && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              onClick={async () => {
+                const r = await retune(st.tune!.appid);
+                toaster.toast({ title: "AutoFPS", body: r.message });
+              }}
+            >
+              Підібрати графіку заново
+            </ButtonItem>
+          </PanelSectionRow>
+        )}
       </PanelSection>
+      <SoundSection />
+      {st.events.length > 0 && (
+        <PanelSection title="Останні дії">
+          {st.events.slice(0, 4).map((e, i) => (
+            <div key={`${e.t}-${i}`} style={{ padding: "2px 0 6px" }}>
+              <div style={{ fontSize: "12px" }}>
+                {hhmm(e.t)} · {e.title.replace(/^AutoFPS:?\s*/, "")}
+              </div>
+              <div style={C.dim}>{e.body}</div>
+            </div>
+          ))}
+        </PanelSection>
+      )}
       <HealthPanel appid={st.appid ?? st.tune?.appid ?? null} />
       <PanelSection>
         <PanelSectionRow>
@@ -1010,6 +1359,12 @@ function Content() {
     lastTab = t;
     setTabState(t);
   };
+  useEffect(() => {
+    tabListeners.add(setTabState);
+    return () => {
+      tabListeners.delete(setTabState);
+    };
+  }, []);
 
   useEffect(() => {
     if (!visible) return; // меню закрите — нічого не опитуємо
@@ -1050,7 +1405,6 @@ function Content() {
   return (
     <>
       <PanelSection>
-        <StatusCard st={st} />
         <TabBar tab={tab} setTab={setTab} />
       </PanelSection>
       {tab === "game" && <GameTab st={st} update={update} />}
@@ -1065,6 +1419,19 @@ export default definePlugin(() => {
   // Сповіщення від бекенда показуємо навіть коли меню плагіна закрите
   const onToast = (title: string, body: string) => toaster.toast({ title, body });
   addEventListener<[string, string]>("autofps_toast", onToast);
+
+  // Кнопки Steam / «…» (меню Steam): наступна зміна ліміту FPS — вибір гравця, а не Steam
+  let keyReg: any = null;
+  let keyT = 0;
+  try {
+    keyReg = SteamClient.System.UI.RegisterForSystemKeyEvents?.((e: { eKey?: number }) => {
+      if (Date.now() - keyT < 3000) return;
+      keyT = Date.now();
+      qamSeen(e?.eKey ?? -1).catch(() => false);   // перевірено на Legion Go S: «…» → eKey 1
+    });
+  } catch {
+    /* старий Steam без цієї події */
+  }
 
   // Гра запущена без AutoFPS — підказуємо один раз за запуск
   const warned = new Set<number>();
@@ -1146,13 +1513,42 @@ export default definePlugin(() => {
 
   return {
     name: "AutoFPS",
-    titleView: <div className={staticClasses.Title}>AutoFPS</div>,
+    titleView: (
+      <div className={staticClasses.Title} style={{ display: "flex", alignItems: "center", gap: "10px", flex: 1, minWidth: 0, paddingTop: 0 }}>
+        <div
+          style={{
+            width: "30px",
+            height: "30px",
+            borderRadius: "9px",
+            background: "linear-gradient(135deg,#5b6cff,#b24bff)",
+            boxShadow: "0 0 12px rgba(150,90,255,0.55)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <FaMagic size={15} color="#fff" />
+        </div>
+        <div style={{ flex: 1, fontWeight: 700 }}>AutoFPS</div>
+        <DialogButton
+          onClick={() => openTab("more")}
+          style={{ width: "34px", minWidth: "34px", height: "30px", padding: 0, display: "flex", alignItems: "center", justifyContent: "center" }}
+        >
+          <FaCog size={16} />
+        </DialogButton>
+      </div>
+    ),
     content: <Content />,
-    icon: <FaTachometerAlt />,
+    icon: <FaMagic />,
     onDismount() {
       removeEventListener("autofps_toast", onToast);
       window.clearInterval(watch);
       removeEventListener("autofps_display", onDisplay);
+      try {
+        keyReg?.unregister?.();
+      } catch {
+        /* уже знято */
+      }
     },
   };
 });
