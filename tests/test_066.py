@@ -247,6 +247,27 @@ class Metric(unittest.TestCase):
         self.assertEqual(C.window_stats([])["n"], 0)
 
 
+class NoDeckMode(unittest.TestCase):
+    def test_flag_and_wrapper(self):
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        old = main.CFG_DIR
+        main.CFG_DIR = tmp
+        try:
+            p = plugin()
+            p.settings = {"no_deck_mode": True}
+            p._write_flags()
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "no_deck_mode")))
+            p.settings = {"no_deck_mode": False}
+            p._write_flags()
+            self.assertFalse(os.path.exists(os.path.join(tmp, "no_deck_mode")))
+        finally:
+            main.CFG_DIR = old
+        with open(os.path.join(ROOT, "defaults", "bin", "autofps"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('if [ "$MODE" != "safe" ] && [ -f "$CFG/no_deck_mode" ]; then\n  export SteamDeck=0', text)
+
+
 class NoLossless(unittest.TestCase):
     def test_no_lsfg_left(self):
         for rel in ("main.py", "defaults/bin/autofps", "defaults/bin/autofps_common.py", "src/index.tsx"):

@@ -38,6 +38,7 @@ type Settings = {
   auto_tdp?: "battery" | "always" | "off";
   autotune: boolean;
   lavd_ab?: boolean;
+  no_deck_mode?: boolean;
   dock_auto?: boolean;
   dock_audio?: boolean;
   tv_max_height?: number;
@@ -1275,6 +1276,14 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             checked={(s.auto_tdp ?? "off") !== "off"}
             disabled={!st.power?.tdp_available}
             onChange={(v: boolean) => update("auto_tdp", v ? "battery" : "off")}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Вимикати режим Steam Deck в іграх"
+            description="Ігри бачать звичайний ПК: усі налаштування графіки, кнопки Xbox, без урізаних пресетів для Deck. Діє з наступного запуску гри"
+            checked={s.no_deck_mode ?? true}
+            onChange={(v: boolean) => update("no_deck_mode", v)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
