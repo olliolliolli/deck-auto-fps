@@ -244,6 +244,8 @@ class LogReader:
         self.cols = None
         self.buf = ""
         self.hw = []      # [(частота GPU МГц, частота CPU МГц, навантаження GPU %)] — забирає _tick
+        self.swap_min = None  # підкачка (ГБ) за сесію: мінімум і пік — гра вичерпала пам'ять?
+        self.swap_peak = 0.0
 
     def reset(self):
         self.__init__()
@@ -295,6 +297,10 @@ class LogReader:
                 gpu = None
                 if "gpu_load" in self.cols:
                     gpu = float(parts[self.cols["gpu_load"]])
+                if "swap_used" in self.cols:
+                    sw = float(parts[self.cols["swap_used"]])
+                    self.swap_min = sw if self.swap_min is None else min(self.swap_min, sw)
+                    self.swap_peak = max(self.swap_peak, sw)
                 if 0 < fps < 1000:
                     out.append((fps, gpu))
                     clk = float(parts[self.cols["gpu_core_clock"]]) if "gpu_core_clock" in self.cols else None
@@ -967,6 +973,33 @@ class Plugin:
         if spl and prof and P.PowerCtl.spl.get(prof) != spl:
             P.PowerCtl.spl[prof] = spl
             _save_json(os.path.join(CFG_DIR, "spl.json"), P.PowerCtl.spl)
+
+    MEM_SWAP_GB = 3.0     # гра додала стільки підкачки — пам'яті не вистачає (підвисання, зависання на виході)
+
+    def _memory_check(self):
+        """Після гри: якщо вона загнала систему в підкачку — з наступного запуску текстури на рівень
+        нижче (найбільший споживач пам'яті на APU зі спільною пам'яттю)."""
+        r = getattr(self, "reader", None)
+        if not r or r.swap_min is None or not self.appid:
+            return
+        grew = r.swap_peak - r.swap_min
+        if grew < self.MEM_SWAP_GB:
+            return
+        drop = {}
+
+        def upd(e):
+            if not e.get("engine", "").startswith("unreal") or not self.settings.get("autotune", True):
+                return
+            old = int(e.get("mem_drop", 0))
+            if old < 2:
+                e["mem_drop"] = old + 1
+                drop["n"] = old + 1
+        self._modify_tune(self.appid, upd)
+        decky.logger.info(f"пам'ять: підкачка зросла на {grew:.1f} ГБ (пік {r.swap_peak:.1f}) — mem_drop={drop.get('n')}")
+        self._notify("AutoFPS: гра вичерпала пам'ять",
+                     f"Підкачка доходила до {r.swap_peak:.1f} ГБ — звідси підвисання й зависання на виході. " +
+                     ("З наступного запуску текстури на рівень нижче" if drop else
+                      "Знизь у грі якість текстур або закрий зайві програми"))
 
     def _not_cheaper(self, nxt):
         """Нижча сходинка за замірами з батареї не економить ≥0,5 Вт — тоді лишаємо запас FPS."""
@@ -2320,6 +2353,7 @@ class Plugin:
                     self._record_tune(self.tm_pending[0])
                     decky.logger.info(f"замір графіки при виході: {self.tm_pending[0]:.1f} FPS "
                                       f"({self.tm_pending[1]} вікон)")
+                self._memory_check()
                 crash = _load_json(os.path.join(CACHE_DIR, "last_crash.json"), None) or {}
                 self._sched_end(crashed=str(crash.get("appid")) == str(self.appid)
                                 and int(crash.get("t", 0)) >= int(self.game_started))

@@ -202,12 +202,23 @@ fi
 
 # --- запуск (дочірнім процесом, щоб знати, чи гра не впала одразу)
 START=$(date +%s)
+# Вихід через меню Steam шле обгортці SIGTERM — без перехоплення вона гинула раніше за гру й
+# не виконувала дій після гри (журнал, роздільність 16:10, падіння). Тепер сигнал іде грі, а ми чекаємо.
+GAME_PID=""
+on_signal() { [ -n "$GAME_PID" ] && kill -TERM "$GAME_PID" 2>/dev/null; log "сигнал від Steam — завершую гру"; }
+trap on_signal TERM INT HUP
 if [ "$USE_MANGO" = 1 ]; then
-  mangohud "$@"
+  mangohud "$@" <&0 &
 else
-  "$@"
+  "$@" <&0 &
 fi
-RC=$?
+GAME_PID=$!
+RC=0
+while :; do
+  wait "$GAME_PID"; RC=$?
+  kill -0 "$GAME_PID" 2>/dev/null || break     # wait перервав сигнал — гра ще працює, чекаємо далі
+done
+trap - TERM INT HUP
 DUR=$(( $(date +%s) - START ))
 log "гра завершилась через ${DUR} с, код $RC"
 [ -f "$DIR/journal.py" ] && timeout 20 python3 "$DIR/journal.py" end "$APPID" "$DUR" "$RC" "$FAST_EXIT" >>"$LOG" 2>&1
