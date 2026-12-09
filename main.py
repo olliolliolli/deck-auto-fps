@@ -238,8 +238,10 @@ def lsfg_launcher(tool="lsfg"):
 
 def their_multiplier():
     """Множник генерації кадрів у поточному профілі Decky LSFG-VK (типово 2)."""
-    if _load_json(SETTINGS_FILE, {}).get("fg_tool") == "mako":
-        return M.multiplier(P.on_ac(), _load_json(CURRENT_FILE, {}).get("appid"))   # з conf.toml MAKO
+    cur = _load_json(CURRENT_FILE, {}) or {}
+    tool = cur.get("fg_tool") or _load_json(SETTINGS_FILE, {}).get("fg_tool")   # що реально в запуску
+    if tool == "mako":
+        return M.multiplier(P.on_ac(), cur.get("appid"))   # з conf.toml MAKO (профіль гри)
     text = _read(THEIR_CONF)
     cur = re.search(r'^\s*current_profile\s*=\s*"([^"]+)"', text, re.M)
     blocks = re.split(r"^\s*\[\[(?:game|profile)\]\]\s*$", text, flags=re.M)[1:]
@@ -2703,10 +2705,39 @@ class Plugin:
                       "gpu": {"available": self.gc.available, "state": self.gpu_state,
                               "clock": self.gpu_cur, "min": self.gc.min, "max": self.gc.max,
                               "error": self.gc.error}},
+            "battery": self._battery_info(),
+            "render": self._render_size(appid),
             "game_update": getattr(self, "game_update", None),
             "graphics_target": C.quality_target(eff, self.device),
             "graphics_target_why": C.quality_target_why(eff, self.device),
         }
+
+    def _battery_info(self):
+        """Вати системи (згладжено ~1 хв) і скільки ще протримається батарея при такому споживанні."""
+        w, wh, dis = P.battery_power()
+        if w is None:
+            return None
+        now = time.time()
+        ema, t = getattr(self, "bat_ema", None), getattr(self, "bat_ema_t", 0)
+        if not dis or ema is None or now - t > 120:
+            ema = w
+        else:
+            k = min(1.0, (now - t) / 60.0)
+            ema = ema + (w - ema) * k
+        self.bat_ema, self.bat_ema_t = ema, now
+        est = int(wh / ema * 60) if dis and ema and ema > 1.0 else None
+        return {"watts": round(ema, 1), "wh": round(wh, 1), "discharging": dis, "minutes": est}
+
+    def _render_size(self, appid=None):
+        """Роздільність, у якій гра рендерить (вибрана в AutoFPS / ТВ), для картки профілю."""
+        if self.device.get("tv"):
+            return f"{int(self.settings.get('tv_max_height', 1080))}p"
+        a = str(appid or self.appid or "")
+        res = _load_json(os.path.join(CFG_DIR, "resolution.json"), {}).get(a, "") if a else ""
+        if "x" in str(res):
+            return f"{str(res).split('x')[1]}p"
+        h = (self.device.get("res") or [0, 0])[1]
+        return f"{h}p" if h else ""
 
     def _lsfg_cached(self):
         """Перевірка файлів раз на 10 с, а не на кожен запит інтерфейсу."""
@@ -3279,6 +3310,40 @@ class Plugin:
             return {"ok": True, "version": ver}
         except Exception as e:  # noqa: BLE001
             decky.logger.error(f"hlx_update: {e!r}")
+            return {"ok": False, "error": str(e)}
+
+    # ---------------- звук
+
+    async def audio_state(self, appid=None):
+        import audio as AU
+        a = str(appid or self.appid or "")
+        return {"latency": AU.effective(a) if a else 0, "known": a in AU.KNOWN,
+                "choices": AU.CHOICES, "speakers_awake": AU.speakers_awake()}
+
+    async def set_audio_latency(self, appid, ms):
+        import audio as AU
+        try:
+            return {"ok": True, "latency": AU.set_latency(str(appid), int(ms))}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
+    async def set_speakers_awake(self, on):
+        import audio as AU
+        if self.appid:
+            return {"ok": False, "error": "закрий гру — звук на мить перезапуститься"}
+        try:
+            return {"ok": True, "on": await self._blocking(AU.set_speakers_awake, bool(on))}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
+    async def restart_audio(self):
+        import audio as AU
+        try:
+            await self._blocking(AU.restart_audio)
+            if self.settings.get("dock_audio", True) and getattr(self, "hp_ext", None):
+                self.loop.call_later(3.0, lambda: self.loop.run_in_executor(None, self._dock_audio, True))
+            return {"ok": True}
+        except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
 
     # ---------------- MAKO (лише версії й оновлення; налаштування — через API самого MAKO)

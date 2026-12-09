@@ -56,13 +56,15 @@ fi
 # --- чи активна генерація кадрів окремого плагіна (Decky LSFG-VK / MAKO) — потрібно ще ДО
 #     підбору графіки: ціль графіки = ліміт ÷ множник саме цього запуску
 AUTOFPS_EXT_FG=0
+AUTOFPS_FG_TOOL=""
 if [ "$(cat "$CFG/fg_mode" 2>/dev/null)" = "external" ]; then
   if [ -z "$DISABLE_LSFGVK" ] && { [ -n "$LSFGVK_PROFILE$LSFGVK_CONFIG$LSFG_PROCESS$LSFG_CONFIG" ] || [ "$ENABLE_LSFG" = "1" ]; }; then
-    AUTOFPS_EXT_FG=1
+    AUTOFPS_EXT_FG=1; AUTOFPS_FG_TOOL=lsfg
   fi
-  if env | grep -qiE '^MAKO_|^[A-Z_]*LAYER[A-Z_]*=.*mako'; then AUTOFPS_EXT_FG=1; fi
+  # mako-run: ENABLE_MAKO=1 — шар MAKO увімкнено (MAKO_* є і з вимкненим рендерером)
+  if [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ]; then AUTOFPS_EXT_FG=1; AUTOFPS_FG_TOOL=mako; fi
 fi
-export AUTOFPS_EXT_FG
+export AUTOFPS_EXT_FG AUTOFPS_FG_TOOL
 
 # --- автопідбір графіки (не в безпечному режимі: зміни конфігів теж можуть бути причиною)
 rm -f "$CACHE/tuning_now" 2>/dev/null
@@ -106,6 +108,18 @@ if [ "$MODE" != "safe" ] && [ -f "$DIR/optiscaler.py" ]; then
       FSR_WATERMARK=*) export "$kv"; log "env: $kv" ;;
     esac
   done < <(echo "$OPTI_OUT" | sed -n 's/^ENV=//p')
+fi
+# --- звук: більший буфер PulseAudio для ігор з тріском (Stellar Blade при стрільбі). Значення —
+#     ~/.config/autofps/audio/<appid> (мс, 0 — не чіпати), інакше список KNOWN з audio.py
+AUDIO_MS=""
+if [ -f "$CFG/audio/$APPID" ]; then
+  AUDIO_MS="$(tr -cd '0-9' < "$CFG/audio/$APPID" | head -c 4)"
+else
+  case "$APPID" in 3489700) AUDIO_MS=60 ;; esac
+fi
+if [ -n "$AUDIO_MS" ] && [ "$AUDIO_MS" != "0" ] && [ -z "${PULSE_LATENCY_MSEC:-}" ]; then
+  export PULSE_LATENCY_MSEC="$AUDIO_MS"
+  log "звук: PULSE_LATENCY_MSEC=$AUDIO_MS (більший буфер — без тріску)"
 fi
 if [ "$MODE" = "safe" ] && [ -f "$DIR/hlx.py" ]; then
   # безпечний режим: HLX FSR 4 / REFramework прибрати з теки гри (Proton вантажить їх і без override);
@@ -236,8 +250,8 @@ else
 fi
 log "mangohud=$USE_MANGO lsfg=$USE_LSFG (v${LSFG_VER:-?}, ×$WANT, режим FG: $FG_MODE)"
 
-printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"lsfg":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_fg":%d,"opti_method":"%s","ext_fg":%d}\n' \
-  "$APPID" "$$" "$(date +%s)" "$MODE" "$USE_MANGO" "$USE_LSFG" "$WANT" "$FG_WANT" "$OPTI_DLL" "${OPTI_FG:-0}" "$OPTI_METHOD" "$EXT_FG" >"$CACHE/current.json"
+printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"lsfg":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_fg":%d,"opti_method":"%s","ext_fg":%d,"fg_tool":"%s"}\n' \
+  "$APPID" "$$" "$(date +%s)" "$MODE" "$USE_MANGO" "$USE_LSFG" "$WANT" "$FG_WANT" "$OPTI_DLL" "${OPTI_FG:-0}" "$OPTI_METHOD" "$EXT_FG" "$AUTOFPS_FG_TOOL" >"$CACHE/current.json"
 
 # --- Cyberpunk 2077: без лаунчера CD Projekt (REDlauncher чекає кнопки «Грати», а з OptiScaler
 #     у грі запуск через нього нестабільний) — гра стартує одразу

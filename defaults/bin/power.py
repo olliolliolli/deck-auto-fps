@@ -122,6 +122,21 @@ def _hwmon(name):
     return None
 
 
+def battery_power():
+    """(вати всієї системи з батареї, запас енергії Вт·год, розряджається?) — без root."""
+    for d in glob.glob("/sys/class/power_supply/BAT*"):
+        st = _read(os.path.join(d, "status"))
+        pw, en = _read(os.path.join(d, "power_now")), _read(os.path.join(d, "energy_now"))
+        if not (pw.isdigit() and en.isdigit()):
+            cur, ch, volt = (_read(os.path.join(d, f)) for f in ("current_now", "charge_now", "voltage_now"))
+            if cur.isdigit() and ch.isdigit() and volt.isdigit():
+                pw, en = str(int(cur) * int(volt) // 10**6), str(int(ch) * int(volt) // 10**6)
+            else:
+                continue
+        return int(pw) / 1e6, int(en) / 1e6, st == "Discharging"
+    return None, None, False
+
+
 def telemetry():
     """Температура APU (°C), оберти вентилятора, споживання GPU/APU (Вт) — що є в системі."""
     out = {"temp": None, "gpu_temp": None, "fan": None, "watts": None}

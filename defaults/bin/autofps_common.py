@@ -246,7 +246,7 @@ def fg_multiplier_now(settings):
     або MAKO). Обгортка запуску передає AUTOFPS_EXT_FG=1, якщо їхній шар активний."""
     if os.environ.get("AUTOFPS_EXT_FG") != "1":
         return 1
-    if settings.get("fg_tool") == "mako":
+    if (os.environ.get("AUTOFPS_FG_TOOL") or settings.get("fg_tool")) == "mako":
         import mako
         try:
             import power
