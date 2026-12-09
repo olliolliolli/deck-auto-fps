@@ -336,12 +336,33 @@ function ProfileCard({ st }: { st: Status }) {
   );
 }
 
+/** Кнопка з помітною підсвіткою фокусу з геймпада: власний фон перекриває стандартну підсвітку
+ *  Steam, тому рамку й сяйво малюємо самі. */
+function FButton({ style, ...rest }: any) {
+  const [focus, setFocus] = useState(false);
+  return (
+    <DialogButton
+      {...rest}
+      noFocusRing
+      onGamepadFocus={() => setFocus(true)}
+      onGamepadBlur={() => setFocus(false)}
+      style={{
+        transition: "transform 0.08s, box-shadow 0.08s",
+        ...style,
+        ...(focus
+          ? { outline: "2px solid #ffffff", outlineOffset: "-2px", boxShadow: "0 0 12px rgba(26,159,255,0.9)", transform: "scale(1.05)" }
+          : {}),
+      }}
+    />
+  );
+}
+
 /** Кнопки-«пігулки» (як у концепті): навігація геймпадом вліво/вправо. */
 function Pills({ options, value, onPick }: { options: { id: string; label: string }[]; value: string; onPick: (id: string) => void }) {
   return (
     <Focusable style={{ display: "flex", gap: "6px" }} flow-children="horizontal">
       {options.map((o) => (
-        <DialogButton
+        <FButton
           key={o.id}
           onClick={() => onPick(o.id)}
           style={{
@@ -356,7 +377,7 @@ function Pills({ options, value, onPick }: { options: { id: string; label: strin
           }}
         >
           {o.label}
-        </DialogButton>
+        </FButton>
       ))}
     </Focusable>
   );
@@ -364,7 +385,7 @@ function Pills({ options, value, onPick }: { options: { id: string; label: strin
 
 function BigButton({ children, onClick, disabled }: { children: any; onClick: () => void; disabled?: boolean }) {
   return (
-    <DialogButton
+    <FButton
       disabled={disabled}
       onClick={onClick}
       style={{
@@ -381,7 +402,7 @@ function BigButton({ children, onClick, disabled }: { children: any; onClick: ()
       }}
     >
       {children}
-    </DialogButton>
+    </FButton>
   );
 }
 
@@ -440,7 +461,7 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
       flow-children="horizontal"
     >
       {TABS.map((t) => (
-        <DialogButton
+        <FButton
           key={t.id}
           onClick={() => setTab(t.id)}
           style={{
@@ -455,7 +476,7 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
           }}
         >
           {t.label}
-        </DialogButton>
+        </FButton>
       ))}
     </Focusable>
   );
@@ -727,13 +748,13 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       {action && <BigButton onClick={action.run} disabled={busy}>{action.text}</BigButton>}
       <FooterNote text={footer} ok={!dlo} />
       {enabled && (
-        <DialogButton
+        <FButton
           onClick={() => toggleAutofps(false)}
           disabled={busy}
           style={{ marginTop: "8px", width: "100%", padding: "6px 0", background: "transparent", color: "#9aa7b8", fontSize: "12px" }}
         >
           Вимкнути AutoFPS у цій грі
-        </DialogButton>
+        </FButton>
       )}
     </PanelSection>
   );
@@ -1530,12 +1551,12 @@ export default definePlugin(() => {
           <FaMagic size={15} color="#fff" />
         </div>
         <div style={{ flex: 1, fontWeight: 700 }}>AutoFPS</div>
-        <DialogButton
+        <FButton
           onClick={() => openTab("more")}
           style={{ width: "34px", minWidth: "34px", height: "30px", padding: 0, display: "flex", alignItems: "center", justifyContent: "center" }}
         >
           <FaCog size={16} />
-        </DialogButton>
+        </FButton>
       </div>
     ),
     content: <Content />,
