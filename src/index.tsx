@@ -833,12 +833,12 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
   };
 
   // одна кнопка: AutoFPS + MAKO (обидва лаунчери) + FSR 4 Lite
-  const [combo, setCombo] = useState<{ fsr: boolean; fsrOk: boolean; why: string } | null>(null);
+  const [combo, setCombo] = useState<{ fsr: boolean; fsrOk: boolean; why: string; ac?: boolean } | null>(null);
   useEffect(() => {
     setCombo(null);
     if (appid === null) return;
     hlxStatus(appid)
-      .then((h) => setCombo({ fsr: !!h.game?.enabled, fsrOk: !!(h.game && h.game.route && !h.game.anticheat), why: h.game?.why ?? "" }))
+      .then((h) => setCombo({ fsr: !!h.game?.enabled, fsrOk: !!(h.game && h.game.route && !h.game.anticheat), why: h.game?.why ?? "", ac: !!h.game?.anticheat }))
       .catch(() => setCombo(null));
   }, [appid]);
   const makoOn = !!opts && /mako-(?:run|launch)/.test(opts);
@@ -883,7 +883,11 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       toaster.toast({
         title: "AutoFPS: увімкнено",
         body: (done.length ? done.join(" + ") : "Нічого не змінено") +
-          (combo && !combo.fsrOk ? `. FSR 4 у цій грі недоступний: ${combo.why}` : "") + ". Діє з наступного запуску",
+          (combo && !combo.fsrOk
+            ? combo.ac
+              ? ". FSR 4 тут — лише у вкладці FSR 4, на свій ризик (у грі античит)"
+              : `. FSR 4 у цій грі недоступний: ${combo.why}`
+            : "") + ". Діє з наступного запуску",
       });
     } finally {
       setBusy(false);
@@ -1025,6 +1029,11 @@ function FsrTab() {
   useEffect(load, [appid]);
   const g = st?.game;
   const [armed, setArmed] = useState(false);
+  const armT = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    setArmed(false);                                   // інша гра — підтвердження наново
+    window.clearTimeout(armT.current);
+  }, [appid]);
 
   const enable = async (risk = false) => {
     if (appid === null) return;
@@ -1067,13 +1076,18 @@ function FsrTab() {
         (g.verdict ? (g.verdict.ok ? `\n✓ Працює: ${g.verdict.detail}` : `\n⚠ ${g.verdict.detail}`) : "\nПеревірка — після першої гри") +
         (g.error ? `\n⚠ ${g.error}` : "") +
         (g.anticheat ? `\n⚠ Античит (${g.anticheat}) — увімкнено на твій ризик. Перед мережевою грою краще вимкни` : "");
-    } else if (g.anticheat && g.route && !g.busy) {
+    } else if (g.busy) {
+      title = "Зачекай";
+      desc = `${g.busy} — FSR 4 можна буде ввімкнути після цього`;
+    } else if (g.anticheat && g.route) {
       canEnable = true;
       risky = true;
       title = `⚠ Античит: ${g.anticheat}`;
       desc =
         "Підміна бібліотек гри може закрити доступ до онлайну або дати бан акаунта. Офлайн / одиночна гра — зазвичай без наслідків, " +
-        "але гарантій немає. Лише на свій ризик; вимкнути можна будь-коли (оригінальні файли повертаються).";
+        "але гарантій немає. Лише на свій ризик; вимкнути можна будь-коли (оригінальні файли повертаються). " +
+        "Якщо античит не пустить гру, AutoFPS сам прибере FSR 4 після виходу." +
+        (g.error ? `\n⚠ ${g.error}` : "");
     } else if (g.helixsr && !g.anticheat) {
       canEnable = true;
       title = "Тут FSR від HelixSR";
@@ -1116,7 +1130,8 @@ function FsrTab() {
                   : risky && !armed
                     ? () => {
                         setArmed(true);                                  // перше натискання — лише підтвердження
-                        setTimeout(() => setArmed(false), 8000);
+                        window.clearTimeout(armT.current);
+                        armT.current = window.setTimeout(() => setArmed(false), 8000);
                       }
                     : () => {
                         setArmed(false);

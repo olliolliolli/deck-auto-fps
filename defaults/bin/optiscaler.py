@@ -559,6 +559,12 @@ def find_target(appid, install, game_name="", args=None):
     """Тека з основним .exe гри, куди кладеться OptiScaler."""
     if appid in EXE_FIXUPS and os.path.isdir(os.path.join(install, EXE_FIXUPS[appid])):
         return os.path.join(install, EXE_FIXUPS[appid])
+    # гра з EAC: exe в корені — лише запускач (start_protected_game), справжній — у Settings.json EAC
+    for d in ("EasyAntiCheat", "EasyAntiCheat_EOS"):
+        eac = C.load_json(os.path.join(install, d, "Settings.json"), {}) or {}
+        exe = str(eac.get("executable") or "").replace("\\", "/").lstrip("/")
+        if exe and ".." not in exe.split("/") and os.path.isfile(os.path.join(install, exe)):
+            return os.path.dirname(os.path.join(install, exe))
     engine = detect_engine(install)
     if engine == "unreal":
         ships = [p for p in glob.glob(os.path.join(install, "*", "Binaries", "Win*", "*Shipping*.exe"))
