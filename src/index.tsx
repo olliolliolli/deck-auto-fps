@@ -132,6 +132,7 @@ type HlxGame = {
   why: string;
   helixsr: boolean;
   anticheat: string;
+  ac_risk?: string;
   engine: string;
   capcom: boolean;
   busy?: string;
@@ -167,7 +168,7 @@ const displayRestored = callable<[], boolean>("display_restored");
 const health = callable<[appid?: string | null], HealthItem[]>("health");
 const healthFix = callable<[fixId: string], { ok: boolean; message: string }>("health_fix");
 const hlxStatus = callable<[appid?: number | null], HlxStatus>("hlx_status");
-const hlxEnable = callable<[appid: number], { ok: boolean; error?: string; route?: string; ref?: boolean; version?: string }>("hlx_enable");
+const hlxEnable = callable<[appid: number, risk?: boolean], { ok: boolean; error?: string; route?: string; ref?: boolean; version?: string }>("hlx_enable");
 const hlxDisable = callable<[appid: number], { ok: boolean; error?: string }>("hlx_disable");
 const hlxUpdate = callable<[], { ok: boolean; error?: string; version?: string }>("hlx_update");
 const hlxSetRatio = callable<[appid: number, ratio: number], { ok: boolean; error?: string; ratio?: number }>("hlx_set_ratio");
@@ -1023,13 +1024,14 @@ function FsrTab() {
   };
   useEffect(load, [appid]);
   const g = st?.game;
+  const [armed, setArmed] = useState(false);
 
-  const enable = async () => {
+  const enable = async (risk = false) => {
     if (appid === null) return;
     setBusy(st?.installed ? "Встановлюю в гру…" : "Завантажую HLX FSR 4 Lite (~300 МБ)…");
     try {
       if (!(await ensureAutofps(appid))) return;
-      const r = await hlxEnable(appid);
+      const r = await hlxEnable(appid, risk);
       if (!r.ok) throw new Error(r.error);
       toaster.toast({
         title: "AutoFPS · FSR 4 Lite увімкнено",
@@ -1056,13 +1058,22 @@ function FsrTab() {
   let title = "Перевіряю гру…";
   let desc = "";
   let canEnable = false;
+  let risky = false;
   if (g) {
     if (g.enabled) {
       title = `⚡ FSR 4 Lite увімкнено${g.ref ? " + REFramework" : ""}`;
       desc =
         (g.route === "direct" ? "Замість FSR 3.1 гри. У грі вибери AMD FSR." : "Через OptiScaler HelixSR. У грі вибери DLSS (або FSR).") +
         (g.verdict ? (g.verdict.ok ? `\n✓ Працює: ${g.verdict.detail}` : `\n⚠ ${g.verdict.detail}`) : "\nПеревірка — після першої гри") +
-        (g.error ? `\n⚠ ${g.error}` : "");
+        (g.error ? `\n⚠ ${g.error}` : "") +
+        (g.anticheat ? `\n⚠ Античит (${g.anticheat}) — увімкнено на твій ризик. Перед мережевою грою краще вимкни` : "");
+    } else if (g.anticheat && g.route && !g.busy) {
+      canEnable = true;
+      risky = true;
+      title = `⚠ Античит: ${g.anticheat}`;
+      desc =
+        "Підміна бібліотек гри може закрити доступ до онлайну або дати бан акаунта. Офлайн / одиночна гра — зазвичай без наслідків, " +
+        "але гарантій немає. Лише на свій ризик; вимкнути можна будь-коли (оригінальні файли повертаються).";
     } else if (g.helixsr && !g.anticheat) {
       canEnable = true;
       title = "Тут FSR від HelixSR";
@@ -1096,8 +1107,33 @@ function FsrTab() {
         </div>
         {appid !== null && g && (g.enabled || (canEnable && g.route)) && (
           <PanelSectionRow>
-            <ButtonItem layout="below" disabled={!!busy} onClick={g.enabled ? disable : enable}>
-              {busy || (g.enabled ? "Вимкнути FSR 4 у цій грі" : g.ref && g.route === "direct" ? "⚡ Встановити FSR 4 Lite + REFramework" : "⚡ Увімкнути FSR 4 Lite")}
+            <ButtonItem
+              layout="below"
+              disabled={!!busy}
+              onClick={
+                g.enabled
+                  ? disable
+                  : risky && !armed
+                    ? () => {
+                        setArmed(true);                                  // перше натискання — лише підтвердження
+                        setTimeout(() => setArmed(false), 8000);
+                      }
+                    : () => {
+                        setArmed(false);
+                        enable(risky);
+                      }
+              }
+            >
+              {busy ||
+                (g.enabled
+                  ? "Вимкнути FSR 4 у цій грі"
+                  : risky
+                    ? armed
+                      ? "⚠ Точно? Натисни ще раз — на свій ризик"
+                      : "⚠ Увімкнути FSR 4 Lite на свій ризик"
+                    : g.ref && g.route === "direct"
+                      ? "⚡ Встановити FSR 4 Lite + REFramework"
+                      : "⚡ Увімкнути FSR 4 Lite")}
             </ButtonItem>
           </PanelSectionRow>
         )}

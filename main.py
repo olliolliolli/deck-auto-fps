@@ -3744,14 +3744,14 @@ class Plugin:
             decky.logger.error(f"hlx_status: {e!r}")
             return {"installed": None, "latest": None, "update": False, "check_error": str(e), "game": None}
 
-    async def hlx_enable(self, appid):
+    async def hlx_enable(self, appid, risk=False):
         def run():
             a, inst, name = self._game_info(appid)
             if not inst:
                 raise RuntimeError("гру не знайдено серед встановлених")
             if str(self.appid) == a:
                 raise RuntimeError("гра зараз запущена — закрий її й увімкни ще раз")
-            return H.install(a, inst, name, decky.logger.info)
+            return H.install(a, inst, name, decky.logger.info, risk=bool(risk))
         try:
             g = await self._blocking(run)
             return {"ok": True, "route": g["route"], "ref": g["ref"], "version": g["version"]}

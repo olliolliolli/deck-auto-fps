@@ -315,9 +315,6 @@ def assess(appid, install, name=""):
         res["why"] = "теку гри не знайдено (гру не встановлено?)"
         return res
     ac = O.has_anticheat(install) or C.game_facts(appid).get("ac") or ""
-    if ac:
-        res.update(anticheat=str(ac), why=f"у грі античит ({ac}) — підміна бібліотек може дати бан")
-        return res
     res["engine"] = O.detect_engine(install)
     direct, inputs = [], False
     for r, low in _scan(install):
@@ -338,7 +335,15 @@ def assess(appid, install, name=""):
         res.update(route="scaler", dir=exe_dir, proxy=PROXY.get(appid, "dxgi.dll"))
     else:
         res["why"] = "у грі немає FSR 3.1, DLSS чи XeSS — FSR 4 нема що підмінити"
+    if ac:
+        res["anticheat"] = str(ac)
+        if res["route"]:
+            res["why"] = AC_WARN.format(ac=ac)
     return res
+
+
+AC_WARN = ("у грі античит ({ac}): підміна бібліотек гри може закрити доступ до онлайну або дати бан акаунта. "
+           "Лише на свій ризик; для мережевої гри краще вимкнути")
 
 
 # ------------------------------------------------------------------ встановлення
@@ -556,13 +561,14 @@ def cleanup_leftovers(log=print, game_running=False):
     return removed
 
 
-def install(appid, install_path, name="", log=print, offline=False):
-    """offline=True — перед запуском гри: без завантажень (лише те, що вже є на диску)."""
+def install(appid, install_path, name="", log=print, offline=False, risk=False):
+    """offline=True — перед запуском гри: без завантажень (лише те, що вже є на диску).
+    risk=True — гравець свідомо погодився ставити в гру з античитом."""
     with LOCK:
-        return _install(appid, install_path, name, log, offline)
+        return _install(appid, install_path, name, log, offline, risk)
 
 
-def _install(appid, install_path, name="", log=print, offline=False):
+def _install(appid, install_path, name="", log=print, offline=False, risk=False):
     appid = str(appid)
     prev = load_game(appid)
     ver = installed_version()
@@ -574,12 +580,16 @@ def _install(appid, install_path, name="", log=print, offline=False):
     if busy:
         raise RuntimeError(busy)
     a = assess(appid, install_path, name)
-    if a["helixsr"] and not a["anticheat"]:
+    if a["anticheat"] and a["route"] and not risk:
+        raise RuntimeError(a["why"])
+    if a["helixsr"] and (not a["anticheat"] or risk):
         # гру налаштовував HelixSR — повертаємо оригінали й ставимо наш FSR 4 Lite
         takeover_helixsr(install_path, log)
         a = assess(appid, install_path, name)
     if not a["route"]:
         raise RuntimeError(a["why"])
+    if a["anticheat"]:
+        log(f"HLX: {appid} — античит ({a['anticheat']}), ставлю на ризик гравця")
     if O.load_game(appid).get("enabled"):
         O.uninstall(appid, log)                       # старий FSR 4 / OptiScaler AutoFPS — прибрати
     if prev.get("files"):
@@ -588,7 +598,8 @@ def _install(appid, install_path, name="", log=print, offline=False):
     d = a["dir"]
     g = {"enabled": True, "route": a["route"], "version": ver, "install": install_path, "name": name,
          "dir": d, "proxy": a.get("proxy", ""), "ref": bool(a["ref"]), "ref_tag": prev.get("ref_tag", ""),
-         "files": [], "t": int(time.time()), "error": "", "pending": True}
+         "files": [], "t": int(time.time()), "error": "", "pending": True,
+         "ac_risk": str(a["anticheat"]) if a["anticheat"] else ""}
 
     def progress(files):
         g["files"] = list(files)
@@ -793,7 +804,9 @@ def ensure(appid, log=print):
     g = _relocate(appid, g, log)
     inst = g.get("install", "")
     ac = (os.path.isdir(inst) and O.has_anticheat(inst)) or C.game_facts(appid).get("ac")
-    if ac:
+    if ac and g.get("ac_risk"):
+        log(f"HLX: {appid} — античит ({ac}), FSR 4 Lite увімкнено на ризик гравця")
+    elif ac:
         remove(appid, log)
         g = load_game(appid)
         g.update(enabled=False, error=f"у грі античит ({ac}) — FSR 4 вимкнено")
@@ -807,7 +820,7 @@ def ensure(appid, log=print):
         log(f"HLX: перевстановлюю — {why}")
         try:
             remove(appid, log, keep=True)
-            g = install(appid, inst, g.get("name", ""), log, offline=True)
+            g = install(appid, inst, g.get("name", ""), log, offline=True, risk=bool(g.get("ac_risk")))
         except Exception as e:  # noqa: BLE001
             g = load_game(appid)
             g["error"] = str(e)
@@ -861,7 +874,7 @@ def status(appid=None, install_path="", name=""):
                        "version": g.get("version", ""), "error": g.get("error", ""),
                        "why": a["why"], "helixsr": a["helixsr"], "anticheat": a["anticheat"],
                        "engine": a["engine"], "verdict": verdict(appid),
-                       "ratio": g.get("ratio", 0),
+                       "ratio": g.get("ratio", 0), "ac_risk": g.get("ac_risk", ""),
                        "capcom": str(appid) in REF_GAMES, "busy": steam_busy(appid, g.get("install") or install_path)
                        if (g.get("install") or install_path) else ""}
     return out
