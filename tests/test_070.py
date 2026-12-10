@@ -85,6 +85,48 @@ class Power(unittest.TestCase):
             main.P.telemetry = orig
 
 
+class Review070(unittest.TestCase):
+    LEVELS = [{"profile": "low-power", "boost": False}, {"profile": "balanced", "boost": False},
+              {"profile": "balanced", "boost": True}, {"profile": "performance", "boost": False},
+              {"profile": "performance", "boost": True}]
+
+    def test_current_index_with_boost(self):
+        p = main.Plugin.__new__(main.Plugin)
+        p.pw = types.SimpleNamespace(levels=self.LEVELS, snapshot=lambda: {"profile": "performance", "boost": "disabled"})
+        self.assertEqual(p._tdp_current_index(), 3)                 # performance без турбо
+        p.pw.snapshot = lambda: {"profile": "performance", "boost": "enabled"}
+        self.assertEqual(p._tdp_current_index(), 4)
+
+    def test_unplug_after_overheat_keeps_managing(self):
+        p = main.Plugin.__new__(main.Plugin)
+        p.thermal_owned, p.hot, p.power_user = True, True, False
+        p.tdp_state, p.tdp_orig, p.tuning = "settled", {"profile": "performance"}, False
+        p._tdp_wanted = lambda: "auto"
+        p.pw = types.SimpleNamespace(available=True, levels=self.LEVELS, current_profile=lambda: "balanced")
+        p._tdp_set = lambda *a: None
+        p._tdp_saved_key = lambda: "k"
+        p.games, p.appid = {}, "1"
+        main.Plugin._tdp_begin(p)
+        self.assertFalse(p.thermal_owned)                          # далі веде підбір живлення
+
+    def test_memory_counts_only_game_swap(self):
+        p = main.Plugin.__new__(main.Plugin)
+        p.appid, p.settings = "1", {"autotune": True}
+        p.game_started = __import__("time").time() - 1200
+        p.reader = types.SimpleNamespace(swap_min=3.5, swap_peak=3.7, swap_vals=[3.6] * 50)
+        p.psi0, p._psi_full_s = 0.0, (lambda: 0.0)
+        p.entry = {"engine": "unreal"}
+        p._modify_tune = lambda a, fn: fn(p.entry)
+        p._notify = lambda *a: None
+        p._memory_check()
+        self.assertNotIn("mem_drop", p.entry)                      # підкачку набрав не цей запуск
+
+    def test_tv_without_vrr_target(self):
+        os.environ.pop("AUTOFPS_EXT_FG", None)
+        st = {"mode": "vrr", "bat_mode": "vrr", "last_fg_mult": 1, "display_vrr": False}
+        self.assertEqual(C.quality_target(st, DEV), 40)            # ТВ без VRR — LFC ні до чого
+
+
 class Relocate(unittest.TestCase):
     def test_moved_game_found(self):
         tmp = tempfile.mkdtemp()
@@ -100,8 +142,12 @@ class Relocate(unittest.TestCase):
             with open(os.path.join(sd, "appmanifest_5.acf"), "w") as f:
                 f.write('"AppState" { "installdir" "Game" }')
             g = {"install": "/gone/Game", "dir": "/gone/Game/Bin"}
+            saved = hlx.save_game
             hlx.save_game = lambda a, x: None
-            out = hlx._relocate("5", g)
+            try:
+                out = hlx._relocate("5", g)
+            finally:
+                hlx.save_game = saved
             self.assertEqual(out["install"], os.path.join(sd, "common", "Game"))
             self.assertEqual(out["dir"], os.path.normpath(os.path.join(sd, "common", "Game", "Bin")))
         finally:

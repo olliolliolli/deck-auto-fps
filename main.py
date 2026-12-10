@@ -101,8 +101,8 @@ DEFAULT_SETTINGS = {
     "fg_mode": "external",     # генерацією керує окремий плагін (MAKO) — AutoFPS лише враховує множник
     "mango_limiter": True,
     "no_deck_mode": True,      # SteamDeck=0 в іграх: повні налаштування графіки, кнопки Xbox, без урізаних пресетів Deck
-    "lavd_ab": False,
-    "vrr_eco": False,          # від батареї у VRR: тихіший профіль, поки гра має запас FPS (×1.3 від цілі)          # експеримент: планувальник CPU LAVD — порівняти з ним і без і лишити кращий
+    "lavd_ab": False,          # експеримент: планувальник CPU LAVD — порівняти з ним і без і лишити кращий
+    "vrr_eco": False,          # від батареї у VRR: тихіший профіль, поки гра має запас FPS (×1.3 від цілі)
     "lock_config": False,           # файли налаштувань графіки — «лише читання» після запису плагіном
                                     # (вимкнено: тоді гра не зберігає й керування, звук, мову з того ж файлу)          # обмежувач FPS у MangoHud, коли ліміт gamescope не діє
     "dock_auto": True,
@@ -927,6 +927,13 @@ class Plugin:
         m = m if m and m >= 2 else 1
         return [t for t in tiers if hz % (t * m) == 0] or [tiers[0]]
 
+    def _save_display_vrr(self):
+        """Чи є VRR на поточному екрані — обгортка (підбір графіки при запуску) бере ціль так само."""
+        v = bool(self.device.get("vrr"))
+        if self.settings.get("display_vrr") != v:
+            self.settings["display_vrr"] = v
+            _save_json(SETTINGS_FILE, self.settings)
+
     def _tv_apply(self, ext):
         """Підключено/відключено телевізор: профіль екрана для ліміту FPS."""
         base = getattr(self, "device_handheld", None) or self.device
@@ -935,11 +942,13 @@ class Plugin:
             if self.device.get("tv"):
                 self.device = base
                 decky.logger.info("екран: профіль консолі")
+            self._save_display_vrr()
             return
         a = get_root_atoms("GAMESCOPE_VRR_CAPABLE", "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK")
         hz = a.get("GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK") or 60
         vrr = bool(a.get("GAMESCOPE_VRR_CAPABLE"))
         self.device = tv_profile(base, hz, vrr)
+        self._save_display_vrr()
         if self._must_cap() and getattr(self, "appid", None):
             self.mango_cap = True                # телевізор підключили посеред гри з генерацією
             self._apply()
@@ -1018,7 +1027,7 @@ class Plugin:
         vals = sorted(getattr(r, "swap_vals", []) or [])
         med = vals[len(vals) // 2] if vals else 0.0
         hungry = (grew >= self.MEM_SWAP_GB and stall >= max(self.MEM_STALL_S, 0.005 * dur)) or \
-            (med >= self.MEM_SWAP_GB and dur >= 600)     # довго в підкачці — ризик для Steam UI після гри
+            ((med - r.swap_min) >= self.MEM_SWAP_GB and dur >= 600)   # гра довго тримала підкачку
         drop = {}
 
         def upd(e):
@@ -1057,7 +1066,7 @@ class Plugin:
                 rss = swap = 0
                 with open(os.path.join(d, "status")) as f:
                     for ln in f:
-                        if ln.startswith("VmRSS:"):
+                        if ln.startswith("RssAnon:"):
                             rss = int(ln.split()[1]) // 1024
                         elif ln.startswith("VmSwap:"):
                             swap = int(ln.split()[1]) // 1024
@@ -1111,8 +1120,9 @@ class Plugin:
             pass
         biggest = procs[0][2] + procs[0][3]
         prev = getattr(self, "ui_big_prev", None)
-        rate = (biggest - prev[1]) / max(1e-6, (now - prev[0]) / 60) if prev else 0
-        self.ui_big_prev = (now, biggest)
+        rate = (biggest - prev[1]) / ((now - prev[0]) / 60) if prev and now - prev[0] >= 60 else 0
+        if not prev or now - prev[0] >= 60:
+            self.ui_big_prev = (now, biggest)
         last = getattr(self, "ui_mem_last", 0)
         if total < last * 0.5:
             self.ui_mem_warned = False        # інтерфейс перезапустився — можна попередити знову
@@ -1148,6 +1158,8 @@ class Plugin:
             with open(os.path.join(CACHE_DIR, f"steamui_incident-{int(time.time())}.txt"), "w",
                       encoding="utf-8") as f:
                 f.write("\n".join(parts))
+            for old in sorted(glob.glob(os.path.join(CACHE_DIR, "steamui_incident-*.txt")))[:-5]:
+                os.remove(old)                   # лишаємо 5 останніх
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"steamui incident: {e!r}")
 
@@ -1333,9 +1345,14 @@ class Plugin:
             snap = self.pw.snapshot() or {}
         except Exception:  # noqa: BLE001
             return None
-        prof = snap.get("profile")
-        idx = [i for i, lv in enumerate(self.pw.levels) if lv.get("profile") == prof]
-        return max(idx) if idx else None
+        if "watts" in snap:
+            return self.pw.index_of(snap["watts"]) if snap.get("watts") else None
+        prof, b = snap.get("profile"), snap.get("boost")
+        for i, lv in enumerate(self.pw.levels):
+            if lv.get("profile") == prof and (lv.get("boost") is None or b is None
+                                              or lv["boost"] == (str(b).lower() in ("enabled", "true", "1"))):
+                return i
+        return None
 
     def _tdp_saved_key(self):
         out = "vrr" if self._vrr() else self._out_fps()
@@ -1353,6 +1370,10 @@ class Plugin:
             self.tdp_state = "off"           # гравець сам вибрав профіль у цій грі
             return
         want = self._tdp_wanted()
+        if want != "off":
+            self.thermal_owned = False           # далі керує підбір живлення, не захист від перегріву
+        elif getattr(self, "thermal_owned", False) and getattr(self, "hot", False):
+            return                               # ще гаряче — лишаємо знижене живлення
         self.tdp_samples = []
         self.tdp_floor = -1
         self.tdp_ref = None
@@ -1453,10 +1474,10 @@ class Plugin:
                 and getattr(self, "appid", None):
             # живленням не керуємо (VRR / зарядка), але гаряче — беремо крок униз, після гри повернемо
             idx = self._tdp_current_index()
+            self.hot_since = now                 # наступна спроба — не раніше ніж за 30 с
             if idx:
                 self._tdp_set(idx - 1, f"(перегрів {t} °C)")
                 self.tdp_state, self.thermal_owned = "settled", True
-                self.hot_since = now
                 self._hot_notify(t)
         elif self.hot and t >= 90 and self.hot_since and now - self.hot_since >= 30 and \
                 self.tdp_state in ("descending", "settled") and self.tdp_cur:
@@ -1592,7 +1613,7 @@ class Plugin:
         for e in tune.values():
             if isinstance(e, dict) and not e.get("from_community"):
                 for k in ("last", "history", "failed", "ok", "converged", "ineffective",
-                          "native_result", "lowres_done", "track"):
+                          "native_result", "lowres_done", "track", "unreachable"):
                     e.pop(k, None)
                 e["note"] = note
         _save_json(TUNE_FILE, tune)
@@ -1862,11 +1883,13 @@ class Plugin:
                 getattr(self, "game_started", 0) == sess and time.time() - t0 < limit and \
                 not getattr(self, "stopping", False):
             time.sleep(2)
+        return not getattr(self, "stopping", False)
 
     def _overwrite_bg(self, e, appid):
         """Гра перезаписала графіку при старті: де вона її тримає (повільний обхід тек — у потоці,
         і лише після виходу з гри)."""
-        self._wait_game_end(appid)
+        if not self._wait_game_end(appid):
+            return
         try:
             found = self._find_settings_sources(e)
         except Exception as ex:  # noqa: BLE001
@@ -1954,7 +1977,8 @@ class Plugin:
         if loop:
             # FPS чужих налаштувань не можна записувати як замір нашої сходинки
             loop.call_soon_threadsafe(self._stop_tuning_measure, appid)
-        self._wait_game_end(appid)
+        if not self._wait_game_end(appid):
+            return
         found = [p for p in mentioned if not p.lower().endswith((".log", ".txt"))]
         for p in self._find_settings_sources(e):
             if p not in found:
@@ -2177,11 +2201,11 @@ class Plugin:
             return
         if self.tm_saved_n < self.TM_FORECAST_WINDOWS:
             return                                   # ще замало чистої гри для поради
-        if entry.get("unreachable"):
-            return                                   # уже сказали: ціль недосяжна — не повторюємо
+        if entry.get("unreachable") == target:
+            return                                   # уже сказали для цієї цілі — не повторюємо
         steps = int(e["steps"])
         if "недосяжна" in (note or "") or (value < target * 0.95 and cur >= steps - 1):
-            self._modify_tune(self.appid, lambda x: x.update(unreachable=True))
+            self._modify_tune(self.appid, lambda x: x.update(unreachable=target))
             self._notify("AutoFPS: ціль недосяжна",
                          f"≈{value:.0f} FPS при цілі {target}, а графіку далі знижувати нікуди. "
                          "Допоможе генерація кадрів (MAKO) або нижча роздільність апскейлера")
@@ -2957,7 +2981,7 @@ class Plugin:
         self.bat_ema, self.bat_ema_t = ema, now
         est = int(wh / ema * 60) if dis and ema and ema > 1.0 else None
         out = {"watts": round(ema, 1), "wh": round(wh, 1), "discharging": dis, "minutes": est}
-        if not dis and getattr(self, "ac", False):
+        if not dis and getattr(self, "ac", False) and w >= 0.5:
             out["charge_w"] = round(w, 1)          # скільки зараз іде в батарею
         return out
 
@@ -3109,6 +3133,8 @@ class Plugin:
     def _after_setting(self, key, value):
         if key == "no_deck_mode":
             self._write_flags()
+        if key in ("auto_tdp", "vrr_eco") and getattr(self, "phase", None) in ("locked", "manual"):
+            self._tdp_begin()                    # одразу, а не з наступного запуску
         if key in ("mode", "bat_mode", "ac_mode", "enabled"):
             self.limit_user = None           # повзунок AutoFPS — ліміт знову веде AutoFPS
         """Що змінити одразу після зміни налаштування (загального чи окремого для гри)."""

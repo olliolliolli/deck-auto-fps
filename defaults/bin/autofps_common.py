@@ -291,7 +291,8 @@ def quality_target(settings, device):
     if cap.isdigit():
         return max(30, int(cap))          # ліміт — справжні кадри гри, генерацію не враховуємо
     base = device["quality_target"]
-    if device.get("vrr"):
+    # VRR саме поточного екрана (телевізор без VRR — ні); плагін зберігає це в налаштуваннях
+    if settings.get("display_vrr", device.get("vrr")):
         # без генерації кадрів нижче нижньої межі VRR (48 Гц на Legion Go S) вмикається LFC —
         # ціль графіки не нижча за неї; з генерацією (MAKO ×2) 40 → 80 на екрані — у межах VRR
         if os.environ.get("AUTOFPS_EXT_FG") is not None:
