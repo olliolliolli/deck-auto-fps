@@ -839,7 +839,7 @@ class Plugin:
 
     def _cleanup_leftovers(self):
         try:
-            gone = H.cleanup_leftovers(decky.logger.info)
+            gone = H.cleanup_leftovers(decky.logger.info, game_running=self.appid is not None)
             if gone:
                 self._notify("AutoFPS: прибрано залишки",
                              f"Після видалених плагінів HelixSR / Lossless прибрано {len(gone)} тек і файлів")

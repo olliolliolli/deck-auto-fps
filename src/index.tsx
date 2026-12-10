@@ -670,30 +670,39 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
     setCombo(null);
     if (appid === null) return;
     hlxStatus(appid)
-      .then((h) => setCombo({ fsr: !!h.game?.enabled, fsrOk: !!(h.game && (h.game.route || h.game.helixsr) && !h.game.anticheat), why: h.game?.why ?? "" }))
+      .then((h) => setCombo({ fsr: !!h.game?.enabled, fsrOk: !!(h.game && h.game.route && !h.game.anticheat), why: h.game?.why ?? "" }))
       .catch(() => setCombo(null));
   }, [appid]);
   const makoOn = !!opts && /mako-(?:run|launch)/.test(opts);
-  const comboShown = appid !== null && !dlo && !running && !!combo && (!makoOn || (combo.fsrOk && !combo.fsr) || enabled === false);
+  const makoRun = st.fg_launchers?.mako || "";        // бекенд перевіряє, що ~/.local/bin/mako-run існує
+  const appidRef = useRef(appid);
+  appidRef.current = appid;
+  const comboShown = appid !== null && !dlo && !running && !!combo && ((!!makoRun && !makoOn) || (combo.fsrOk && !combo.fsr));
   const enableAll = async () => {
     if (appid === null) return;
     setBusy(true);
     const done: string[] = [];
     try {
-      // 1) параметри запуску: mako-run + autofps-launch (шлях mako-run — як у самого MAKO)
-      let launcher = "~/.local/bin/mako-run";
-      try {
-        const lo = await makoCall<{ launch_option?: string }>("get_launch_option");
-        const m = (lo?.launch_option ?? "").match(/^(\S*mako-run)\b/);
-        if (m) launcher = m[1];
-      } catch {
-        /* MAKO не відповів — стандартний шлях */
+      // 1) параметри запуску: mako-run (лише якщо MAKO встановлено) + autofps-launch
+      let launcher = makoRun;
+      if (launcher) {
+        try {
+          const lo = await makoCall<{ launch_option?: string }>("get_launch_option");
+          const m = (lo?.launch_option ?? "").match(/^(\S*mako-run)\b/);
+          if (m) launcher = m[1];                       // той самий запис, що ставить сам MAKO
+        } catch {
+          /* MAKO не відповів — шлях від бекенда */
+        }
+      } else {
+        toaster.toast({ title: "AutoFPS", body: "MAKO не встановлено — вмикаю лише AutoFPS і FSR 4" });
       }
       const cur = await readLaunchOptions(appid);
       if (await writeOpts(appid, addWrapper(cur, launcher))) {
         await setGameEnabled(appid, true);
-        await setSetting("fg_tool", "mako");
-        done.push("MAKO FG");
+        if (launcher) {
+          await setSetting("fg_tool", "mako");
+          done.push("MAKO FG");
+        } else done.push("AutoFPS");
       }
       // 2) FSR 4 Lite
       if (combo?.fsrOk && !combo.fsr) {
@@ -709,7 +718,13 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
     } finally {
       setBusy(false);
       reloadOpts();
-      if (appid !== null) hlxStatus(appid).then((h) => setCombo((c) => (c ? { ...c, fsr: !!h.game?.enabled } : c))).catch(() => null);
+      const id = appid;
+      if (id !== null)
+        hlxStatus(id)
+          .then((h) => {
+            if (appidRef.current === id) setCombo((c) => (c ? { ...c, fsr: !!h.game?.enabled } : c));
+          })
+          .catch(() => null);
     }
   };
 
@@ -798,7 +813,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
 
       {comboShown && (
         <BigButton onClick={enableAll} disabled={busy}>
-          {busy ? "Вмикаю…" : combo.fsrOk && !combo.fsr ? "⚡ FSR 4 + MAKO FG" : "⚡ Увімкнути з MAKO FG"}
+          {busy ? "Вмикаю…" : combo.fsrOk && !combo.fsr ? (makoRun ? "⚡ FSR 4 + MAKO FG" : "⚡ Увімкнути FSR 4") : "⚡ Увімкнути з MAKO FG"}
         </BigButton>
       )}
       {appid !== null && combo && (
@@ -806,7 +821,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           {[enabled ? "✓ AutoFPS" : "AutoFPS ✗", makoOn ? "✓ MAKO FG" : "MAKO ✗", combo.fsr ? "✓ FSR 4 Lite" : combo.fsrOk ? "FSR 4 ✗" : "FSR 4 недоступний"].join(" · ")}
         </Note>
       )}
-      {action && !(comboShown && enabled === false) && <BigButton onClick={action.run} disabled={busy}>{action.text}</BigButton>}
+      {action && <BigButton onClick={action.run} disabled={busy}>{action.text}</BigButton>}
       <FooterNote text={footer} ok={!dlo} />
       {enabled && (
         <FButton
@@ -908,7 +923,7 @@ function FsrTab() {
           <div style={{ fontSize: "13px", fontWeight: 600 }}>{appid === null ? "Вибери гру" : title}</div>
           {appid !== null && <div style={{ ...C.dim, whiteSpace: "pre-line" }}>{desc}</div>}
         </div>
-        {appid !== null && g && (g.enabled || canEnable) && (g.route || g.helixsr) && (
+        {appid !== null && g && (g.enabled || (canEnable && g.route)) && (
           <PanelSectionRow>
             <ButtonItem layout="below" disabled={!!busy} onClick={g.enabled ? disable : enable}>
               {busy || (g.enabled ? "Вимкнути FSR 4 у цій грі" : g.ref && g.route === "direct" ? "⚡ Встановити FSR 4 Lite + REFramework" : "⚡ Увімкнути FSR 4 Lite")}

@@ -85,6 +85,44 @@ class OursUntouched(Base):
         self.assertEqual(hlx.ensure("3"), (None, "hlx-direct"))
 
 
+class ReviewSafety(Base):
+    def test_no_download_when_no_leftovers(self):
+        shutil.rmtree(hlx.package("9.9.9"))                     # HLX ще не завантажено
+        os.makedirs(os.path.join(self.home, "homebrew", "plugins", "AutoFPS"))
+        orig = O.http_get
+        O.http_get = lambda *a, **k: self.fail("не мав іти в мережу")
+        try:
+            self.assertEqual(hlx.cleanup_leftovers(lambda m: None), [])
+        finally:
+            O.http_get = orig
+
+    def test_lsfg_launcher_kept_if_used(self):
+        h = self.home
+        os.makedirs(os.path.join(h, "homebrew", "plugins", "AutoFPS"))
+        self.put(h, {"lsfg": b"#!/bin/sh", ".config/lsfg-vk/conf.toml": b"x",
+                     ".local/share/Steam/userdata/1/config/localconfig.vdf":
+                         b'"apps" { "10" { "LaunchOptions" "~/lsfg %command%" } }'})
+        hlx.cleanup_leftovers(lambda m: None)
+        self.assertTrue(os.path.exists(os.path.join(h, "lsfg")))   # гра ще його кличе
+        self.assertFalse(os.path.exists(os.path.join(h, ".config", "lsfg-vk")))
+
+    def test_foreign_optiscaler_kept(self):
+        g = os.path.join(self.tmp, "lib", "common", "F")
+        self.put(g, {"game.exe": b"MZ", "dxgi.dll": b"..OptiScaler..", "OptiScaler.ini": b"mine",
+                     "OptiScaler/libxess.dll": b"x", "helixsr.log": b"x"})   # без helixsr-install.json
+        hlx.takeover_helixsr(g, lambda m: None)
+        for rel in ("dxgi.dll", "OptiScaler.ini", "OptiScaler/libxess.dll"):
+            self.assertTrue(os.path.exists(os.path.join(g, rel)), rel)
+        self.assertFalse(os.path.exists(os.path.join(g, "helixsr.log")))
+
+    def test_hlx_amd_copy_not_restored(self):
+        g = os.path.join(self.tmp, "lib", "common", "D")
+        self.put(g, {"game.exe": b"MZ", hlx.DLL: HLX, hlx.AMD_COPY: HLX, "helixsr.log": b"x"})
+        hlx.takeover_helixsr(g, lambda m: None)
+        with open(os.path.join(g, hlx.DLL), "rb") as f:
+            self.assertEqual(f.read(), HLX)                     # «оригінал» теж HLX — не підставляємо
+
+
 class Cleanup(Base):
     def test_leftovers_removed(self):
         h = self.home
@@ -96,7 +134,7 @@ class Cleanup(Base):
                      "HelixSR/x": b"x", ".local/bin/lsfg-vk-cli": b"x",
                      ".local/share/vulkan/implicit_layer.d/VkLayer_LS_frame_generation.json": b"x",
                      ".local/share/vulkan/implicit_layer.d/VkLayer_MAKO_render.json": b"x"})
-        self.put(steam, {"common/G Mod Files/HelixSR-Decky/packages/x": b"x",
+        self.put(steam, {"common/G Mod Files/HelixSR-Decky/packages/x": b"x",  # пакет HLX уже є (setUp)
                          "common/G/game.exe": b"MZ", "common/G/helixsr.log": b"x", "common/G/HelixSR/": None})
         gone = hlx.cleanup_leftovers(lambda m: None)
         self.assertTrue(gone)
