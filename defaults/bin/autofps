@@ -70,7 +70,9 @@ fi
 
 # --- чи гру оновлено з минулого разу (тоді графіку перевіряємо заново, FSR/твіки — нижче)
 # лаунчер: модулі, що шукають теку гри в команді запуску, пропускаємо (там тека Battle.net)
-if [ "$IS_LAUNCHER" = 1 ]; then SKIP_GAME=1; else SKIP_GAME=0; fi
+# будь-який не-Steam ярлик: тека гри невідома (appid ярлика ≠ Steam-гра) — файли гри не чіпаємо
+SKIP_GAME=0
+if [ "${#APPID}" -ge 10 ] && [ "$APPID" -ge 2147483648 ] 2>/dev/null; then SKIP_GAME=1; fi
 [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/gamecheck.py" ] && timeout 5 python3 "$DIR/gamecheck.py" "$APPID" "$@" >>"$LOG" 2>&1
 # --- нова гра: готовий профіль з бази AutoFPS (якщо є для цього пристрою)
 if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/profiles_db.py" ]; then
@@ -92,7 +94,7 @@ export AUTOFPS_EXT_FG AUTOFPS_FG_TOOL
 #     стартує з ним і не отримає шар MAKO — попереджаємо (плагін покаже тост)
 rm -f "$CACHE/launcher_warn.json" 2>/dev/null
 if [ "$IS_LAUNCHER" = 1 ] && [ "$AUTOFPS_EXT_FG" = 1 ]; then
-  for _p in $(pgrep -f -i 'battle\.net\.exe' 2>/dev/null); do
+  for _p in $(pgrep -i -x 'battle\.net\.exe' 2>/dev/null); do   # ім'я процесу (Wine = ім'я exe), не командний рядок
     _env="$(tr '\0' '\n' <"/proc/$_p/environ" 2>/dev/null)"
     [ -n "$_env" ] || continue
     if ! printf '%s\n' "$_env" | grep -qx 'ENABLE_MAKO=1'; then

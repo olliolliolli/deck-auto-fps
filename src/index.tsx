@@ -114,7 +114,7 @@ const adviceApply = callable<[appid: number, id: string], { ok: boolean; message
 const adviceDismiss = callable<[appid: number, id: string, days: number | null], boolean>("advice_dismiss");
 
 type Game = { appid: number; name: string; enabled: boolean; seen: number; opti: boolean; shortcut?: boolean; launcher?: string };
-const makoProfileCheck = callable<[appid: number], { own: boolean; fg: boolean | null; name?: string | null }>("mako_profile_check");
+const makoProfileCheck = callable<[appid: number], { own: boolean; fg: boolean | null; name?: string | null; default_fg?: boolean | null }>("mako_profile_check");
 type HealthItem = { id: string; level: "ok" | "warn" | "error"; title: string; detail: string; fix: string | null };
 type DisplayState = {
   external: { connector: string; w: number; h: number } | null;
@@ -893,15 +893,19 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       if (launcher && appid >= 0x80000000) {
         try {
           const pc = await makoProfileCheck(appid);
-          const hint = !pc.own
-            ? "У MAKO ще немає профілю цього ярлика — візьметься Default. Запусти гру, відкрий MAKO і збережи профіль з увімкненою генерацією."
-            : pc.fg === false
+          const bn = (await listGames()).find((x) => x.appid === appid)?.launcher === "battlenet";
+          // ярлик може прийти в MAKO як «гра 0» — тоді діє профіль Default
+          const hint =
+            pc.own && pc.fg === false
               ? `У профілі MAKO «${pc.name}» генерацію кадрів вимкнено — увімкни її у вкладці MAKO.`
-              : "";
-          toaster.toast({
-            title: "AutoFPS: Battle.net",
-            body: (hint ? hint + " " : "") + "Перед грою закрий Battle.net повністю (меню → Вихід) — інакше MAKO не потрапить у гру",
-          });
+              : pc.default_fg === false
+                ? "У профілі MAKO Default генерацію кадрів вимкнено, а ярлик може отримати саме його — увімкни генерацію в Default (вкладка MAKO)."
+                : "";
+          if (hint || bn)
+            toaster.toast({
+              title: bn ? "AutoFPS: Battle.net" : "AutoFPS: MAKO",
+              body: hint + (bn ? (hint ? " " : "") + "Перед грою закрий Battle.net повністю (меню → Вихід) — інакше MAKO не потрапить у гру" : ""),
+            });
         } catch {
           /* MAKO не відповів — без підказки */
         }

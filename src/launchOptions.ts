@@ -78,8 +78,8 @@ export function readLaunchOptions(appid: number): Promise<string> {
         // не-Steam ярлик (Battle.net…): параметри — в окремому полі
         const raw = isShortcut(appid) && typeof d.strShortcutLaunchOptions === "string" ? d.strShortcutLaunchOptions : d.strLaunchOptions;
         const opts = typeof raw === "string" ? raw : "";
-        const id = Number(d.unAppID);
-        if (id === appid) finish(null, opts);
+        const id = Number(d.unAppID) >>> 0;              // ярлик: Steam може віддати знакове int32
+        if (id === appid >>> 0) finish(null, opts);
         else if (!id) candidate = opts;
         // дані іншої гри ігноруємо
       });

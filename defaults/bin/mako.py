@@ -109,16 +109,23 @@ def own_profile(appid):
         if isinstance(m, dict) and str(m.get("steam_app_id") or "") == str(appid):
             name = n
             break
-    if not name:
-        return {"own": False, "fg": None, "name": None}
+    text = C.read_text(CONF)
+
+    def fg_of(p):
+        if not p:
+            return None
+        return not (p.get("frame_generation_enabled") is False or p.get("frame_generation_provisioned") is False)
+    # ярлик може прийти в MAKO з SteamAppId=0 — тоді діє Default («mako»): його FG теж важливий
     try:
         import tomllib
-        data = tomllib.loads(C.read_text(CONF))
+        data = tomllib.loads(text)
+        dflt = next((x for x in data.get("profile", []) if x.get("name") == "mako"), None) or {}
+        dflt = {**{k: v for k, v in dflt.items() if not isinstance(v, dict)},
+                **(dflt.get("handheld") if isinstance(dflt.get("handheld"), dict) else {})}
     except Exception:  # noqa: BLE001
-        return {"own": True, "fg": None, "name": name}
-    p = next((x for x in data.get("profile", []) if x.get("name") == name), None) or {}
-    fg = not (p.get("frame_generation_enabled") is False or p.get("frame_generation_provisioned") is False)
-    return {"own": True, "fg": fg, "name": name}
+        dflt = {}
+    own = _profile(text, "handheld", appid) if name else {}
+    return {"own": bool(name), "fg": fg_of(own) if name else None, "name": name, "default_fg": fg_of(dflt)}
 
 
 def profile(ac=False, appid=None):

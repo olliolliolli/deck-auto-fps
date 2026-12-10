@@ -84,7 +84,7 @@ class LauncherCsv(unittest.TestCase):
     def test_filter(self):
         for n in ("Battle.net_2026-12-10_17-00-00.csv", "BlizzardBrowser_x.csv", "Agent_x.csv"):
             self.assertTrue(main.LAUNCHER_CSV.match(n), n)
-        for n in ("WowClassic_2026.csv", "SB-Win64-Shipping_x.csv", "Wow_x.csv"):
+        for n in ("WowClassic_2026.csv", "SB-Win64-Shipping_x.csv", "Wow_x.csv", "AgentsOfMayhem_x.csv"):
             self.assertFalse(main.LAUNCHER_CSV.match(n), n)
 
 
@@ -98,8 +98,10 @@ class MakoOwnProfile(unittest.TestCase):
                 f.write('current_profile = "mako"\n[[profile]]\nname = "wow"\nframe_generation_enabled = false\n')
             with open(M.META, "w") as f:
                 json.dump({"profiles": {"wow": {"steam_app_id": 3060399406}}}, f)
-            self.assertEqual(M.own_profile("3060399406"), {"own": True, "fg": False, "name": "wow"})
+            r = M.own_profile("3060399406")
+            self.assertEqual((r["own"], r["fg"], r["name"]), (True, False, "wow"))
             self.assertFalse(M.own_profile("1")["own"])
+            self.assertIsNone(M.own_profile("1")["default_fg"])            # профілю «mako» у файлі немає
         finally:
             M.CONF, M.META = orig
             shutil.rmtree(tmp, ignore_errors=True)

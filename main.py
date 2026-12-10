@@ -376,7 +376,7 @@ def first_run_settings(device):
 
 
 # журнали MangoHud лаунчерів (Battle.net і його вбудований браузер): FPS вікна лаунчера — не гри
-LAUNCHER_CSV = re.compile(r"(battle\.net|agent|blizzard|steamwebhelper|cefsharp)", re.I)
+LAUNCHER_CSV = re.compile(r"(battle\.net|agent(\.exe)?_|blizzard|steamwebhelper|cefsharp)", re.I)
 
 
 class Plugin:
@@ -2842,7 +2842,11 @@ class Plugin:
             decky.logger.info(f"game start: {json.dumps(cur)}")
             self.psi0 = self._psi_full_s()
             warn = _load_json(os.path.join(CACHE_DIR, "launcher_warn.json"), None) or {}
-            if str(warn.get("appid")) == self.appid and int(warn.get("t", 0)) >= int(self.game_started) - 5:
+            try:
+                warn_now = str(warn.get("appid")) == self.appid and int(warn.get("t", 0)) >= int(self.game_started) - 5
+            except (TypeError, ValueError):
+                warn_now = False
+            if warn_now:
                 self._notify("AutoFPS: Battle.net уже працював",
                              "Battle.net запущено раніше без MAKO — генерація кадрів не потрапить у гру. "
                              "Закрий Battle.net повністю (меню Battle.net → Вихід) і запусти ярлик знову")
