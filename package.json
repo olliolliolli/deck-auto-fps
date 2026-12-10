@@ -1,6 +1,6 @@
 {
   "name": "autofps",
-  "version": "0.76.0",
+  "version": "0.77.0",
   "description": "Decky plugin: auto FPS tier + lsfg-vk frame generation",
   "type": "module",
   "scripts": {

@@ -226,7 +226,7 @@ def advise(rec, ctx):
     mem = rec.get("mem") or {}
     grew = (mem.get("swap_med") or 0) - (mem.get("swap_min") or 0)
     if (grew >= 2.0 or mem.get("spikes_mem", 0) >= 5) and not int(tune.get("mem_drop") or 0):
-        unreal = str(tune.get("engine") or "").startswith("unreal")
+        unreal = str(tune.get("engine") or "").startswith(("unreal", "swarm"))
         out.append(_item(
             "textures", "Текстури на рівень нижче",
             f"Гра тримала +{grew:.1f} ГБ у підкачці, ривків через пам'ять: {mem.get('spikes_mem', 0)}. "

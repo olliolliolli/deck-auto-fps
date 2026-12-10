@@ -803,7 +803,8 @@ class Plugin:
         eng = {"unreal": "Unreal", "unity": "Unity", "re_engine": "RE Engine",
                "generic:fromsoft": "FromSoftware", "generic:xmltext": "XML", "generic:xmlattr": "XML",
                "generic:kvline": "конфіг", "generic:ini": "INI", "generic:json": "JSON",
-               "generic:func": "video.scr", "generic:winreg": "реєстр", "opti_ratio": "рендер FSR 4"}.get(e.get("engine"), "")
+               "generic:func": "video.scr", "generic:winreg": "реєстр", "opti_ratio": "рендер FSR 4",
+               "swarm": "Space Marine 2"}.get(e.get("engine"), "")
         if e.get("engine") == "unknown":
             if e.get("reason") == "settings_encrypted":
                 return "Графіку гри змінити не можна (файл зашифрований) — увімкни FSR 4 Lite: тоді AutoFPS підбиратиме роздільність рендеру"
@@ -1146,7 +1147,7 @@ class Plugin:
         drop = {}
 
         def upd(e):
-            if not e.get("engine", "").startswith("unreal") or not self.settings.get("autotune", True):
+            if not e.get("engine", "").startswith(("unreal", "swarm")) or not self.settings.get("autotune", True):
                 return
             old = int(e.get("mem_drop", 0))
             if hungry:
