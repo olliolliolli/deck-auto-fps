@@ -102,6 +102,7 @@ DEFAULT_SETTINGS = {
     "mango_limiter": True,
     "no_deck_mode": True,      # SteamDeck=0 в іграх: повні налаштування графіки, кнопки Xbox, без урізаних пресетів Deck
     "lavd_ab": False,          # експеримент: планувальник CPU LAVD — порівняти з ним і без і лишити кращий
+    "vrr_eco": False,          # від батареї у VRR: тихіший профіль, поки гра має запас FPS (×1.3 від цілі)
     "lock_config": False,           # файли налаштувань графіки — «лише читання» після запису плагіном
                                     # (вимкнено: тоді гра не зберігає й керування, звук, мову з того ж файлу)          # обмежувач FPS у MangoHud, коли ліміт gamescope не діє
     "dock_auto": True,
@@ -246,6 +247,7 @@ class LogReader:
         self.hw = []      # [(частота GPU МГц, частота CPU МГц, навантаження GPU %)] — забирає _tick
         self.swap_min = None  # підкачка (ГБ) за сесію: мінімум і пік — гра вичерпала пам'ять?
         self.swap_peak = 0.0
+        self.swap_vals = []   # проріджені значення підкачки — медіана за сесію
 
     def reset(self):
         self.__init__()
@@ -301,6 +303,9 @@ class LogReader:
                     sw = float(parts[self.cols["swap_used"]])
                     self.swap_min = sw if self.swap_min is None else min(self.swap_min, sw)
                     self.swap_peak = max(self.swap_peak, sw)
+                    self.swap_n = getattr(self, "swap_n", 0) + 1
+                    if self.swap_n % 20 == 0 and len(self.swap_vals) < 5000:   # ~раз на 5 с
+                        self.swap_vals.append(sw)
                 if 0 < fps < 1000:
                     out.append((fps, gpu))
                     clk = float(parts[self.cols["gpu_core_clock"]]) if "gpu_core_clock" in self.cols else None
@@ -477,6 +482,7 @@ class Plugin:
         if getattr(self, "task", None):
             self.task.cancel()
         self._hotplug_stop()
+        self.stopping = True                    # фонові очікування (_wait_game_end) виходять
         io, self.io = getattr(self, "io", None), None
         if io is not None:
             io.shutdown(wait=True)              # спершу — усе з черги (порядок FIFO)
@@ -484,6 +490,12 @@ class Plugin:
         self._restore_display()
         self._tdp_restore()
         self._gpu_restore()
+        try:
+            ex = getattr(self.loop, "_default_executor", None)
+            if ex is not None:
+                ex.shutdown(wait=False, cancel_futures=True)   # не чекати фонових задач при виході
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _uninstall(self):
         self._restore_display()
@@ -517,6 +529,7 @@ class Plugin:
         self.limit_user = None        # ліміт, який гравець поставив у швидкому меню Steam
         self.limit_seen = None
         self.skip_since = 0
+        self.thermal_owned = False
         self.sess_win = []
         self.sched_variant = None
         self.last_apply = 0.0
@@ -914,6 +927,13 @@ class Plugin:
         m = m if m and m >= 2 else 1
         return [t for t in tiers if hz % (t * m) == 0] or [tiers[0]]
 
+    def _save_display_vrr(self):
+        """Чи є VRR на поточному екрані — обгортка (підбір графіки при запуску) бере ціль так само."""
+        v = bool(self.device.get("vrr"))
+        if self.settings.get("display_vrr") != v:
+            self.settings["display_vrr"] = v
+            _save_json(SETTINGS_FILE, self.settings)
+
     def _tv_apply(self, ext):
         """Підключено/відключено телевізор: профіль екрана для ліміту FPS."""
         base = getattr(self, "device_handheld", None) or self.device
@@ -922,11 +942,13 @@ class Plugin:
             if self.device.get("tv"):
                 self.device = base
                 decky.logger.info("екран: профіль консолі")
+            self._save_display_vrr()
             return
         a = get_root_atoms("GAMESCOPE_VRR_CAPABLE", "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK")
         hz = a.get("GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK") or 60
         vrr = bool(a.get("GAMESCOPE_VRR_CAPABLE"))
         self.device = tv_profile(base, hz, vrr)
+        self._save_display_vrr()
         if self._must_cap() and getattr(self, "appid", None):
             self.mango_cap = True                # телевізор підключили посеред гри з генерацією
             self._apply()
@@ -941,9 +963,11 @@ class Plugin:
         if not self.pw.available:
             return "off"
         a = self.settings.get("auto_tdp", "off")
-        if a == "off" or self._vrr():
-            # VRR без ліміту: будь-яка тихіша сходинка — це прямо мінус кадри; не керуємо
+        if a == "off":
             return "off"
+        if self._vrr():
+            # VRR без ліміту: тихіша сходинка — мінус кадри; лише за опцією і лише від батареї
+            return "auto" if self.settings.get("vrr_eco") and not self.ac else "off"
         if a == "always":
             return "auto"
         # «лише від батареї»: на зарядці профіль не чіпаємо (вибір гравця / Steam)
@@ -1000,7 +1024,10 @@ class Plugin:
         psi0, psi1 = getattr(self, "psi0", None), self._psi_full_s()
         stall = (psi1 - psi0) if psi0 is not None and psi1 is not None else 0.0
         dur = max(1.0, time.time() - self.game_started)
-        hungry = grew >= self.MEM_SWAP_GB and stall >= max(self.MEM_STALL_S, 0.005 * dur)
+        vals = sorted(getattr(r, "swap_vals", []) or [])
+        med = vals[len(vals) // 2] if vals else 0.0
+        hungry = (grew >= self.MEM_SWAP_GB and stall >= max(self.MEM_STALL_S, 0.005 * dur)) or \
+            ((med - r.swap_min) >= self.MEM_SWAP_GB and dur >= 600)   # гра довго тримала підкачку
         drop = {}
 
         def upd(e):
@@ -1017,63 +1044,124 @@ class Plugin:
                 if e["mem_ok"] >= 3:            # 3 довгі сесії без простою — текстури назад на рівень
                     e["mem_drop"], e["mem_ok"] = old - 1, 0
         self._modify_tune(self.appid, upd)
-        decky.logger.info(f"пам'ять: підкачка +{grew:.1f} ГБ (пік {r.swap_peak:.1f}), простій {stall:.1f} с"
+        decky.logger.info(f"пам'ять: підкачка +{grew:.1f} ГБ (пік {r.swap_peak:.1f}, медіана {med:.1f}), простій {stall:.1f} с"
                           f" — mem_drop={drop.get('n', '-')}")
         if drop:
             self._notify("AutoFPS: гра вичерпала пам'ять",
-                         f"Підкачка доходила до {r.swap_peak:.1f} ГБ, система простоювала {stall:.0f} с — "
+                         f"Підкачка доходила до {r.swap_peak:.1f} ГБ (зазвичай {med:.1f} ГБ) — "
                          "з наступного запуску текстури на рівень нижче")
 
-    UI_MEM_WARN_MB = 3000     # інтерфейс Steam (steamwebhelper) більший — попередити (далі підвисання)
+    UI_MEM_WARN_MB = 3000     # інтерфейс Steam сумарно більший — попередити
+    UI_MAIN_GROW_MB = 2048    # або один процес понад 2 ГБ і росте >100 МБ/хв
 
     @staticmethod
-    def _steamui_mb():
-        """Найбільший процес steamwebhelper (МБ анонімної пам'яті) — без root, з /proc."""
-        best = 0
+    def _steamui_procs():
+        """Процеси steamwebhelper: [(pid, тип, RSS МБ, підкачка МБ)], найбільші спершу (з /proc, без root)."""
+        out = []
         for d in glob.glob("/proc/[0-9]*"):
             try:
                 with open(os.path.join(d, "comm")) as f:
                     if f.read().strip() != "steamwebhelper":
                         continue
+                rss = swap = 0
                 with open(os.path.join(d, "status")) as f:
                     for ln in f:
                         if ln.startswith("RssAnon:"):
-                            best = max(best, int(ln.split()[1]) // 1024)
-                            break
+                            rss = int(ln.split()[1]) // 1024
+                        elif ln.startswith("VmSwap:"):
+                            swap = int(ln.split()[1]) // 1024
+                with open(os.path.join(d, "cmdline"), "rb") as f:
+                    m = re.search(rb"--type=([a-z-]+)", f.read())
+                out.append((int(os.path.basename(d)), m.group(1).decode() if m else "main", rss, swap))
             except (OSError, ValueError, IndexError):
                 continue
-        return best
+        return sorted(out, key=lambda x: -(x[2] + x[3]))
+
+    @staticmethod
+    def _meminfo():
+        d = {}
+        try:
+            with open("/proc/meminfo") as f:
+                for ln in f:
+                    k, v = ln.split(":", 1)
+                    d[k] = int(v.split()[0]) // 1024
+        except (OSError, ValueError):
+            pass
+        return d
+
+    def _steamui_mb(self):
+        procs = self._steamui_procs()
+        return sum(r + s for _p, _t, r, s in procs)
 
     def _steamui_watch(self, now):
-        """Раз на хвилину: журнал пам'яті інтерфейсу Steam (щоб знайти, після чого він роздувається),
-        і одне попередження за сесію інтерфейсу, якщо він перевищив поріг."""
-        if now - getattr(self, "ui_mem_t", 0) < 60:
+        """Журнал пам'яті інтерфейсу Steam (усі процеси, з підкачкою): перші 15 хв після гри — раз
+        на 10 с (тоді він і роздувався), інакше раз на хвилину. Попередження й знімок для розбору."""
+        after_game = now - getattr(self, "game_end_t", 0) < 900
+        if now - getattr(self, "ui_mem_t", 0) < (10 if after_game else 60):
             return
         self.ui_mem_t = now
-        mb = self._steamui_mb()
-        if not mb:
+        procs = self._steamui_procs()
+        if not procs:
             return
+        total = sum(r + s for _p, _t, r, s in procs)
+        mi = self._meminfo()
+        top = " ".join(f"{t}:{p}={r}+{s}" for p, t, r, s in procs[:3])
         path = os.path.join(CACHE_DIR, "steamui_mem.log")
         try:
-            if os.path.exists(path) and os.path.getsize(path) > 200000:
+            if os.path.exists(path) and os.path.getsize(path) > 300000:
                 with open(path, encoding="utf-8") as f:
-                    tail = f.readlines()[-500:]
+                    tail = f.readlines()[-800:]
                 with open(path, "w", encoding="utf-8") as f:
                     f.writelines(tail)
             with open(path, "a", encoding="utf-8") as f:
-                f.write(f"{time.strftime('%F %T')} {mb} MB гра={self.appid or '-'} фаза={self.phase}\n")
+                f.write(f"{time.strftime('%F %T')} всього={total}МБ [{top}] вільно={mi.get('MemAvailable', '?')}МБ "
+                        f"swap_вільно={mi.get('SwapFree', '?')}МБ гра={self.appid or '-'}\n")
         except OSError:
             pass
+        biggest = procs[0][2] + procs[0][3]
+        prev = getattr(self, "ui_big_prev", None)
+        rate = (biggest - prev[1]) / ((now - prev[0]) / 60) if prev and now - prev[0] >= 60 else 0
+        if not prev or now - prev[0] >= 60:
+            self.ui_big_prev = (now, biggest)
         last = getattr(self, "ui_mem_last", 0)
-        if mb < last * 0.5:
+        if total < last * 0.5:
             self.ui_mem_warned = False        # інтерфейс перезапустився — можна попередити знову
-        self.ui_mem_last = mb
-        if mb >= self.UI_MEM_WARN_MB and not getattr(self, "ui_mem_warned", False):
+        self.ui_mem_last = total
+        bad = total >= self.UI_MEM_WARN_MB or (biggest >= self.UI_MAIN_GROW_MB and rate > 100)
+        if bad and not getattr(self, "ui_mem_warned", False):
             self.ui_mem_warned = True
-            decky.logger.warning(f"інтерфейс Steam займає {mb} МБ")
+            decky.logger.warning(f"інтерфейс Steam: {total} МБ, найбільший {biggest} МБ (+{rate:.0f} МБ/хв)")
+            self._steamui_incident(procs)
             self._notify("AutoFPS: інтерфейс Steam роздувся",
-                         f"Він займає {mb / 1024:.1f} ГБ пам'яті (норма — до 0,5 ГБ), тому може підвиснути, "
-                         "особливо після виходу з гри. Перезапусти Steam: кнопка живлення → «Перезапустити Steam»")
+                         f"Він займає {total / 1024:.1f} ГБ пам'яті (норма — до 1 ГБ) і може підвиснути. "
+                         "Перезапусти Steam: кнопка живлення → «Перезапустити Steam»")
+
+    def _steamui_incident(self, procs):
+        """Знімок для розбору: smaps_rollup найбільшого процесу і хвіст журналу Steam UI."""
+        try:
+            pid = procs[0][0]
+            parts = [f"{time.strftime('%F %T')} гра={self.appid or '-'} процеси={procs[:5]}"]
+            for name in ("smaps_rollup",):
+                try:
+                    with open(f"/proc/{pid}/{name}") as f:
+                        parts.append(f"--- {name}\n" + f.read())
+                except OSError:
+                    pass
+            js = os.path.join(HOME, ".local", "share", "Steam", "logs", "webhelper_js.txt")
+            try:
+                with open(js, "rb") as f:
+                    f.seek(max(0, os.path.getsize(js) - 20000))
+                    parts.append("--- webhelper_js.txt\n" + "\n".join(
+                        f.read().decode("utf-8", "ignore").splitlines()[-50:]))
+            except OSError:
+                pass
+            with open(os.path.join(CACHE_DIR, f"steamui_incident-{int(time.time())}.txt"), "w",
+                      encoding="utf-8") as f:
+                f.write("\n".join(parts))
+            for old in sorted(glob.glob(os.path.join(CACHE_DIR, "steamui_incident-*.txt")))[:-5]:
+                os.remove(old)                   # лишаємо 5 останніх
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"steamui incident: {e!r}")
 
     def _not_cheaper(self, nxt):
         """Нижча сходинка за замірами з батареї не економить ≥0,5 Вт — тоді лишаємо запас FPS."""
@@ -1251,6 +1339,21 @@ class Plugin:
         self.tdp_orig = None
         self._forget_orig("power")
 
+    def _tdp_current_index(self):
+        """Сходинка, що стоїть зараз (профіль Lenovo + турбо) — коли живленням керував не AutoFPS."""
+        try:
+            snap = self.pw.snapshot() or {}
+        except Exception:  # noqa: BLE001
+            return None
+        if "watts" in snap:
+            return self.pw.index_of(snap["watts"]) if snap.get("watts") else None
+        prof, b = snap.get("profile"), snap.get("boost")
+        for i, lv in enumerate(self.pw.levels):
+            if lv.get("profile") == prof and (lv.get("boost") is None or b is None
+                                              or lv["boost"] == (str(b).lower() in ("enabled", "true", "1"))):
+                return i
+        return None
+
     def _tdp_saved_key(self):
         out = "vrr" if self._vrr() else self._out_fps()
         tv = f":tv{self.device.get('max_hz')}" if self.device.get("tv") else ""
@@ -1267,6 +1370,10 @@ class Plugin:
             self.tdp_state = "off"           # гравець сам вибрав профіль у цій грі
             return
         want = self._tdp_wanted()
+        if want != "off":
+            self.thermal_owned = False           # далі керує підбір живлення, не захист від перегріву
+        elif getattr(self, "thermal_owned", False) and getattr(self, "hot", False):
+            return                               # ще гаряче — лишаємо знижене живлення
         self.tdp_samples = []
         self.tdp_floor = -1
         self.tdp_ref = None
@@ -1334,9 +1441,11 @@ class Plugin:
     def _tdp_threshold(self):
         """Нижче цього p10 вважаємо, що живлення замало."""
         if self._vrr():
+            q = C.quality_target(self.settings, self.device)
+            if self.settings.get("vrr_eco"):
+                return q * 1.3                             # економія: доки є запас ×1.3 від цілі
             if not self.tdp_ref:
                 return None
-            q = C.quality_target(self.settings, self.device)
             return max(self.tdp_ref * 0.97, q * 0.97)     # VRR: тихіше — лише без втрати FPS
         return self.base * 0.93
 
@@ -1361,14 +1470,32 @@ class Plugin:
         if not self.hot and self.hot_since and now - self.hot_since >= 30:
             self.hot = True
         if self.hot and t >= 90 and self.hot_since and now - self.hot_since >= 30 and \
+                self.tdp_state == "off" and self.pw.available and not getattr(self, "power_user", False) \
+                and getattr(self, "appid", None):
+            # живленням не керуємо (VRR / зарядка), але гаряче — беремо крок униз, після гри повернемо
+            idx = self._tdp_current_index()
+            self.hot_since = now                 # наступна спроба — не раніше ніж за 30 с
+            if idx:
+                self._tdp_set(idx - 1, f"(перегрів {t} °C)")
+                self.tdp_state, self.thermal_owned = "settled", True
+                self._hot_notify(t)
+        elif self.hot and t >= 90 and self.hot_since and now - self.hot_since >= 30 and \
                 self.tdp_state in ("descending", "settled") and self.tdp_cur:
             self._tdp_set(self.tdp_cur - 1, f"(перегрів {t} °C)")
             self.tdp_state = "settled"           # без _tdp_save: перегрів — не властивість гри
             self.hot_since = now
-            if not getattr(self, "hot_warned", False):
-                self.hot_warned = True
-                self._notify(f"AutoFPS: гаряче — {t} °C",
-                             f"Знизив живлення до «{self._tdp_label()}». Якщо FPS просяде, вибери нижчий рівень FPS")
+            self._hot_notify(t)
+        if not self.hot and getattr(self, "thermal_owned", False):
+            # охололо: повертаємо, як було до перегріву, і знову не керуємо
+            self.thermal_owned = False
+            self._tdp_restore()
+            self.tdp_cur, self.tdp_state = None, "off"
+
+    def _hot_notify(self, t):
+        if not getattr(self, "hot_warned", False):
+            self.hot_warned = True
+            self._notify(f"AutoFPS: гаряче — {t} °C",
+                         f"Знизив живлення до «{self._tdp_label()}». Охолоне — поверну як було")
 
     def _tdp_tick(self, now):
         self._thermal_tick(now)
@@ -1486,7 +1613,7 @@ class Plugin:
         for e in tune.values():
             if isinstance(e, dict) and not e.get("from_community"):
                 for k in ("last", "history", "failed", "ok", "converged", "ineffective",
-                          "native_result", "lowres_done", "track"):
+                          "native_result", "lowres_done", "track", "unreachable"):
                     e.pop(k, None)
                 e["note"] = note
         _save_json(TUNE_FILE, tune)
@@ -1753,13 +1880,16 @@ class Plugin:
         """Фоновий потік: чекати, поки гра закриється (обхід тек посеред гри дає ривки на SD)."""
         t0, sess = time.time(), getattr(self, "game_started", 0)
         while str(getattr(self, "appid", None)) == str(appid) and \
-                getattr(self, "game_started", 0) == sess and time.time() - t0 < limit:
-            time.sleep(5)
+                getattr(self, "game_started", 0) == sess and time.time() - t0 < limit and \
+                not getattr(self, "stopping", False):
+            time.sleep(2)
+        return not getattr(self, "stopping", False)
 
     def _overwrite_bg(self, e, appid):
         """Гра перезаписала графіку при старті: де вона її тримає (повільний обхід тек — у потоці,
         і лише після виходу з гри)."""
-        self._wait_game_end(appid)
+        if not self._wait_game_end(appid):
+            return
         try:
             found = self._find_settings_sources(e)
         except Exception as ex:  # noqa: BLE001
@@ -1847,7 +1977,8 @@ class Plugin:
         if loop:
             # FPS чужих налаштувань не можна записувати як замір нашої сходинки
             loop.call_soon_threadsafe(self._stop_tuning_measure, appid)
-        self._wait_game_end(appid)
+        if not self._wait_game_end(appid):
+            return
         found = [p for p in mentioned if not p.lower().endswith((".log", ".txt"))]
         for p in self._find_settings_sources(e):
             if p not in found:
@@ -2070,6 +2201,15 @@ class Plugin:
             return
         if self.tm_saved_n < self.TM_FORECAST_WINDOWS:
             return                                   # ще замало чистої гри для поради
+        if entry.get("unreachable") == target:
+            return                                   # уже сказали для цієї цілі — не повторюємо
+        steps = int(e["steps"])
+        if "недосяжна" in (note or "") or (value < target * 0.95 and cur >= steps - 1):
+            self._modify_tune(self.appid, lambda x: x.update(unreachable=target))
+            self._notify("AutoFPS: ціль недосяжна",
+                         f"≈{value:.0f} FPS при цілі {target}, а графіку далі знижувати нікуди. "
+                         "Допоможе генерація кадрів (MAKO) або нижча роздільність апскейлера")
+            return
         key = (new, bool(e.get("converged")))
         if key == getattr(self, "tm_forecast", None):
             return
@@ -2432,6 +2572,7 @@ class Plugin:
                     decky.logger.info(f"замір графіки при виході: {self.tm_pending[0]:.1f} FPS "
                                       f"({self.tm_pending[1]} вікон)")
                 self._memory_check()
+                self.game_end_t = time.time()
                 crash = _load_json(os.path.join(CACHE_DIR, "last_crash.json"), None) or {}
                 self._sched_end(crashed=str(crash.get("appid")) == str(self.appid)
                                 and int(crash.get("t", 0)) >= int(self.game_started))
@@ -2839,7 +2980,10 @@ class Plugin:
             ema = ema + (w - ema) * k
         self.bat_ema, self.bat_ema_t = ema, now
         est = int(wh / ema * 60) if dis and ema and ema > 1.0 else None
-        return {"watts": round(ema, 1), "wh": round(wh, 1), "discharging": dis, "minutes": est}
+        out = {"watts": round(ema, 1), "wh": round(wh, 1), "discharging": dis, "minutes": est}
+        if not dis and getattr(self, "ac", False) and w >= 0.5:
+            out["charge_w"] = round(w, 1)          # скільки зараз іде в батарею
+        return out
 
     def _render_size(self, appid=None):
         """Роздільність, у якій гра рендерить (вибрана в AutoFPS / ТВ), для картки профілю."""
@@ -2989,6 +3133,8 @@ class Plugin:
     def _after_setting(self, key, value):
         if key == "no_deck_mode":
             self._write_flags()
+        if key in ("auto_tdp", "vrr_eco") and getattr(self, "phase", None) in ("locked", "manual"):
+            self._tdp_begin()                    # одразу, а не з наступного запуску
         if key in ("mode", "bat_mode", "ac_mode", "enabled"):
             self.limit_user = None           # повзунок AutoFPS — ліміт знову веде AutoFPS
         """Що змінити одразу після зміни налаштування (загального чи окремого для гри)."""
