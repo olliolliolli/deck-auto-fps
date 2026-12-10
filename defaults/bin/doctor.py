@@ -131,9 +131,11 @@ def _check_game(appid):
                          "Запусти гру один раз — AutoFPS виміряє FPS і знайде налаштування графіки."))
     elif e.get("engine") == "unknown":
         out.append(_item("graphics", "warn", "Графіка гри не керується",
-                         e.get("note") or "Файл налаштувань не знайдено.", f"retry_graphics:{appid}"))
+                         e.get("note") or "Файл налаштувань не знайдено.",
+                         None if e.get("reason") == "settings_encrypted" else f"retry_graphics:{appid}"))
     else:
-        out.append(_item("graphics", "ok", f"Графіка: {e.get('engine')}", e.get("config", "")))
+        name = {"opti_ratio": "роздільність рендеру FSR 4"}.get(e.get("engine"), e.get("engine"))
+        out.append(_item("graphics", "ok", f"Графіка: {name}", e.get("config", "")))
     return out
 
 
