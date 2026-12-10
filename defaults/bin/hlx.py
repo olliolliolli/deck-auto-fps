@@ -539,12 +539,42 @@ def _intact(g):
     return True
 
 
+def find_install(appid):
+    """Тека гри за appid у всіх бібліотеках Steam (гру могли перенести на іншу бібліотеку)."""
+    steam = os.path.join(C.HOME, ".local", "share", "Steam")
+    libs = [os.path.join(steam, "steamapps")]
+    vdf = C.read_text(os.path.join(steam, "steamapps", "libraryfolders.vdf")) or ""
+    libs += [os.path.join(p, "steamapps") for p in re.findall(r'"path"\s+"([^"]+)"', vdf)]
+    for lib in libs:
+        acf = C.read_text(os.path.join(lib, f"appmanifest_{appid}.acf")) or ""
+        m = re.search(r'"installdir"\s+"([^"]+)"', acf)
+        if m and os.path.isdir(os.path.join(lib, "common", m.group(1))):
+            return os.path.join(lib, "common", m.group(1))
+    return None
+
+
+def _relocate(appid, g, log=print):
+    """Збережена тека гри зникла — гру перенесли: шляхи запису на нову теку (файли — відносні)."""
+    inst = g.get("install", "")
+    if inst and os.path.isdir(inst):
+        return g
+    new = find_install(appid)
+    if not new:
+        return g
+    rel = os.path.relpath(g.get("dir") or inst, inst) if inst else "."
+    g.update(install=new, dir=os.path.normpath(os.path.join(new, rel)))
+    save_game(appid, g)
+    log(f"HLX: гру перенесено — нова тека {new}")
+    return g
+
+
 def ensure(appid, log=print):
     """Перед запуском: (override для Wine | None, метод). Перевстановлює після оновлення гри/HLX."""
     appid = str(appid)
     g = load_game(appid)
     if not g.get("enabled"):
         return None, ""
+    g = _relocate(appid, g, log)
     inst = g.get("install", "")
     ac = (os.path.isdir(inst) and O.has_anticheat(inst)) or C.game_facts(appid).get("ac")
     if ac:

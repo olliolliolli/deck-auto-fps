@@ -39,6 +39,7 @@ type Settings = {
   autotune: boolean;
   lavd_ab?: boolean;
   no_deck_mode?: boolean;
+  vrr_eco?: boolean;
   dock_auto?: boolean;
   dock_audio?: boolean;
   tv_max_height?: number;
@@ -80,7 +81,7 @@ type Status = {
     mode: string;
   };
   graphics_target?: number;
-  battery?: { watts: number; wh: number; discharging: boolean; minutes: number | null } | null;
+  battery?: { watts: number; wh: number; discharging: boolean; minutes: number | null; charge_w?: number } | null;
   render?: string;
 };
 
@@ -423,7 +424,7 @@ function BatteryRow({ st, eco }: { st: Status; eco: boolean }) {
   const fill = pct == null ? 0.5 : Math.max(0.05, pct / 100);
   const col = pct != null && pct <= 20 ? "#ff6b6b" : C.ok;
   let text = pct != null ? `${pct}%` : "—";
-  if (st.power?.ac) text = `Від зарядки${pct != null ? ` · ${pct}%` : ""}`;
+  if (st.power?.ac) text = `Від зарядки${pct != null ? ` · ${pct}%` : ""}${b?.charge_w != null ? ` · +${Math.round(b.charge_w)} Вт` : ""}`;
   else if (b?.minutes) text = `Ще ~${Math.floor(b.minutes / 60)} год ${String(b.minutes % 60).padStart(2, "0")} хв`;
   return (
     <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
@@ -1276,6 +1277,14 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             checked={(s.auto_tdp ?? "off") !== "off"}
             disabled={!st.power?.tdp_available}
             onChange={(v: boolean) => update("auto_tdp", v ? "battery" : "off")}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Економія від батареї у VRR"
+            description="Від батареї з лімітом «VRR»: тихіший профіль, поки гра має запас FPS (у 1,3 раза вище цілі). Без цього у VRR живлення не знижується"
+            checked={!!s.vrr_eco}
+            onChange={(v: boolean) => update("vrr_eco", v)}
           />
         </PanelSectionRow>
         <PanelSectionRow>

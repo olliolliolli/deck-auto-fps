@@ -84,22 +84,36 @@ class MemoryCheck(unittest.TestCase):
 
 
 class SteamUiWatch(unittest.TestCase):
-    def test_warn_once_and_rearm(self):
+    def run_watch(self, seq, step=61):
         import tempfile
         p = main.Plugin.__new__(main.Plugin)
         p.appid, p.phase = None, "idle"
         p.notes = []
         p._notify = lambda t, b: p.notes.append(t)
-        vals = iter([800, 3500, 3600, 300, 3400])
-        p._steamui_mb = lambda: next(vals)
+        p._steamui_incident = lambda procs: p.notes.append("incident")
+        p._meminfo = lambda: {"MemAvailable": 5000, "SwapFree": 7000}
+        it = iter(seq)
+        p._steamui_procs = lambda: next(it)
         old = main.CACHE_DIR
         main.CACHE_DIR = tempfile.mkdtemp()
         try:
-            for k in range(5):
-                p._steamui_watch(1000.0 + k * 61)
+            for k in range(len(seq)):
+                p._steamui_watch(1000.0 + k * step)
         finally:
             main.CACHE_DIR = old
-        self.assertEqual(len(p.notes), 2)               # 3500 — попередження; 3600 — ні; після перезапуску — знову
+        return p.notes
+
+    def test_warn_once_and_rearm(self):
+        mk = lambda mb: [(1, "main", mb, 0)]                    # noqa: E731
+        notes = self.run_watch([mk(800), mk(3500), mk(3600), mk(300), mk(3400)])
+        self.assertEqual(notes.count("AutoFPS: інтерфейс Steam роздувся"), 2)
+
+    def test_main_process_with_swap_growing(self):
+        seq = [[(1, "main", 1500, 300), (2, "renderer", 300, 0)],
+               [(1, "main", 1900, 400), (2, "renderer", 300, 0)]]   # 2,3 ГБ і +500 МБ/хв
+        notes = self.run_watch(seq)
+        self.assertIn("incident", notes)
+        self.assertIn("AutoFPS: інтерфейс Steam роздувся", notes)
 
 
 class WrapperText(unittest.TestCase):

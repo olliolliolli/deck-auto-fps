@@ -3,7 +3,7 @@
 # Потрібен Node.js 18+ (на ПК або в Desktop Mode).
 set -e
 cd "$(dirname "$0")"
-npm install --no-audit --no-fund
+if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 npx tsc --noEmit -p .
 npm run build
 rm -rf out && mkdir -p out/AutoFPS

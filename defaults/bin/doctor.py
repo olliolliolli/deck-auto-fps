@@ -175,6 +175,35 @@ def _check_sd_sleep():
     return None
 
 
+def _check_charger():
+    """Скільки дає зарядний блок: у батарею (power_now при заряді) + система (APU з hwmon + ~4 Вт).
+    UCSI на Legion Go S не звітує потужність блока (0 В / 0 А) — рахуємо самі."""
+    import glob as _g
+    try:
+        bat = next(iter(_g.glob("/sys/class/power_supply/BAT*")), None)
+        if not bat or _read(os.path.join(bat, "status")) != "Charging":
+            return None
+        chg = int(_read(os.path.join(bat, "power_now")) or 0) / 1e6
+        cap = int(_read(os.path.join(bat, "capacity")) or 0)
+        apu = 0.0
+        for h in _g.glob("/sys/class/hwmon/hwmon*"):
+            if _read(os.path.join(h, "name")) == "amdgpu":
+                for f in ("power1_input", "power1_average"):
+                    v = _read(os.path.join(h, f))
+                    if v.isdigit():
+                        apu = int(v) / 1e6
+                        break
+        total = chg + apu + 4.0
+    except (OSError, ValueError):
+        return None
+    if total < 50 and cap < 90 and chg < 10:
+        return _item("charger", "warn", f"Зарядний блок дає ≈{total:.0f} Вт",
+                     f"У батарею йде {chg:.0f} Вт, системі ≈{apu + 4:.0f} Вт. Оригінальний блок Legion Go S — 65 Вт: "
+                     "перевір кабель (потрібен 5 А / 100 Вт) і підключення напряму, без хаба. "
+                     "Повідомлення Steam «повільна зарядка» звідси")
+    return _item("charger", "ok", f"Зарядка ≈{total:.0f} Вт (у батарею {chg:.0f} Вт)")
+
+
 def check(appid=None):
     items = [_check_launcher(), _check_mangohud(), _check_fg(), _check_enabled()]
     if appid and str(appid) not in ("0", ""):
@@ -182,6 +211,9 @@ def check(appid=None):
     sd = _check_sd_sleep()
     if sd:
         items.append(sd)
+    ch = _check_charger()
+    if ch:
+        items.append(ch)
     lg = _check_log()
     if lg:
         items.append(lg)
