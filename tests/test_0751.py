@@ -34,20 +34,27 @@ class OptiRatio(unittest.TestCase):
     def test_ladder_and_write(self):
         self.assertEqual(self.a.locate(), self.ini)
         lad = self.a.ladder(self.a.read(self.ini))
-        self.assertEqual([v["ratio"] for v in lad], ["0.00", "1.50", "1.70", "2.00"])
-        self.a.write(self.ini, lad[3])
-        self.assertEqual(self.a.read(self.ini), lad[3])                    # перевірка запису проходить
+        self.assertEqual([v["ratio"] for v in lad], ["1.50", "1.70", "2.00"])
+        self.a.write(self.ini, lad[2])
+        self.assertEqual(self.a.read(self.ini), lad[2])                    # перевірка запису проходить
         with open(self.ini) as f:
             self.assertIn("UpscaleRatioOverrideValue=2.00", f.read())
-        self.assertEqual(self.a.describe(lad[3]), "рендер FSR 4: 50 %")
-        self.a.restore(self.ini, lad[0])
+        self.assertEqual(self.a.describe(lad[2]), "рендер FSR 4: 50 %")
+        self.assertEqual(self.a.describe(lad[1]), "рендер FSR 4: 59 %")
+        self.a.restore(self.ini, lad[0])                                    # «як у грі», не 1.5
         self.assertEqual(self.a.read(self.ini)["ratio"], "0.00")
 
     def test_small_screen_and_cpu(self):
         a = AT.OptiRatioAdapter(self.g, "", {"res": [1280, 800]})
-        self.assertEqual([v["ratio"] for v in a.ladder({"ratio": "0.00"})], ["0.00", "1.50"])
+        self.assertEqual([v["ratio"] for v in a.ladder({"ratio": "0.00"})], ["1.50"])
         a.bound = "cpu"
         self.assertEqual(len(a.ladder({"ratio": "0.00"})), 1)
+
+    def test_ini_missing_after_safe_mode(self):
+        os.remove(self.ini)
+        self.assertEqual(self.a.locate(), self.ini)                        # підбір не губиться
+        self.a.write(self.ini, {"ratio": "1.70"})
+        self.assertEqual(hlx.load_game("2183900")["ratio"], 1.7)          # hlx застосує при встановленні
 
     def test_not_scaler(self):
         hlx.save_game("2183900", {"enabled": True, "route": "direct", "install": self.g, "dir": self.g})

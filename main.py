@@ -3807,6 +3807,13 @@ class Plugin:
             return {"ok": False, "error": "гра зараз запущена — закрий її й зміни ще раз"}
         try:
             g = await self._blocking(H.set_ratio, str(appid), float(ratio or 0))
+
+            def fn(e):
+                if e.get("engine") == "opti_ratio":
+                    e.update(disabled=True, note="Рендер FSR 4 вибрано вручну — підбір роздільності вимкнено "
+                                                 "(«Підібрати заново» поверне)")
+                    e.pop("applied_level", None)
+            self._modify_tune(str(appid), fn)
             return {"ok": True, "ratio": g.get("ratio", 0)}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}

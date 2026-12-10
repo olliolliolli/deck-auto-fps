@@ -1108,7 +1108,7 @@ class OptiRatioAdapter:
     lowres_supported = False
     ceiling_from_user = False
     no_lock = True                      # OptiScaler.ini веде hlx (sha у g["files"]) — не «лише читання»
-    RATIOS = [0.0, 1.5, 1.7, 2.0]       # 0 — як вибрала гра; 1.5 ≈ 67 %, 1.7 ≈ 59 %, 2.0 = 50 %
+    RATIOS = [1.5, 1.7, 2.0]            # 1.5 ≈ 67 %, 1.7 ≈ 59 %, 2.0 = 50 % (абсолютні — не «як у грі»)
     MIN_H = 520                         # нижче ≈520p FSR 4 Lite вже «миле»
 
     def __init__(self, install, compat, device):
@@ -1125,8 +1125,9 @@ class OptiRatioAdapter:
 
     def locate(self):
         g = self._g()
-        ini = os.path.join(g.get("dir", ""), "OptiScaler.ini")
-        return ini if g.get("enabled") and g.get("route") == "scaler" and os.path.isfile(ini) else None
+        if not (g.get("enabled") and g.get("route") == "scaler" and g.get("dir")):
+            return None
+        return os.path.join(g["dir"], "OptiScaler.ini")    # може ще не існувати (safe → suspend)
 
     def read(self, cfg):
         return {"ratio": f"{float(self._g().get('ratio') or 0):.2f}"}
@@ -1135,14 +1136,21 @@ class OptiRatioAdapter:
         if getattr(self, "bound", None) == "cpu":
             return [dict(original)]     # роздільність не розвантажує процесор (орди Swarm)
         out_h = int(((self.device or {}).get("res") or [0, 1200])[1] or 1200)
-        return [{"ratio": f"{r:.2f}"} for r in self.RATIOS if not r or out_h / r >= self.MIN_H]
+        return [{"ratio": f"{r:.2f}"} for r in self.RATIOS if out_h / r >= self.MIN_H] or [{"ratio": "1.50"}]
 
     def write(self, cfg, values):
         import hlx as H
-        H.set_ratio(self.appid, float(values["ratio"]))
+        r = float(values["ratio"])
+        if os.path.isfile(cfg):
+            H.set_ratio(self.appid, r)
+        else:                                # ini з'явиться при встановленні — hlx застосує g["ratio"] сам
+            with H.LOCK:
+                g = H.load_game(str(self.appid))
+                g["ratio"] = r
+                H.save_game(str(self.appid), g)
 
     def restore(self, cfg, original):
-        self.write(cfg, original)
+        self.write(cfg, {"ratio": "0.00"})   # «як у грі»: прибрати наш override
 
     def comparable(self, values):
         return dict(values)
@@ -1152,11 +1160,11 @@ class OptiRatioAdapter:
 
     def res_scale(self, values):
         r = float(values.get("ratio") or 0)
-        return int(100 / r) if r else 100
+        return round(100 / r) if r else 100
 
     def describe(self, values):
         r = float(values.get("ratio") or 0)
-        return f"рендер FSR 4: {int(100 / r)} %" if r else "рендер FSR 4: як у грі"
+        return f"рендер FSR 4: {round(100 / r)} %" if r else "рендер FSR 4: як у грі"
 
 
 ADAPTERS = [UnrealAdapter, UnityAdapter, REEngineAdapter]
@@ -1435,6 +1443,9 @@ def run(appid, args, device=None, log=print):
             log(f"opti ratio: {e!r}")
     if not adapter:
         # «unknown» не остаточне: на кожному запуску пробуємо знову (файл міг з'явитися)
+        if entry.get("engine") == "opti_ratio":
+            for k in ("applied_level", "applied_values", "converged", "summary", "original"):
+                entry.pop(k, None)
         entry["engine"] = "unknown"
         entry["checked_at"] = int(time.time())
         reason, note = _why_not_found(appid, compat, install)
@@ -1472,6 +1483,8 @@ def run(appid, args, device=None, log=print):
         adapter.update_max(entry.setdefault("extra_max", {}))
     if "original" not in entry:
         entry["original"] = adapter.read(cfg)
+        if adapter.engine == "opti_ratio":
+            entry["original"] = {"ratio": "1.50"}
 
     if os.environ.get("AUTOFPS_SAFE") == "1":
         # безпечний режим (гра падала на старті): наші зміни графіки теж під підозрою —
@@ -1592,6 +1605,9 @@ def run(appid, args, device=None, log=print):
         entry.pop("start_from_user", None)
     entry["start_scaled"] = True
     level, note = decide(entry, target, len(ladder), entry.get("user_level") or 0)
+    if adapter.engine == "opti_ratio" and "процесор" in (note or ""):
+        note = ("FPS не залежить від роздільності рендеру — гра впирається в процесор (орди). "
+                "Допоможе нижча дальність і ефекти в меню гри")
 
     # Підбір на повній роздільності завершено → чи не краще ≈HD з вищою графікою?
     if track == "native" and entry.get("converged") and not entry.get("ineffective") \

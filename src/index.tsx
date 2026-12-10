@@ -1154,7 +1154,7 @@ function FsrTab() {
         {appid !== null && g && g.enabled && g.route === "scaler" && (
           <PanelSectionRow>
             <ToggleField
-              label="Більше FPS: рендер 50 %"
+              label={(g.ratio ?? 0) > 0 && g.ratio !== 2 ? `Рендер ${Math.round(100 / (g.ratio ?? 1))} % (підбирає AutoFPS)` : "Більше FPS: рендер 50 %"}
               description="Гра рендерить удвічі менше пікселів, FSR 4 Lite добудовує до повної роздільності. Для ігор, де графіка вже на мінімумі. Діє з наступного запуску"
               checked={(g.ratio ?? 0) > 0}
               disabled={!!busy}
