@@ -205,6 +205,9 @@ def _check_disk():
 def _check_unused():
     """Гра Lossless Scaling — лише для Lossless (його прибрано): місце можна звільнити."""
     import glob as _g
+    if _g.glob(os.path.expanduser("~/homebrew/plugins/*lsfg*")) or \
+            _g.glob(os.path.expanduser("~/.local/share/vulkan/implicit_layer.d/*lsfg*")):
+        return None                              # Decky LSFG-VK знову стоїть — йому гра потрібна
     for acf in _g.glob(os.path.expanduser("~/.local/share/Steam/steamapps/appmanifest_993090.acf")) + \
             _g.glob("/run/media/*/*/steamapps/appmanifest_993090.acf"):
         return _item("unused", "warn", "Lossless Scaling більше не потрібна",

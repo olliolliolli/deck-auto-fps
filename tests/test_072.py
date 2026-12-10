@@ -53,6 +53,24 @@ class Stable(unittest.TestCase):
         self.assertEqual(p._mode(), "45")
 
 
+class StableReview(unittest.TestCase):
+    def test_mako_x2_vrr_base_45(self):
+        p = plugin(True, False)
+        p.device["tiers"] = [30, 40, 47, 60, 90, 120]
+        p.settings["headroom"] = 0.95
+        p.sfg, p.cur_info = 2, {}
+        self.assertEqual(p._choose(48.0), (47, 2))              # 47×2 = 94 у межах VRR, не 30→60
+
+    def test_waiting_released_when_enabled(self):
+        p = plugin(True, False)
+        p.phase, p.phase_t = "waiting", 0.0
+        p.limit_user = None
+        p._write_flags = lambda: None
+        p._tdp_begin = lambda: None
+        main.Plugin._after_setting(p, "stable_mode", True)
+        self.assertEqual(p.phase, "warmup")
+
+
 class Boost(unittest.TestCase):
     def test_decide(self):
         D = main.Plugin._boost_decide
@@ -75,7 +93,7 @@ class Ratio(unittest.TestCase):
             os.makedirs(g)
             ini = os.path.join(g, "OptiScaler.ini")
             with open(ini, "w") as f:
-                f.write("[Upscalers]\nUpscaleRatioOverrideEnabled=auto\nUpscaleRatioOverrideValue=auto\n")
+                f.write("[UpscaleRatio]\nUpscaleRatioOverrideEnabled=auto\nUpscaleRatioOverrideValue=auto\n")
             hlx.save_game("1", {"enabled": True, "route": "scaler", "install": g, "dir": g,
                                 "files": [{"rel": "OptiScaler.ini", "orig": None, "new": "x", "own": True}]})
             st = hlx.set_ratio("1", 2.0)

@@ -1379,7 +1379,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         <PanelSectionRow>
           <ToggleField
             label="Стабільний FPS і економія"
-            description="Замість VRR без ліміту — рівний ліміт, який гра тримає, і найдешевше живлення, на якому він тримається (від батареї й від зарядки). Менше Вт, менше нагріву, рівні кадри. З MAKO на екрані ×2"
+            description="Замість VRR без ліміту — рівний ліміт, який гра тримає, і найтихіший профіль живлення (з турбо чи без), на якому він тримається — від батареї й від зарядки. Менше Вт і нагріву, рівні кадри. З MAKO на екрані ×2"
             checked={!!s.stable_mode}
             onChange={(v: boolean) => update("stable_mode", v)}
           />

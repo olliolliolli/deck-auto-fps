@@ -653,7 +653,7 @@ def _install(appid, install_path, name="", log=print, offline=False):
     return g
 
 
-RATIO_KEYS = ("Upscalers.UpscaleRatioOverrideEnabled", "Upscalers.UpscaleRatioOverrideValue")
+RATIO_KEYS = ("UpscaleRatio.UpscaleRatioOverrideEnabled", "UpscaleRatio.UpscaleRatioOverrideValue")
 
 
 def _apply_ratio(g, ratio):
@@ -661,7 +661,7 @@ def _apply_ratio(g, ratio):
     ini = os.path.join(g.get("dir", ""), "OptiScaler.ini")
     if not os.path.isfile(ini):
         raise RuntimeError("нижчий рендер можна лише через OptiScaler (маршрут scaler)")
-    O.ini_set(ini, {RATIO_KEYS[0]: "true" if ratio else "false", RATIO_KEYS[1]: f"{ratio or 1.5:.2f}"})
+    O.ini_set(ini, {RATIO_KEYS[0]: "true" if ratio else "auto", RATIO_KEYS[1]: f"{ratio:.2f}" if ratio else "auto"})
     rel = os.path.relpath(ini, g["install"])
     for f in g.get("files", []):
         if f["rel"] == rel:

@@ -252,6 +252,7 @@ class LogReader:
         self.swap_vals = []   # проріджені значення підкачки — медіана за сесію
         self.spikes = 0       # кадри >50 мс за сесію
         self.spikes_mem = 0   # …з них — коли гра вже сиділа в підкачці (>1 ГБ понад старт)
+        self.recent = []      # останні ~20 кадрів — чи це гра, а не завантаження
 
     def reset(self):
         self.__init__()
@@ -310,7 +311,9 @@ class LogReader:
                     self.swap_n = getattr(self, "swap_n", 0) + 1
                     if self.swap_n % 20 == 0 and len(self.swap_vals) < 5000:   # ~раз на 5 с
                         self.swap_vals.append(sw)
-                if 0 < fps < 20:                 # кадр >50 мс — ривок
+                self.recent = (getattr(self, "recent", []) + [fps])[-20:]
+                med = sorted(self.recent)[len(self.recent) // 2]
+                if 0 < fps < 20 and med >= 30:   # одиночний кадр >50 мс посеред гри — ривок
                     self.spikes += 1
                     if self.swap_min is not None and self.swap_peak - self.swap_min > 1.0 and \
                             "swap_used" in self.cols and float(parts[self.cols["swap_used"]]) - self.swap_min > 1.0:
@@ -464,6 +467,7 @@ class Plugin:
         self.loop = asyncio.get_event_loop()
         import concurrent.futures
         self.io = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="afps-io")
+        self._cleanup_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="afps-clean")
         self.qam_t = 0.0
         self.last_crash_t = int(time.time())
         self.last_rollback_t = int(time.time())
@@ -485,7 +489,7 @@ class Plugin:
         self._write_flags()
         # плагіни HelixSR / Decky LSFG-VK видалено — прибрати їхні залишки (у фоні, раз на старт)
         self.loop.call_later(10, lambda: None if getattr(self, "stopping", False)
-                             else self._run_io(self._cleanup_leftovers))
+                             else self._cleanup_pool.submit(self._cleanup_leftovers))
         decky.logger.info(f"AutoFPS started on {self.device['label']}")
         self.task = asyncio.get_event_loop().create_task(self._loop())
         self._hotplug_start()
@@ -495,6 +499,9 @@ class Plugin:
             self.task.cancel()
         self._hotplug_stop()
         self.stopping = True                    # фонові очікування (_wait_game_end) виходять
+        pool = getattr(self, "_cleanup_pool", None)
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
         io, self.io = getattr(self, "io", None), None
         if io is not None:
             io.shutdown(wait=True)              # спершу — усе з черги (порядок FIFO)
@@ -1253,25 +1260,25 @@ class Plugin:
                     self._forget_orig("boost")
         self._run_io(job)
 
+    def _boost_restore_job(self):
+        """У потоці io: турбо як було до A/B; запис забуваємо лише після успіху."""
+        st, self._boost_io = getattr(self, "_boost_io", None), None
+        if not st:
+            return
+        want, orig = st
+        out = (self.pw.tdp._run("get-cpu-boost-state") or "").split()
+        cur = out[-1] if out else None
+        if cur is None:
+            return
+        if cur != want or self.pw.tdp._run("set-cpu-boost-state", orig) is not None:
+            self._forget_orig("boost")
+
     def _boost_end(self):
         var = getattr(self, "boost_variant", None)
         if not var:
             return
         self.boost_variant = None
-        tdp = self.pw.tdp
-
-        def job():
-            st, self._boost_io = getattr(self, "_boost_io", None), None
-            if not st:
-                return
-            want, orig = st
-            out = (tdp._run("get-cpu-boost-state") or "").split()
-            cur = out[-1] if out else None
-            if cur is None:
-                return
-            if cur != want or tdp._run("set-cpu-boost-state", orig) is not None:
-                self._forget_orig("boost")
-        self._run_io(job)
+        self._run_io(self._boost_restore_job)
         win = getattr(self, "sess_win", [])
         if len(win) < 30:
             return
@@ -1433,6 +1440,9 @@ class Plugin:
                 self.tdp_state = "off"
                 decky.logger.warning("живлення: поточний профіль не прочитано — не керую (щоб повернути як було)")
                 return
+            o = _load_json(self.RESTORE_FILE, {}).get("boost")
+            if o and isinstance(snap, dict) and "boost" in snap:
+                snap["boost"] = o                # A/B турбо вже змінив його — «як було» = до A/B
             self.tdp_orig = snap
             self._remember_orig("power", self.tdp_orig)
         i = max(0, min(len(self.pw.levels) - 1, int(i)))
@@ -1490,6 +1500,9 @@ class Plugin:
             self.tdp_state = "off"           # гравець сам вибрав профіль у цій грі
             return
         want = self._tdp_wanted()
+        if want != "off" and getattr(self, "boost_variant", None):
+            self.boost_variant = None            # живлення (і турбо) тепер веде підбір — A/B турбо без оцінки
+            self._run_io(self._boost_restore_job)
         if want != "off":
             self.thermal_owned = False           # далі керує підбір живлення, не захист від перегріву
         elif getattr(self, "thermal_owned", False) and getattr(self, "hot", False):
@@ -2359,7 +2372,8 @@ class Plugin:
         m = self.sfg
         if m < 2:
             return native, 1
-        fit = [t for t in tiers if t <= native and t * m in tiers]
+        vrr_ok = self.device.get("vrr") and not self.device.get("tv")
+        fit = [t for t in tiers if t <= native and (t * m in tiers or (vrr_ok and t * m <= self.device["max_hz"]))]
         if not fit and self.device.get("tv") and not self.device.get("vrr"):
             # генерацію вимкнути не можемо (її вмикає MAKO) — найнижчий рівний рівень
             fit = [min([t for t in tiers if t * m in tiers] or [tiers[0]])]
@@ -2429,7 +2443,7 @@ class Plugin:
     def _start_probe(self, now, upgrade=False):
         self.phase, self.phase_t, self.samples = "probe", now, []
         self.probe_from = self.base if upgrade else 0
-        if not upgrade and self.tdp_state != "off" and self.pw.available:
+        if not upgrade and self.pw.available and (self.tdp_state != "off" or self._tdp_wanted() != "off"):
             self._tdp_set(len(self.pw.levels) - 1, "(замір без обмежень)")
             if self.tdp_orig is not None:
                 self.tdp_state, self.tdp_key = "max", None
@@ -2750,7 +2764,8 @@ class Plugin:
                     nxt = "застосую рівень з минулого разу після розігріву (~20 с)"
                 else:
                     nxt = "заміряю FPS після розігріву (~20–40 с)"
-                if self.settings.get("start_on_button", True) and self._mode() == "auto":
+                if self.settings.get("start_on_button", True) and self._mode() == "auto" \
+                        and not self.settings.get("stable_mode"):
                     nxt = "коли почнеш грати (не в меню), відкрий AutoFPS і натисни «▶ Почати підбір»"
                 if self.tuning:
                     nxt += ". Графіка міряється фоном, поки граєш (досить ~1 хв гри)"
@@ -2778,8 +2793,11 @@ class Plugin:
         # Кнопка потрібна лише там, де міряємо FPS гри: «Авто» або крок підбору графіки.
         # Фіксований ліміт / VRR без підбору графіки — ліміт і живлення одразу, без кнопки.
         no_measure = self._mode() != "auto"
-        if self.settings.get("start_on_button", True) and not self.user_started and not no_measure \
-                and not self.settings.get("stable_mode"):
+        gate = self.settings.get("start_on_button", True) and not self.user_started and not no_measure
+        if gate and self.settings.get("stable_mode"):
+            sv = self.games.get(self._level_key()) or {}
+            gate = not (sv.get("device") == self.device["id"] and not self.tuning)   # рівень відомий — без заміру
+        if gate:
             for _ in self.reader.read(self.game_started):
                 pass                      # вичитуємо лог, щоб не накопичувати кадри меню
             self.reader.hw = []
@@ -2803,14 +2821,14 @@ class Plugin:
                 self.mango_cap = True
                 self._apply()
             # підбір графіки без кнопки стояв би вічно — через 3 хв гри починаємо самі
-            if self.tuning and now - self.phase_t > 180:
+            if (self.tuning or self.settings.get("stable_mode")) and now - self.phase_t > 180:
                 self.user_started = True
                 self.phase, self.phase_t = "warmup", now - max(0.0, float(self.settings["warmup_s"]) - 5.0)
                 self._notify("AutoFPS: почав підбір графіки сам",
                              "Кнопку «▶ Почати підбір» не натиснуто 3 хв — міряю FPS для підбору графіки")
                 return
             self.message = ("Чекаю: коли почнеш грати, натисни «▶ Почати підбір» у меню AutoFPS"
-                            + (" (підбір графіки почнеться сам через 3 хв)" if self.tuning else ""))
+                            + (" (почну сам через 3 хв)" if self.tuning or self.settings.get("stable_mode") else ""))
             return
 
         for fps, gpu in self.reader.read(self.game_started):
@@ -3260,6 +3278,8 @@ class Plugin:
         if key == "stable_mode":
             self.limit_user = None
             self.applied_key = None
+            if getattr(self, "phase", None) == "waiting":
+                self.phase, self.phase_t = "warmup", time.time()
         if key in ("auto_tdp", "vrr_eco", "stable_mode") and getattr(self, "phase", None) in ("locked", "manual"):
             self._tdp_begin()                    # одразу, а не з наступного запуску
         if key in ("mode", "bat_mode", "ac_mode", "enabled"):
