@@ -664,6 +664,55 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
     }
   };
 
+  // одна кнопка: AutoFPS + MAKO (обидва лаунчери) + FSR 4 Lite
+  const [combo, setCombo] = useState<{ fsr: boolean; fsrOk: boolean; why: string } | null>(null);
+  useEffect(() => {
+    setCombo(null);
+    if (appid === null) return;
+    hlxStatus(appid)
+      .then((h) => setCombo({ fsr: !!h.game?.enabled, fsrOk: !!(h.game && (h.game.route || h.game.helixsr) && !h.game.anticheat), why: h.game?.why ?? "" }))
+      .catch(() => setCombo(null));
+  }, [appid]);
+  const makoOn = !!opts && /mako-(?:run|launch)/.test(opts);
+  const comboShown = appid !== null && !dlo && !running && !!combo && (!makoOn || (combo.fsrOk && !combo.fsr) || enabled === false);
+  const enableAll = async () => {
+    if (appid === null) return;
+    setBusy(true);
+    const done: string[] = [];
+    try {
+      // 1) параметри запуску: mako-run + autofps-launch (шлях mako-run — як у самого MAKO)
+      let launcher = "~/.local/bin/mako-run";
+      try {
+        const lo = await makoCall<{ launch_option?: string }>("get_launch_option");
+        const m = (lo?.launch_option ?? "").match(/^(\S*mako-run)\b/);
+        if (m) launcher = m[1];
+      } catch {
+        /* MAKO не відповів — стандартний шлях */
+      }
+      const cur = await readLaunchOptions(appid);
+      if (await writeOpts(appid, addWrapper(cur, launcher))) {
+        await setGameEnabled(appid, true);
+        await setSetting("fg_tool", "mako");
+        done.push("MAKO FG");
+      }
+      // 2) FSR 4 Lite
+      if (combo?.fsrOk && !combo.fsr) {
+        const r = await hlxEnable(appid);
+        if (r.ok) done.push(`FSR 4 Lite (${r.route === "direct" ? "у грі вибери AMD FSR" : "у грі вибери DLSS або FSR"})`);
+        else toaster.toast({ title: "AutoFPS · FSR 4", body: `Не вдалося: ${r.error}` });
+      }
+      toaster.toast({
+        title: "AutoFPS: увімкнено",
+        body: (done.length ? done.join(" + ") : "Нічого не змінено") +
+          (combo && !combo.fsrOk ? `. FSR 4 у цій грі недоступний: ${combo.why}` : "") + ". Діє з наступного запуску",
+      });
+    } finally {
+      setBusy(false);
+      reloadOpts();
+      if (appid !== null) hlxStatus(appid).then((h) => setCombo((c) => (c ? { ...c, fsr: !!h.game?.enabled } : c))).catch(() => null);
+    }
+  };
+
   // головна кнопка — те, що зараз найпотрібніше
   let action: { text: string; run: () => void } | null = null;
   if (appid !== null && !dlo && enabled === false) action = { text: "Увімкнути AutoFPS", run: () => toggleAutofps(true) };
@@ -747,7 +796,17 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       <Label>Батарея</Label>
       <BatteryRow st={st} eco={(s.auto_tdp ?? "off") !== "off"} />
 
-      {action && <BigButton onClick={action.run} disabled={busy}>{action.text}</BigButton>}
+      {comboShown && (
+        <BigButton onClick={enableAll} disabled={busy}>
+          {busy ? "Вмикаю…" : combo.fsrOk && !combo.fsr ? "⚡ FSR 4 + MAKO FG" : "⚡ Увімкнути з MAKO FG"}
+        </BigButton>
+      )}
+      {appid !== null && combo && (
+        <Note>
+          {[enabled ? "✓ AutoFPS" : "AutoFPS ✗", makoOn ? "✓ MAKO FG" : "MAKO ✗", combo.fsr ? "✓ FSR 4 Lite" : combo.fsrOk ? "FSR 4 ✗" : "FSR 4 недоступний"].join(" · ")}
+        </Note>
+      )}
+      {action && !(comboShown && enabled === false) && <BigButton onClick={action.run} disabled={busy}>{action.text}</BigButton>}
       <FooterNote text={footer} ok={!dlo} />
       {enabled && (
         <FButton
@@ -818,9 +877,10 @@ function FsrTab() {
         (g.route === "direct" ? "Замість FSR 3.1 гри. У грі вибери AMD FSR." : "Через OptiScaler HelixSR. У грі вибери DLSS (або FSR).") +
         (g.verdict ? (g.verdict.ok ? `\n✓ Працює: ${g.verdict.detail}` : `\n⚠ ${g.verdict.detail}`) : "\nПеревірка — після першої гри") +
         (g.error ? `\n⚠ ${g.error}` : "");
-    } else if (g.helixsr) {
-      title = "Уже встановлено через HelixSR";
-      desc = "Цю гру налаштував плагін HelixSR — AutoFPS її не чіпає. Прибери там, якщо хочеш керувати тут.";
+    } else if (g.helixsr && !g.anticheat) {
+      canEnable = true;
+      title = "Тут FSR від HelixSR";
+      desc = "AutoFPS поверне оригінальні файли гри й поставить свій HLX FSR 4 Lite (з оновленнями й відкатом).";
     } else if (g.anticheat || (!g.route && g.why)) {
       title = g.anticheat ? "Недоступно: античит" : "FSR 4 Lite недоступний";
       desc = g.why;
@@ -848,7 +908,7 @@ function FsrTab() {
           <div style={{ fontSize: "13px", fontWeight: 600 }}>{appid === null ? "Вибери гру" : title}</div>
           {appid !== null && <div style={{ ...C.dim, whiteSpace: "pre-line" }}>{desc}</div>}
         </div>
-        {appid !== null && g && (g.enabled || canEnable) && (
+        {appid !== null && g && (g.enabled || canEnable) && (g.route || g.helixsr) && (
           <PanelSectionRow>
             <ButtonItem layout="below" disabled={!!busy} onClick={g.enabled ? disable : enable}>
               {busy || (g.enabled ? "Вимкнути FSR 4 у цій грі" : g.ref && g.route === "direct" ? "⚡ Встановити FSR 4 Lite + REFramework" : "⚡ Увімкнути FSR 4 Lite")}

@@ -312,8 +312,9 @@ def assess(appid, install, name=""):
     res["engine"] = O.detect_engine(install)
     direct, inputs = [], False
     for r, low in _scan(install):
-        if "helixsr-install.json" in low:
-            res["helixsr"] = True
+        if "helixsr-install.json" in low or "helixsr.log" in low or (
+                DLL in low and AMD_COPY in low and MARK.lower() not in low and has_magic(os.path.join(r, low[DLL]))):
+            res["helixsr"] = True                # HelixSR (маркер, журнал або його HLX з оригіналом поруч)
         if DLL in low and "/engine/" not in (r.lower() + "/") and _ffx_api(os.path.join(r, low[DLL])):
             direct.append(r)
         if SCALER_INPUTS & set(low):
@@ -381,6 +382,120 @@ def _ref_cached(tag):
     return p if tag and os.path.isfile(p) else None
 
 
+HELIX_MARKS = ("helixsr-install.json", "helixsr.log")
+
+
+def _helix_dirs(install, depth=9):
+    """Теки гри, де щось лишив HelixSR (маркер, журнал, тека HelixSR/)."""
+    out = []
+    base = install.rstrip("/").count("/")
+    for r, dirs, files in os.walk(install):
+        if r.count("/") - base >= depth:
+            dirs[:] = []
+        low = {f.lower() for f in files} | {d.lower() for d in dirs}
+        if any(m in low for m in HELIX_MARKS) or "helixsr" in low:
+            out.append(r)
+        dirs[:] = [d for d in dirs if d.lower() not in ("helixsr",) and not d.lower().endswith("mod files")]
+    return out
+
+
+def _is_optiscaler(path):
+    try:
+        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            return m.find(b"OptiScaler") >= 0
+    except (OSError, ValueError):
+        return False
+
+
+def takeover_helixsr(install, log=print):
+    """Гру налаштовував HelixSR: повернути оригінальні файли гри й прибрати його файли, щоб далі
+    стояв наш HLX FSR 4 Lite. Повертає кількість змінених тек."""
+    n = 0
+    for d in _helix_dirs(install):
+        files = {f.lower(): f for f in os.listdir(d)}
+        ours = MARK.lower() in files            # тут уже наш HLX — чіпаємо лише файли HelixSR
+        # direct: на місці бібліотеки гри — HLX, оригінал AMD поруч як *.amd.dll
+        if not ours and DLL in files and AMD_COPY in files and has_magic(os.path.join(d, files[DLL])):
+            os.replace(os.path.join(d, files[AMD_COPY]), os.path.join(d, files[DLL]))
+            log(f"HelixSR -> AutoFPS: оригінальна {DLL} повернута ({d})")
+        # scaler: OptiScaler зі збірки HelixSR як dxgi/winmm/version
+        if not ours:
+            for proxy in ("dxgi.dll", "winmm.dll", "version.dll"):
+                if proxy in files and _is_optiscaler(os.path.join(d, files[proxy])):
+                    os.remove(os.path.join(d, files[proxy]))
+            if "optiscaler.ini" in files:
+                os.remove(os.path.join(d, files["optiscaler.ini"]))
+            if os.path.isdir(os.path.join(d, "OptiScaler")):
+                shutil.rmtree(os.path.join(d, "OptiScaler"), ignore_errors=True)
+        for name in ("helixsr-install.json", "helixsr.log"):
+            if name in files:
+                os.remove(os.path.join(d, files[name]))
+        if os.path.isdir(os.path.join(d, "HelixSR")):
+            shutil.rmtree(os.path.join(d, "HelixSR"), ignore_errors=True)
+        n += 1
+    if n:
+        log(f"HelixSR -> AutoFPS: прибрано з {n} тек")
+    return n
+
+
+def cleanup_leftovers(log=print):
+    """Плагіни HelixSR / Decky LSFG-VK видалено — прибрати їхні залишки (налаштування, пакети, шари).
+    Перед цим — забрати перевірений пакет HLX собі (він лежить у «… Mod Files»)."""
+    plugins = os.path.join(C.HOME, "homebrew", "plugins")
+    have = {n.lower() for n in os.listdir(plugins)} if os.path.isdir(plugins) else set()
+    removed = []
+
+    def rm(path):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, ignore_errors=True)
+            removed.append(path)
+        elif os.path.lexists(path):
+            try:
+                os.remove(path)
+                removed.append(path)
+            except OSError:
+                pass
+    if not any("helixsr" in n for n in have):
+        if not installed_version():
+            try:
+                download(log)                    # пакет HelixSR ще на диску — імпорт без 300 МБ
+            except Exception as e:  # noqa: BLE001
+                log(f"HLX: пакет не забрано ({e}) — залишки HelixSR поки не чіпаю")
+                return removed
+        hb = os.path.join(C.HOME, "homebrew")
+        for name in ("HelixSR-Decky", "HelixSR-Manager", "FSR4Injector"):
+            rm(os.path.join(hb, "settings", name))
+            rm(os.path.join(hb, "data", name))
+        rm(os.path.join(C.HOME, "HelixSR"))
+        rm(os.path.join(C.HOME, ".local", "share", "HelixSR"))
+        steam = os.path.join(C.HOME, ".local", "share", "Steam")
+        libs = [os.path.join(steam, "steamapps")]
+        vdf = C.read_text(os.path.join(steam, "steamapps", "libraryfolders.vdf")) or ""
+        libs += [os.path.join(p, "steamapps") for p in re.findall(r'"path"\s+"([^"]+)"', vdf)]
+        for lib in libs:
+            for mod in glob.glob(os.path.join(lib, "common", "* Mod Files")):
+                rm(os.path.join(mod, "HelixSR-Decky"))
+                try:
+                    os.rmdir(mod)                # тека порожня — прибрати й її
+                except OSError:
+                    pass
+                game = mod[:-len(" Mod Files")]
+                if os.path.isdir(game):
+                    takeover_helixsr(game, log)
+    if not any("lsfg" in n for n in have):
+        hb = os.path.join(C.HOME, "homebrew")
+        rm(os.path.join(hb, "settings", "decky-lsfg-vk"))
+        rm(os.path.join(hb, "data", "decky-lsfg-vk"))
+        rm(os.path.join(C.HOME, ".config", "lsfg-vk"))
+        for pat in (".local/share/vulkan/implicit_layer.d/VkLayer_LS*", ".local/share/vulkan/implicit_layer.d/*lsfg*",
+                    ".local/lib/liblsfg*", ".local/bin/lsfg*", "lsfg", ".lsfg"):
+            for f in glob.glob(os.path.join(C.HOME, pat)):
+                rm(f)
+    if removed:
+        log(f"прибрано залишки: {len(removed)} шт.")
+    return removed
+
+
 def install(appid, install_path, name="", log=print, offline=False):
     """offline=True — перед запуском гри: без завантажень (лише те, що вже є на диску)."""
     appid = str(appid)
@@ -394,10 +509,12 @@ def install(appid, install_path, name="", log=print, offline=False):
     if busy:
         raise RuntimeError(busy)
     a = assess(appid, install_path, name)
+    if a["helixsr"] and not a["anticheat"]:
+        # гру налаштовував HelixSR — повертаємо оригінали й ставимо наш FSR 4 Lite
+        takeover_helixsr(install_path, log)
+        a = assess(appid, install_path, name)
     if not a["route"]:
         raise RuntimeError(a["why"])
-    if a["helixsr"]:
-        raise RuntimeError("цю гру вже налаштував плагін HelixSR — прибери її там спершу")
     if O.load_game(appid).get("enabled"):
         O.uninstall(appid, log)                       # старий FSR 4 / OptiScaler AutoFPS — прибрати
     if prev.get("files"):
