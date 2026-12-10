@@ -352,6 +352,18 @@ def _drop_lines(path, pred):
         f.writelines(line for line in lines if not pred(line.strip()))
 
 
+_LMH = {"OFF": -1, "LOW": 0, "MEDIUM": 1, "HIGH": 2, "ULTRA": 3}
+
+
+def _level_num(x):
+    """Значення налаштування як число: «3», «-1» або LOW/MEDIUM/HIGH (Swarm) — інакше None."""
+    s = str(x).strip()
+    try:
+        return int(s)
+    except ValueError:
+        return _LMH.get(s.upper())
+
+
 def write_mismatch(wanted, current):
     """Чи не збереглась більшість записаних значень (дрібні розбіжності формату не рахуються)."""
     keys = [k for k in wanted if k in current]
@@ -1193,7 +1205,7 @@ class SwarmAdapter:
     engine = "swarm"
     lowres_supported = False
     ceiling_from_user = True            # підвищив графіку в меню гри — це нова стеля підбору
-    no_lock = True                      # гра переписує обидва файли на виході — «лише читання» зламає меню
+    no_lock = True                      # меню гра пише, коли гравець змінює графіку — «лише читання» зламає меню
 
     def __init__(self, install, compat, device):
         self.install, self.compat, self.device = install, compat, device
@@ -1249,8 +1261,19 @@ class SwarmAdapter:
                 out["cpu." + ref] = str(r["uid"]).upper()
         return out
 
+    def _ratio_locked(self):
+        """FSR 4 через OptiScaler з власною роздільністю рендеру (вкладка FSR 4 / порада) —
+        пресет рендеру гри тоді нічого не змінює."""
+        try:
+            import hlx as H
+            return bool(float(H.load_game(str(self.appid)).get("ratio") or 0))
+        except Exception:  # noqa: BLE001
+            return False
+
     def ladder(self, original, lowres=None):
         cur = {k: v for k, v in original.items()}
+        if self._ratio_locked():
+            cur.pop("render", None)
         steps = [dict(cur)]
         if getattr(self, "bound", None) == "cpu":
             nxt = dict(cur)
@@ -1296,8 +1319,6 @@ class SwarmAdapter:
 
     def write(self, cfg, values):
         import json
-        import re as _re
-        import ssf
         backup_once(cfg)
         data = self._load(cfg)
         video = data.setdefault("PlatformUserSettings", {}).setdefault("Video", {})
@@ -1310,30 +1331,8 @@ class SwarmAdapter:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(data, indent=3, ensure_ascii=False))
         os.replace(tmp, cfg)
-        # робочий файл: лише рядкові значення (числа гри з 17 знаками не переписуємо)
-        p = self._vq_path()
-        try:
-            with open(p, "rb") as f:
-                text = ssf.decode(f.read())
-        except (OSError, ValueError):
-            return                                      # нема / невідомий формат — гра візьме з меню
-        new = text
-        for k, v in values.items():
-            if k not in SWARM_KEYS:
-                continue
-            low = self._uid(k, v).lower()
-            for vk in SWARM_KEYS[k][2]:
-                new = _re.sub(r'("%s"\s*:\s*)"[^"]*"' % vk, lambda m: m.group(1) + '"' + low + '"', new)
-            if k == "ssr":
-                new = _re.sub(r'("UseSSR"\s*:\s*)(true|false)', lambda m: m.group(1) + ("false" if low == "off" else "true"), new)
-        if new != text:
-            backup_once(p)
-            blob = ssf.encode(new)
-            if ssf.decode(blob) != new:                  # самоперевірка перед записом
-                return
-            with open(p + ".autofps.tmp", "wb") as f:
-                f.write(blob)
-            os.replace(p + ".autofps.tmp", p)
+        # video_quality.cfg (SSF1) не пишемо: гра на старті сама перебудовує його з меню повністю
+        # (разом із залежними ShadowMapResolution, TexturesResolution…); лише читаємо для null
 
     def restore(self, cfg, original):
         self.write(cfg, original)
@@ -1655,7 +1654,8 @@ def run(appid, args, device=None, log=print):
         except Exception as e:  # noqa: BLE001
             log(f"opti ratio → {adapter.engine}: {e!r}")
         for k in ("history", "failed", "ok", "converged", "ineffective", "last", "original", "applied_values",
-                  "applied_level", "start_scaled", "summary", "ladder_sig", "bound", "bound_vote"):
+                  "applied_level", "start_scaled", "summary", "ladder_sig", "bound", "bound_vote",
+                  "cpu_tried", "decision_note", "user_level", "write_failures"):
             entry.pop(k, None)
     entry["engine"] = adapter.engine
     if entry.pop("reason", None):
@@ -1728,12 +1728,10 @@ def run(appid, args, device=None, log=print):
             # це нова стеля; підбір починається заново від неї (а не повертає стару низьку).
             raised = False
             for k, v in adapter.read(cfg).items():
-                try:
-                    if int(v) > int(entry["original"].get(k, -1)):
-                        entry["original"][k] = v
-                        raised = True
-                except ValueError:
-                    pass
+                a, b = _level_num(v), _level_num(entry["original"].get(k, "-1"))
+                if a is not None and b is not None and a > b:
+                    entry["original"][k] = v
+                    raised = True
             if raised:
                 for k in ("history", "failed", "ok", "converged", "ineffective", "last",
                           "start_scaled", "track", "native_result", "lowres_done"):

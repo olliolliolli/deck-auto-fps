@@ -69,7 +69,9 @@ class Swarm(unittest.TestCase):
         cpu = self.a.ladder(dict(orig, **{"cpu.swarmQualityRef": "HIGH"}))
         self.assertEqual(cpu[1]["cpu.swarmQualityRef"], "LOW")
 
-    def test_write_both_files(self):
+    def test_write_menu_only(self):
+        with open(self.vq, "rb") as f:
+            vq0 = f.read()
         vals = dict(self.a.read(self.menu), render="3", shadows="2", ssr="2")
         self.a.write(self.menu, vals)
         self.assertEqual(self.a.read(self.menu)["render"], "3")
@@ -78,13 +80,28 @@ class Swarm(unittest.TestCase):
         self.assertEqual(video["shadowsQualityRef"], {"json_version": 1, "uid": "HIGH"})
         self.assertIsNone(video["upscalingSharpnessRef"])                     # чуже не чіпаємо
         with open(self.vq, "rb") as f:
-            text = ssf.decode(f.read())
-        self.assertIn('"ShadowsQuality": "high"', text)
-        self.assertIn('"RenderResolutionPreset": "quality"', text)
-        self.assertIn('"UseSSR": true', text)
-        self.assertIn('"ShadowHideDistanceScale": 0.60000002384185791', text)   # числа гри — як були
+            self.assertEqual(f.read(), vq0)                                   # робочий файл перебудує гра
         self.assertTrue(os.path.isfile(self.menu + ".autofps.bak"))
-        self.assertTrue(os.path.isfile(self.vq + ".autofps.bak"))
+
+    def test_format_identical(self):
+        with open(self.menu, encoding="utf-8") as f:
+            raw = f.read()
+        self.a.write(self.menu, self.a.read(self.menu) | {})                  # ті самі значення
+        with open(self.menu, encoding="utf-8") as f:
+            self.assertEqual(json.loads(f.read()), json.loads(raw))
+
+    def test_hlx_ratio_freezes_render(self):
+        import hlx
+        orig = hlx.load_game
+        hlx.load_game = lambda a: {"ratio": 2.0}
+        try:
+            lad = self.a.ladder({"render": "4", "shadows": "2"})
+        finally:
+            hlx.load_game = orig
+        self.assertTrue(all("render" not in s for s in lad))
+
+    def test_level_num(self):
+        self.assertEqual([AT._level_num(x) for x in ("3", "-1", "LOW", "high", "x")], [3, -1, 0, 2, None])
 
     def test_restore_roundtrip(self):
         with open(self.vq, "rb") as f:
