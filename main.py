@@ -351,12 +351,48 @@ class LayeredSettings(dict):
         return {**dict(self), **(self.overlay if overlay is None else overlay)}
 
 
+# Перше встановлення (settings.json ще немає): набір, перевірений на Legion Go S у грі (12.2026).
+# Наявні налаштування не чіпаємо; одноразові міграції старих версій на чистій установці не потрібні.
+# Зі «Стабільним FPS» VRR стає рівним лімітом «Авто», а vrr_eco і boost_ab чекають: вони діють,
+# коли стабільний режим вимкнено (тоді — VRR від зарядки, тихіший профіль у VRR, турбо A/B).
+FIRST_RUN = {
+    "mode": "vrr",           # загальний режим — VRR
+    "bat_mode": "40",        # від батареї — рівні 40 FPS (з MAKO ×2 на екрані 80)
+    "ac_mode": "vrr",        # від зарядки — VRR (зі «Стабільним FPS» — рівний ліміт «Авто»)
+    "stable_mode": True,     # стабільний FPS і найтихіше живлення, що його тримає
+    "vrr_eco": True,         # VRR від батареї: тихіший профіль, поки є запас FPS
+    "boost_ab": True,        # турбо CPU: A/B для ігор з упором у GPU
+}
+FIRST_RUN_DONE = ("fg_external_migrated", "fps_fix_migrated", "ui_fps_migrated", "power_v2", "power_migrated",
+                  "ui_v3", "mako_only", "vrr_migrated")
+
+
+def first_run_settings(device):
+    out = dict(FIRST_RUN, **{k: True for k in FIRST_RUN_DONE})
+    if not (device or {}).get("vrr"):
+        out.update(mode="auto", ac_mode="auto")     # екран без VRR — «Авто» замість VRR
+    return out
+
+
 class Plugin:
     async def _main(self):
         os.makedirs(LOG_DIR, exist_ok=True)
         os.makedirs(PROFILES_DIR, exist_ok=True)
         self.device = detect_device()
-        self.settings = LayeredSettings({**DEFAULT_SETTINGS, **_load_json(SETTINGS_FILE, {})})
+        existed = os.path.exists(SETTINGS_FILE)
+        saved = _load_json(SETTINGS_FILE, None)
+        fresh = not isinstance(saved, dict) or not saved
+        if fresh and existed:
+            try:                                 # пошкоджений / порожній — копія для розбору
+                shutil.copyfile(SETTINGS_FILE, SETTINGS_FILE + ".bad")
+            except OSError:
+                pass
+        first = first_run_settings(self.device) if fresh else {}
+        self.settings = LayeredSettings({**DEFAULT_SETTINGS, **first, **(saved if not fresh else {})})
+        if fresh:
+            _save_json(SETTINGS_FILE, self.settings)
+            decky.logger.info(("налаштування пошкоджені (копія .bad) — " if existed else "перше встановлення: ")
+                              + f"перевірений набір {first}")
         try:   # «лише читання» вимкнено (загально чи для гри) — повернути запис заблокованим файлам
             tune = _load_json(TUNE_FILE, {})
             for k, e in tune.items():
