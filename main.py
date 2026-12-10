@@ -2827,7 +2827,6 @@ class Plugin:
             self.skip_since = getattr(self, "skip_since", 0) or now
             return now - self.skip_since >= 180
         self.skip_since = 0
-        self.thermal_owned = False
         if gpu is not None and gpu >= 80:
             self.perf_typical = med if not typical else 0.8 * typical + 0.2 * med
         return True
