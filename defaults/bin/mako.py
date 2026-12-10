@@ -99,6 +99,28 @@ def _profile(conf_text, power="handheld", appid=None):
     return {**{k: v for k, v in prof.items() if not isinstance(v, dict)}, **variant}
 
 
+def own_profile(appid):
+    """Чи має гра (ярлик) власний профіль MAKO і чи в ньому увімкнено FG. Без власного профілю
+    mako-run бере Default — у ньому генерація кадрів може бути вимкнена."""
+    meta = C.load_json(META, {})
+    profs = meta.get("profiles", meta) if isinstance(meta, dict) else {}
+    name = None
+    for n, m in (profs.items() if isinstance(profs, dict) else []):
+        if isinstance(m, dict) and str(m.get("steam_app_id") or "") == str(appid):
+            name = n
+            break
+    if not name:
+        return {"own": False, "fg": None, "name": None}
+    try:
+        import tomllib
+        data = tomllib.loads(C.read_text(CONF))
+    except Exception:  # noqa: BLE001
+        return {"own": True, "fg": None, "name": name}
+    p = next((x for x in data.get("profile", []) if x.get("name") == name), None) or {}
+    fg = not (p.get("frame_generation_enabled") is False or p.get("frame_generation_provisioned") is False)
+    return {"own": True, "fg": fg, "name": name}
+
+
 def profile(ac=False, appid=None):
     """Поля профілю MAKO для гри (для радника: performance_mode, flow_scale)."""
     return _profile(C.read_text(CONF), "docked" if ac else "handheld", appid)

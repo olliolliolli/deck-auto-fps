@@ -32,6 +32,7 @@ import hlx as H  # noqa: E402
 import mako as M  # noqa: E402
 import energy as EN  # noqa: E402
 import advisor as ADV  # noqa: E402
+import shortcuts as SC  # noqa: E402
 
 C.set_home(decky.DECKY_USER_HOME)
 HOME = C.HOME
@@ -265,7 +266,8 @@ class LogReader:
                      if f.endswith(".csv")]
         except OSError:
             return None
-        files = [f for f in files if os.path.getmtime(f) >= since - 5]
+        files = [f for f in files if os.path.getmtime(f) >= since - 5
+                 and not LAUNCHER_CSV.match(os.path.basename(f))]
         return max(files, key=os.path.getmtime) if files else None
 
     def read(self, since):
@@ -371,6 +373,10 @@ def first_run_settings(device):
     if not (device or {}).get("vrr"):
         out.update(mode="auto", ac_mode="auto")     # екран без VRR — «Авто» замість VRR
     return out
+
+
+# журнали MangoHud лаунчерів (Battle.net і його вбудований браузер): FPS вікна лаунчера — не гри
+LAUNCHER_CSV = re.compile(r"(battle\.net|agent|blizzard|steamwebhelper|cefsharp)", re.I)
 
 
 class Plugin:
@@ -2835,6 +2841,11 @@ class Plugin:
             self.sfg = their_multiplier() if cur.get("ext_fg") else 0     # множник MAKO
             decky.logger.info(f"game start: {json.dumps(cur)}")
             self.psi0 = self._psi_full_s()
+            warn = _load_json(os.path.join(CACHE_DIR, "launcher_warn.json"), None) or {}
+            if str(warn.get("appid")) == self.appid and int(warn.get("t", 0)) >= int(self.game_started) - 5:
+                self._notify("AutoFPS: Battle.net уже працював",
+                             "Battle.net запущено раніше без MAKO — генерація кадрів не потрапить у гру. "
+                             "Закрий Battle.net повністю (меню Battle.net → Вихід) і запусти ярлик знову")
             self._sched_begin(cur.get("mode", "full"))
             self._boost_begin(cur.get("mode", "full"))
             if self.sfg >= 2:
@@ -3514,7 +3525,7 @@ class Plugin:
         games, handheld = {}, {}
         if ext and on:
             size = C.tv_render_size(ext, self.settings.get("tv_max_height", 1080))
-            for a in set(self._installed_games()) | set(res):
+            for a in set(self._installed_games(shortcuts=False)) | set(res):
                 games[a] = C.dock_resolution(res[a], size[1]) if a in res else f"{size[0]}x{size[1]}"
             touched |= set(games)
             _save_json(touched_file, sorted(touched))
@@ -3587,8 +3598,8 @@ class Plugin:
                     pass
         return True
 
-    def _installed_games(self):
-        """{appid: {"name", "install"}} з appmanifest усіх бібліотек Steam."""
+    def _installed_games(self, shortcuts=True):
+        """{appid: {"name", "install"}} з appmanifest усіх бібліотек Steam (+ не-Steam ярлики)."""
         skip = re.compile(r"proton|steam linux runtime|steamworks common|steamvr", re.I)
         games = {}
         for lib in _steam_libraries():
@@ -3607,6 +3618,13 @@ class Plugin:
                     games[appid.group(1)] = {
                         "name": name.group(1),
                         "install": os.path.join(lib, "common", idir.group(1)) if idir else ""}
+        if shortcuts:
+            try:
+                for a, s in SC.shortcuts().items():
+                    games.setdefault(str(a), {"name": s["name"], "install": "", "shortcut": True,
+                                              "launcher": s["launcher"]})
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"ярлики не-Steam: {e!r}")
         return games
 
     async def list_games(self):
@@ -3619,7 +3637,8 @@ class Plugin:
             out.append({"appid": int(a), "name": g["name"],
                         "enabled": bool(info.get("enabled")),
                         "seen": int(info.get("seen", 0)),
-                        "opti": bool(opti.get("enabled"))})
+                        "opti": bool(opti.get("enabled")),
+                        "shortcut": bool(g.get("shortcut")), "launcher": g.get("launcher", "")})
         return sorted(out, key=lambda g: g["name"].lower())
 
     # ---------------- OptiScaler («DLSS» для AMD)
@@ -3770,6 +3789,12 @@ class Plugin:
                 st = H.status(a, inst, name)
                 if st["game"] is not None:
                     st["game"]["old_opti"] = bool(O.load_game(a).get("enabled"))
+                    if SC.is_shortcut(a) and not st["game"].get("enabled"):
+                        bn = (SC.get(a) or {}).get("launcher") == "battlenet"
+                        st["game"].update(route=None, why=(
+                            "Ігри Battle.net: FSR 4 Lite недоступний — WoW має лише FSR 1 (немає чого підмінити), "
+                            "а Blizzard забороняє сторонні DLL (Warden, бан). Генерація кадрів MAKO працює"
+                            if bn else "Не-Steam ярлик: FSR 4 Lite тут поки не підтримується. MAKO FG працює"))
                 return st
             return H.status()
         try:
@@ -4156,6 +4181,12 @@ class Plugin:
             return {"error": str(e)}
 
     # ---------------- MAKO (лише версії й оновлення; налаштування — через API самого MAKO)
+
+    async def mako_profile_check(self, appid):
+        try:
+            return M.own_profile(str(appid))
+        except Exception as e:  # noqa: BLE001
+            return {"own": False, "fg": None, "error": str(e)}
 
     async def mako_status(self, force=False):
         try:
