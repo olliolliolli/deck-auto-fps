@@ -175,6 +175,46 @@ def _check_sd_sleep():
     return None
 
 
+def _check_disk():
+    """Диск з іграми й кешем шейдерів майже повний — ламаються оновлення й кеш шейдерів."""
+    import subprocess
+    home = os.path.expanduser("~")
+    try:
+        st = os.statvfs(home)
+    except (OSError, AttributeError):          # AttributeError — не Linux (тести на ПК)
+        return None
+    used = 1 - st.f_bavail / max(1, st.f_blocks)
+    if used < 0.9:
+        return None
+    free_gb = st.f_bavail * st.f_frsize / 2**30
+    parts = []
+    for label, rel in (("кеш шейдерів", ".local/share/Steam/steamapps/shadercache"),
+                       ("AutoFPS", ".local/share/autofps")):
+        try:
+            out = subprocess.run(["du", "-sm", os.path.join(home, rel)], capture_output=True, text=True,
+                                 timeout=8).stdout.split()
+            if out:
+                parts.append(f"{label} {int(out[0]) / 1024:.1f} ГБ")
+        except Exception:  # noqa: BLE001
+            pass
+    return _item("disk", "warn", f"Диск заповнений на {used * 100:.0f}% (вільно {free_gb:.0f} ГБ)",
+                 "Мало місця для оновлень і кешу шейдерів. " + (", ".join(parts) + ". " if parts else "") +
+                 "Перенеси велику гру на SD: Steam → Налаштування → Сховище")
+
+
+def _check_unused():
+    """Гра Lossless Scaling — лише для Lossless (його прибрано): місце можна звільнити."""
+    import glob as _g
+    if _g.glob(os.path.expanduser("~/homebrew/plugins/*lsfg*")) or \
+            _g.glob(os.path.expanduser("~/.local/share/vulkan/implicit_layer.d/*lsfg*")):
+        return None                              # Decky LSFG-VK знову стоїть — йому гра потрібна
+    for acf in _g.glob(os.path.expanduser("~/.local/share/Steam/steamapps/appmanifest_993090.acf")) + \
+            _g.glob("/run/media/*/*/steamapps/appmanifest_993090.acf"):
+        return _item("unused", "warn", "Lossless Scaling більше не потрібна",
+                     "Генерацію кадрів тепер робить MAKO. Гру Lossless Scaling можна видалити в Steam")
+    return None
+
+
 def _check_charger():
     """Скільки дає зарядний блок: у батарею (power_now при заряді) + система (APU з hwmon + ~4 Вт).
     UCSI на Legion Go S не звітує потужність блока (0 В / 0 А) — рахуємо самі."""
@@ -214,6 +254,10 @@ def check(appid=None):
     ch = _check_charger()
     if ch:
         items.append(ch)
+    for fn in (_check_disk, _check_unused):
+        it = fn()
+        if it:
+            items.append(it)
     lg = _check_log()
     if lg:
         items.append(lg)

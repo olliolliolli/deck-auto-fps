@@ -39,6 +39,8 @@ type Settings = {
   autotune: boolean;
   lavd_ab?: boolean;
   no_deck_mode?: boolean;
+  stable_mode?: boolean;
+  boost_ab?: boolean;
   vrr_eco?: boolean;
   dock_auto?: boolean;
   dock_audio?: boolean;
@@ -107,6 +109,7 @@ type HlxGame = {
   capcom: boolean;
   busy?: string;
   old_opti?: boolean;
+  ratio?: number;
   verdict: { ok: boolean; detail: string } | null;
 };
 type HlxStatus = { installed: string | null; latest: string | null; update: boolean; verified?: boolean; check_error: string; game: HlxGame | null };
@@ -140,6 +143,7 @@ const hlxStatus = callable<[appid?: number | null], HlxStatus>("hlx_status");
 const hlxEnable = callable<[appid: number], { ok: boolean; error?: string; route?: string; ref?: boolean; version?: string }>("hlx_enable");
 const hlxDisable = callable<[appid: number], { ok: boolean; error?: string }>("hlx_disable");
 const hlxUpdate = callable<[], { ok: boolean; error?: string; version?: string }>("hlx_update");
+const hlxSetRatio = callable<[appid: number, ratio: number], { ok: boolean; error?: string; ratio?: number }>("hlx_set_ratio");
 const optiDisable = callable<[appid: number], { ok: boolean; error?: string }>("opti_disable");
 const makoStatus = callable<[force?: boolean], MakoInfo>("mako_status");
 const audioState = callable<[appid?: number | null], { latency: number; known: boolean; speakers_awake: boolean }>("audio_state");
@@ -697,13 +701,15 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         toaster.toast({ title: "AutoFPS", body: "MAKO не встановлено — вмикаю лише AutoFPS і FSR 4" });
       }
       const cur = await readLaunchOptions(appid);
-      if (await writeOpts(appid, addWrapper(cur, launcher))) {
-        await setGameEnabled(appid, true);
-        if (launcher) {
-          await setSetting("fg_tool", "mako");
-          done.push("MAKO FG");
-        } else done.push("AutoFPS");
+      if (!(await writeOpts(appid, addWrapper(cur, launcher)))) {
+        toaster.toast({ title: "AutoFPS", body: "Steam не зберіг параметри запуску — нічого не змінено, спробуй ще раз" });
+        return;
       }
+      await setGameEnabled(appid, true);
+      if (launcher) {
+        await setSetting("fg_tool", "mako");
+        done.push("MAKO FG");
+      } else done.push("AutoFPS");
       // 2) FSR 4 Lite
       if (combo?.fsrOk && !combo.fsr) {
         const r = await hlxEnable(appid);
@@ -757,6 +763,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       <ProfileCard st={st} />
 
       <Label>Ліміт FPS {ac ? "· від зарядки" : "· від батареї"}</Label>
+      {s.stable_mode && mode === "vrr" && <Note>Стабільний режим: замість VRR — рівний ліміт «Авто» й економне живлення</Note>}
       <Pills
         options={[...fpsPills, { id: "custom", label: fpsPills.some((p) => p.id === mode) ? "…" : mode }]}
         value={fpsPills.some((p) => p.id === mode) ? mode : "custom"}
@@ -928,6 +935,21 @@ function FsrTab() {
             <ButtonItem layout="below" disabled={!!busy} onClick={g.enabled ? disable : enable}>
               {busy || (g.enabled ? "Вимкнути FSR 4 у цій грі" : g.ref && g.route === "direct" ? "⚡ Встановити FSR 4 Lite + REFramework" : "⚡ Увімкнути FSR 4 Lite")}
             </ButtonItem>
+          </PanelSectionRow>
+        )}
+        {appid !== null && g && g.enabled && g.route === "scaler" && (
+          <PanelSectionRow>
+            <ToggleField
+              label="Більше FPS: рендер 50 %"
+              description="Гра рендерить удвічі менше пікселів, FSR 4 Lite добудовує до повної роздільності. Для ігор, де графіка вже на мінімумі. Діє з наступного запуску"
+              checked={(g.ratio ?? 0) > 0}
+              disabled={!!busy}
+              onChange={async (v: boolean) => {
+                const r = await hlxSetRatio(appid, v ? 2.0 : 0);
+                toaster.toast({ title: "AutoFPS", body: r.ok ? (v ? "Рендер 50 % — з наступного запуску" : "Рендер як вибрала гра") : `Не вдалося: ${r.error}` });
+                load();
+              }}
+            />
           </PanelSectionRow>
         )}
         {appid !== null && g && !g.enabled && g.old_opti && !canEnable && (
@@ -1352,6 +1374,22 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             checked={(s.auto_tdp ?? "off") !== "off"}
             disabled={!st.power?.tdp_available}
             onChange={(v: boolean) => update("auto_tdp", v ? "battery" : "off")}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Стабільний FPS і економія"
+            description="Замість VRR без ліміту — рівний ліміт, який гра тримає, і найтихіший профіль живлення (з турбо чи без), на якому він тримається — від батареї й від зарядки. Менше Вт і нагріву, рівні кадри. З MAKO на екрані ×2"
+            checked={!!s.stable_mode}
+            onChange={(v: boolean) => update("stable_mode", v)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Турбо CPU: авто (експеримент)"
+            description="У іграх, що впираються у відеокарту, порівнює сесії з турбо й без і лишає краще: без турбо відеокарті дістається більше з 23 Вт — холодніше, частота GPU рівніша"
+            checked={!!s.boost_ab}
+            onChange={(v: boolean) => update("boost_ab", v)}
           />
         </PanelSectionRow>
         <PanelSectionRow>
