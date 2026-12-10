@@ -474,6 +474,8 @@ class Plugin:
             self.applied_vrr = cur.get("GAMESCOPE_VRR_ENABLED")
             self._restore_display()
         self._write_flags()
+        # плагіни HelixSR / Decky LSFG-VK видалено — прибрати їхні залишки (у фоні, раз на старт)
+        self.loop.run_in_executor(None, self._cleanup_leftovers)
         decky.logger.info(f"AutoFPS started on {self.device['label']}")
         self.task = asyncio.get_event_loop().create_task(self._loop())
         self._hotplug_start()
@@ -834,6 +836,15 @@ class Plugin:
             refresh = best_refresh(self.device, self.device["max_hz"] if self.phase == "probe" else out)
             self._write_display(limit, refresh, None)
         self.last_apply = time.time()
+
+    def _cleanup_leftovers(self):
+        try:
+            gone = H.cleanup_leftovers(decky.logger.info, game_running=self.appid is not None)
+            if gone:
+                self._notify("AutoFPS: прибрано залишки",
+                             f"Після видалених плагінів HelixSR / Lossless прибрано {len(gone)} тек і файлів")
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"прибирання залишків: {e!r}")
 
     def _write_flags(self):
         """Прапорці для обгортки запуску (bash не читає JSON): ~/.config/autofps/no_deck_mode."""

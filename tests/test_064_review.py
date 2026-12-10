@@ -151,10 +151,13 @@ class HlxReview(HlxBase):
             self.assertEqual(f.read(), FFX)
         self.assertFalse(os.path.exists(os.path.join(g, hlx.AMD_COPY)))
 
-    def test_helixsr_game_refused(self):
+    def test_helixsr_game_taken_over(self):
+        # 0.71 (вимога користувача): гру після HelixSR AutoFPS перехоплює — свій FSR 4 Lite замість його
         g = self.game({"game.exe": b"MZ", hlx.DLL: FFX, "helixsr-install.json": b"{}"})
-        with self.assertRaises(RuntimeError):
-            hlx.install("6", g)
+        hlx.install("6", g)
+        self.assertTrue(hlx.has_magic(os.path.join(g, hlx.DLL)))
+        self.assertFalse(os.path.exists(os.path.join(g, "helixsr-install.json")))
+        hlx.remove("6")
         with open(os.path.join(g, hlx.DLL), "rb") as f:
             self.assertEqual(f.read(), FFX)
 
