@@ -39,6 +39,7 @@ type Settings = {
   autotune: boolean;
   lavd_ab?: boolean;
   no_deck_mode?: boolean;
+  fg_low_latency?: boolean;
   stable_mode?: boolean;
   boost_ab?: boolean;
   vrr_eco?: boolean;
@@ -84,8 +85,34 @@ type Status = {
   };
   graphics_target?: number;
   battery?: { watts: number; wh: number; discharging: boolean; minutes: number | null; charge_w?: number } | null;
+  energy?: Energy | null;
   render?: string;
 };
+
+type Energy = {
+  sys?: number | null;
+  soc?: number | null;
+  gfx?: number | null;
+  cpu?: number | null;
+  misc?: number | null;
+  rest?: number | null;
+  br?: number | null;
+  throttle?: "power" | "hot" | null;
+  mako?: number | null;
+  prof?: string;
+};
+type AdviceItem = {
+  id: string;
+  title: string;
+  body: string;
+  gain_w?: number | null;
+  gain_min?: number | null;
+  action?: { kind: string; label?: string } | null;
+};
+type AdviceResp = { appid: string; items: AdviceItem[]; last?: (Energy & { fps?: number; dur?: number; t?: number }) | null; eco?: string | null };
+const getAdvice = callable<[appid?: number | null], AdviceResp>("advice");
+const adviceApply = callable<[appid: number, id: string], { ok: boolean; message: string }>("advice_apply");
+const adviceDismiss = callable<[appid: number, id: string, days: number | null], boolean>("advice_dismiss");
 
 type Game = { appid: number; name: string; enabled: boolean; seen: number; opti: boolean };
 type HealthItem = { id: string; level: "ok" | "warn" | "error"; title: string; detail: string; fix: string | null };
@@ -146,7 +173,8 @@ const hlxUpdate = callable<[], { ok: boolean; error?: string; version?: string }
 const hlxSetRatio = callable<[appid: number, ratio: number], { ok: boolean; error?: string; ratio?: number }>("hlx_set_ratio");
 const optiDisable = callable<[appid: number], { ok: boolean; error?: string }>("opti_disable");
 const makoStatus = callable<[force?: boolean], MakoInfo>("mako_status");
-const audioState = callable<[appid?: number | null], { latency: number; known: boolean; speakers_awake: boolean }>("audio_state");
+const audioState = callable<[appid?: number | null], { latency: number; known: boolean; speakers_awake: boolean; boost?: number; boost_choices?: number[] }>("audio_state");
+const setSpeakerBoost = callable<[db: number], { ok: boolean; boost: number; error?: string }>("set_speaker_boost");
 const setAudioLatency = callable<[appid: number, ms: number], { ok: boolean; error?: string }>("set_audio_latency");
 const setSpeakersAwake = callable<[on: boolean], { ok: boolean; on?: boolean; error?: string }>("set_speakers_awake");
 const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audio");
@@ -294,6 +322,134 @@ function GameCard({ appid, running, enabled }: { appid: number | null; running: 
         </div>
       </div>
     </div>
+  );
+}
+
+function AdviceCard({ appid, running }: { appid: number | null; running: boolean }) {
+  const [adv, setAdv] = useState<AdviceResp | null>(null);
+  const [busy, setBusy] = useState(false);
+  const seq = useRef(0);
+  const load = () => {
+    const n = ++seq.current;
+    if (appid === null) return setAdv(null);
+    getAdvice(appid)
+      .then((r) => n === seq.current && setAdv(r))
+      .catch(() => n === seq.current && setAdv(null));
+  };
+  useEffect(load, [appid, running]);
+  const it = adv?.items?.[0];
+  if (!it || appid === null) return null;
+  const act = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await fn();
+    } finally {
+      setBusy(false);
+      load();
+    }
+  };
+  return (
+    <div style={{ ...C.card, marginTop: "10px", borderLeft: `3px solid ${C.ok}` }}>
+      <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+        <FaLeaf color={C.ok} size={14} />
+        <div style={{ fontSize: "13px", fontWeight: 800 }}>Порада: {it.title}</div>
+      </div>
+      <div style={{ ...C.dim, marginTop: "4px" }}>{it.body}</div>
+      <Focusable style={{ display: "flex", gap: "6px", marginTop: "8px" }} flow-children="horizontal">
+        {it.action && (
+          <FButton
+            disabled={busy}
+            style={{ flex: 2, minWidth: 0, padding: "6px 0", borderRadius: "10px", fontSize: "13px", fontWeight: 700, background: C.ok, color: "#06210d" }}
+            onClick={() =>
+              act(async () => {
+                const r = await adviceApply(appid, it.id);
+                toaster.toast({ title: "AutoFPS", body: r.message });
+              })
+            }
+          >
+            {it.action.label ?? "Застосувати"}
+          </FButton>
+        )}
+        <FButton
+          disabled={busy}
+          style={{ flex: 1, minWidth: 0, padding: "6px 0", borderRadius: "10px", fontSize: "12px", background: C.pill }}
+          onClick={() => act(() => adviceDismiss(appid, it.id, 7))}
+        >
+          Не зараз
+        </FButton>
+        <FButton
+          disabled={busy}
+          style={{ flex: 1, minWidth: 0, padding: "6px 0", borderRadius: "10px", fontSize: "12px", background: C.pill }}
+          onClick={() => act(() => adviceDismiss(appid, it.id, null))}
+        >
+          Не показувати
+        </FButton>
+      </Focusable>
+    </div>
+  );
+}
+
+function EnergySection({ st }: { st: Status }) {
+  const appid = useSelected();
+  const [adv, setAdv] = useState<AdviceResp | null>(null);
+  useEffect(() => {
+    let alive = true;
+    if (appid === null) setAdv(null);
+    else
+      getAdvice(appid)
+        .then((r) => alive && setAdv(r))
+        .catch(() => alive && setAdv(null));
+    return () => {
+      alive = false;
+    };
+  }, [appid, !!st.appid]);
+  const live = st.energy;
+  const e: (Energy & { fps?: number }) | null | undefined = live?.soc != null ? live : adv?.last;
+  if (!e || e.soc == null) {
+    return (
+      <PanelSection title="Енергія">
+        <Note>Розклад споживання з'явиться після гри від батареї (≥5 хв): APU, графіка, процесор, екран і решта, частка MAKO</Note>
+      </PanelSection>
+    );
+  }
+  const total = e.sys ?? null;
+  const parts = [
+    { k: "Графіка", v: e.gfx != null && e.cpu != null && e.misc != null ? Math.max(0, (e.soc ?? 0) - (e.cpu ?? 0) - (e.misc ?? 0)) : null, c: "#1a9fff" },
+    { k: "Процесор", v: e.cpu, c: "#ffb547" },
+    { k: "SoC", v: e.misc, c: "#b48cff" },
+    { k: "Екран і решта", v: e.rest, c: "#4cd964" },
+  ].filter((p) => p.v != null && (p.v as number) > 0.05) as { k: string; v: number; c: string }[];
+  const sum = parts.reduce((a, p) => a + p.v, 0) || 1;
+  return (
+    <PanelSection title={live?.soc != null ? "Енергія · зараз" : "Енергія · остання гра"}>
+      <div style={C.card}>
+        <div style={{ display: "flex", justifyContent: "space-between", fontSize: "13px" }}>
+          <span>{total != null ? `Система ${total.toFixed(1)} Вт` : "Від зарядки — лише APU"}</span>
+          <span style={C.dim}>APU {e.soc?.toFixed(1)} Вт</span>
+        </div>
+        <div style={{ display: "flex", height: "8px", borderRadius: "4px", overflow: "hidden", margin: "6px 0" }}>
+          {parts.map((p) => (
+            <div key={p.k} style={{ width: `${(p.v / sum) * 100}%`, background: p.c }} />
+          ))}
+        </div>
+        {parts.map((p) => (
+          <div key={p.k} style={{ display: "flex", justifyContent: "space-between", ...C.dim }}>
+            <span style={{ color: p.c }}>■ {p.k}</span>
+            <span>{p.v.toFixed(1)} Вт</span>
+          </div>
+        ))}
+        {e.mako != null && <div style={C.dim}>MAKO: ≈{Math.round(e.mako * 100)} % роботи GPU</div>}
+        {e.br != null && <div style={C.dim}>Яскравість {Math.round(e.br)} %</div>}
+        {live?.throttle === "power" && <div style={{ ...C.dim, color: C.warn }}>APU упирається в ліміт потужності профілю</div>}
+        {live?.throttle === "hot" && <div style={{ ...C.dim, color: "#ff6b6b" }}>APU обмежує частоти через температуру</div>}
+      </div>
+      {(adv?.items ?? []).slice(1).map((it) => (
+        <div key={it.id} style={{ ...C.dim, padding: "6px 0 0" }}>
+          • <b style={{ color: "#dfe6ef" }}>{it.title}</b> — {it.body}
+        </div>
+      ))}
+      <Note>Порада щодо економії — у вкладці «Гра» після гри. Сам ліміт FPS вати майже не знижує: частоту тримає профіль живлення</Note>
+    </PanelSection>
   );
 }
 
@@ -768,6 +924,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       <GameCard appid={appid} running={!!running} enabled={enabled} />
       {!running && <GamePicker />}
       <ProfileCard st={st} />
+      <AdviceCard appid={appid} running={!!running} />
 
       <Label>Ліміт FPS {ac ? "· від зарядки" : "· від батареї"}</Label>
       {s.stable_mode && mode === "vrr" && <Note>Стабільний режим: замість VRR — рівний ліміт «Авто» й економне живлення</Note>}
@@ -1007,7 +1164,7 @@ const FG_MODES = [
   { data: "extra-performance", label: "Макс. продуктивність" },
 ];
 
-function MakoTab() {
+function MakoTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
   const appid = useSelected();
   const [info, setInfo] = useState<MakoInfo | null>(null);
   const [inst, setInst] = useState<MakoInstall | null>(null);
@@ -1215,9 +1372,28 @@ function MakoTab() {
           <PanelSectionRow>
             <ToggleField label="Оверлей MAKO" checked={!!cfg.overlay} onChange={(v: boolean) => set({ overlay: v })} />
           </PanelSectionRow>
+          <Label>Затримка</Label>
+          <PanelSectionRow>
+            <ToggleField
+              label="Менша затримка (черга 1 кадр)"
+              description="SteamOS тримає для DX12-ігор чергу з 3 кадрів, а генерація додає ще пів кадру. Черга 1 — мінус ~25–50 мс без зміни генерації; у грі на межі GPU FPS може трохи знизитись (AutoFPS перевиміряє). Діє з наступного запуску гри"
+              checked={st.settings.fg_low_latency ?? true}
+              onChange={(v: boolean) => update("fg_low_latency", v)}
+            />
+          </PanelSectionRow>
+          <div style={{ ...C.dim, margin: "4px 0" }}>VRR у грах з MAKO</div>
+          <Pills
+            options={[
+              { id: "follow-steam", label: "Як у Steam" },
+              { id: "on", label: "Увімк." },
+              { id: "off", label: "Вимк." },
+            ]}
+            value={String(cfg.gamescope_vrr_mode ?? "follow-steam")}
+            onPick={(v) => set({ gamescope_vrr_mode: v })}
+          />
           <Note>
-            У іграх з MAKO AutoFPS не чіпає VRR і частоту екрана — VRR іде за перемикачем Steam (MAKO «follow-steam»), а AutoFPS
-            лише тримає ліміт справжніх кадрів гри (тому «base FPS cap» у MAKO лиши 0). Без MAKO усім керує AutoFPS.
+            VRR: кожен кадр показується одразу, без очікування 120 Гц — рівніше і ще мінус ~4–8 мс. Якщо VRR у Steam вимкнений, «Увімк.»
+            вмикає його лише в іграх з MAKO. AutoFPS тримає ліміт справжніх кадрів гри (тому «base FPS cap» у MAKO лиши 0).
           </Note>
         </PanelSection>
       )}
@@ -1313,12 +1489,45 @@ function HealthPanel({ appid }: { appid: string | null }) {
 
 function SoundSection() {
   const [awake, setAwake] = useState<boolean | null>(null);
+  const [boost, setBoost] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    audioState(null).then((r) => setAwake(r.speakers_awake)).catch(() => setAwake(null));
+    audioState(null)
+      .then((r) => {
+        setAwake(r.speakers_awake);
+        setBoost(r.boost ?? 0);
+      })
+      .catch(() => setAwake(null));
   }, []);
   return (
     <PanelSection title="Звук">
+      {boost !== null && (
+        <>
+          <Label>Гучніші динаміки</Label>
+          <Pills
+            options={[0, 6, 9, 12].map((d) => ({ id: String(d), label: d ? `+${d} дБ` : "Вимк." }))}
+            value={String(boost)}
+            onPick={async (id) => {
+              if (busy) return;
+              setBusy(true);
+              try {
+                const r = await setSpeakerBoost(Number(id));
+                setBoost(r.boost);
+                toaster.toast({ title: "AutoFPS", body: r.ok ? (r.boost ? `Динаміки +${r.boost} дБ` : "Підсилення вимкнено") : `Не вдалося: ${r.error}` });
+              } catch (e) {
+                toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e)}` });
+              } finally {
+                setBusy(false);
+              }
+            }}
+          />
+          <Note>
+            Лише вбудовані динаміки: підсилення з м'яким обмежувачем (без хрипу на вибухах) і зрізом басу, якого динаміки не відтворюють.
+            Звук чутно й на низьких кроках повзунка. Навушники, HDMI, Bluetooth — без змін. Почни з +6; +12 — найгучніше, але
+            динаміки працюють на межі (можливе спотворення й нагрів на повній гучності)
+          </Note>
+        </>
+      )}
       {awake !== null && (
         <PanelSectionRow>
           <ToggleField
@@ -1555,6 +1764,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           </PanelSectionRow>
         )}
       </PanelSection>
+      <EnergySection st={st} />
       <UpdatesSection />
       <SoundSection />
       {st.events.length > 0 && (
@@ -1648,7 +1858,7 @@ function Content() {
       </PanelSection>
       {tab === "game" && <GameTab st={st} update={update} />}
       {tab === "fsr" && <FsrTab />}
-      {tab === "mako" && <MakoTab />}
+      {tab === "mako" && <MakoTab st={st} update={update} />}
       {tab === "more" && <MoreTab st={st} update={update} />}
     </>
   );

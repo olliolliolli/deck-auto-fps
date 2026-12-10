@@ -96,6 +96,162 @@ def set_speakers_awake(on):
     return speakers_awake()
 
 
+# ---------------- Гучніші динаміки (Legion Go S, ALC257)
+# Кодек не має підсилення понад 0 дБ, а повзунок Steam — кубічна крива (20 % ≈ −42 дБ): 2-ватні
+# динаміки на тлі вентилятора «зникають» задовго до 0. Розумний фільтр PipeWire стоїть лише перед
+# вбудованими динаміками: зріз <150 Гц (динаміки їх не відтворюють, лише хриплять) + CAPS CompressX2
+# з підсиленням і м'якою межею. Навушники / HDMI / BT — напряму, повзунок Steam керує як і раніше.
+BOOST_NAME = "60-autofps-speaker-boost.conf"
+BOOST_CHOICES = [0, 6, 9, 12]
+BOOST_NODE = "autofps-speaker-boost"
+CODEC = "HDA:10ec0257"
+CAPS = "/usr/lib/ladspa/caps.so"
+BOOST_TPL = """# AutoFPS: гучніші вбудовані динаміки (+{db} дБ). Прибрати — у меню AutoFPS (Ще → Звук).
+context.modules = [
+  {{ name = libpipewire-module-filter-chain
+    flags = [ nofail ]
+    args = {{
+      node.description = "Speaker Boost (AutoFPS)"
+      media.name       = "Speaker Boost (AutoFPS)"
+      audio.channels = 2
+      audio.position = [ FL FR ]
+      filter.graph = {{
+        nodes = [
+          {{ type = builtin name = hpL label = bq_highpass control = {{ "Freq" = 150.0 "Q" = 0.707 }} }}
+          {{ type = builtin name = hpR label = bq_highpass control = {{ "Freq" = 150.0 "Q" = 0.707 }} }}
+          {{ type = ladspa name = comp plugin = {caps} label = CompressX2
+            control = {{ "measure" = 0 "mode" = 1 "threshold" = 0.3 "strength" = 0.6
+                        "attack" = 0.1 "release" = 0.3 "gain (dB)" = {db}.0 }} }}
+        ]
+        links = [
+          {{ output = "hpL:Out" input = "comp:in.l" }}
+          {{ output = "hpR:Out" input = "comp:in.r" }}
+        ]
+        inputs  = [ "hpL:In" "hpR:In" ]
+        outputs = [ "comp:out.l" "comp:out.r" ]
+      }}
+      capture.props = {{
+        node.name = "{node}"
+        media.class = Audio/Sink
+        filter.smart = true
+        filter.smart.name = "{node}"
+        filter.smart.target = {{ node.name = "{sink}" }}
+      }}
+      playback.props = {{
+        node.name = "{node}-out"
+        node.passive = true
+        node.dont-move = true
+      }}
+    }}
+  }}
+]
+"""
+
+
+def boost_path():
+    return os.path.join(C.HOME, ".config", "pipewire", "filter-chain.conf.d", BOOST_NAME)
+
+
+def _pactl_json(*args):
+    import json
+    r = subprocess.run(["pactl", "-f", "json", *args], env=_env(), capture_output=True, text=True, timeout=5)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "").strip()[:200] or "pactl не спрацював")
+    return json.loads(r.stdout or "[]")
+
+
+def speaker_sink(sinks):
+    """Вбудовані динаміки (ALC257, профіль Speaker): назва вузла або None."""
+    for s in sinks or []:
+        pr = s.get("properties") or {}
+        name = s.get("name") or pr.get("node.name") or ""
+        if str(pr.get("alsa.components", "")).startswith(CODEC) and "speaker" in name.lower():
+            return name
+    return None
+
+
+def boost_config(sink, db):
+    return BOOST_TPL.format(db=int(db), caps=CAPS, node=BOOST_NODE, sink=sink)
+
+
+def boost_db():
+    """Поточне підсилення (дБ), 0 — вимкнено."""
+    import re
+    try:
+        with open(boost_path(), encoding="utf-8") as f:
+            m = re.search(r'"gain \(dB\)" = (\d+)', f.read())
+        return int(m.group(1)) if m else 0
+    except OSError:
+        return 0
+
+
+def _foreign_filters():
+    """Свій фільтр динаміків від SteamOS (профіль pipewire-hwconfig) — тоді не накладаємо другий."""
+    d = "/run/pipewire/filter-chain.conf.d"
+    try:
+        return [n for n in os.listdir(d) if n.endswith(".conf")]
+    except OSError:
+        return []
+
+
+def _boost_live():
+    r = subprocess.run(["pactl", "list", "short", "sinks"], env=_env(), capture_output=True, text=True, timeout=5)
+    return BOOST_NODE in (r.stdout or "")
+
+
+def set_speaker_boost(db, sleep=None, wait_s=6.0):
+    """Увімкнути (+6/+9/+12 дБ) або вимкнути (0). Перевіряє, що фільтр піднявся; ні — відкат."""
+    import time
+    sleep = sleep or time.sleep
+    db = int(db)
+    if db not in BOOST_CHOICES:
+        raise ValueError("підсилення: 0, 6, 9 або 12 дБ")
+    p = boost_path()
+    if not db:
+        if os.path.exists(p):
+            os.remove(p)
+            _restart(["filter-chain"])
+        return 0
+    sink = speaker_sink(_pactl_json("list", "sinks"))
+    if not sink:
+        raise RuntimeError("вбудовані динаміки Legion Go S (ALC257) не знайдено — підключено навушники / HDMI?")
+    if not os.path.isfile(CAPS):
+        raise RuntimeError(f"немає {CAPS} (CAPS LADSPA) — фільтр не запуститься")
+    foreign = _foreign_filters()
+    if foreign:
+        raise RuntimeError("SteamOS уже має свій фільтр динаміків (" + ", ".join(foreign)[:80] + ") — не накладаю другий")
+    prev = None
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            prev = f.read()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(boost_config(sink, db))
+    live = False
+    try:
+        _restart(["filter-chain"])
+        t = 0.0
+        while t < wait_s and not live:
+            live = _boost_live()
+            if not live:
+                sleep(0.5)
+                t += 0.5
+    except Exception:  # noqa: BLE001
+        live = False
+    if live:
+        return db
+    if prev is None:                         # повернути як було: попереднє підсилення або без нього
+        os.remove(p)
+    else:
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(prev)
+    try:
+        _restart(["filter-chain"])
+    except Exception:  # noqa: BLE001
+        pass
+    raise RuntimeError("фільтр не запустився — повернув як було")
+
+
 def restart_audio():
     """Звук спотворений / зник (напр. після сну): перезапуск PipeWire для користувача."""
     _restart(["pipewire", "pipewire-pulse", "wireplumber", "filter-chain"])

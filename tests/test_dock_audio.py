@@ -39,7 +39,10 @@ class DockAudio(unittest.TestCase):
         a = cmd[1:]
         self.calls.append(a)
         out = ""
-        if a[:3] == ["-f", "json", "list"]:
+        if a[:4] == ["-f", "json", "list", "sink-inputs"]:
+            out = json.dumps([{"index": 77, "properties": {"node.name": "game"}},
+                              {"index": 78, "properties": {"node.name": "autofps-speaker-boost-out"}}])
+        elif a[:3] == ["-f", "json", "list"]:
             out = json.dumps(self.sinks)
         elif a == ["get-default-sink"]:
             out = self.default + "\n"
@@ -55,6 +58,13 @@ class DockAudio(unittest.TestCase):
         self.assertIn(["move-sink-input", "77", "alsa_output.HiFi__HDMI4__sink"], self.calls)
         self.assertEqual(DA.to_handheld(self.fake), "GO S EQ")
         self.assertEqual(self.default, "GO S EQ")
+
+    def test_boost_filter_not_moved(self):
+        DA.to_tv(self.fake)
+        self.assertNotIn(["move-sink-input", "78", "alsa_output.HiFi__HDMI4__sink"], self.calls)
+        os.remove(DA.STATE)
+        self.sinks = [{"name": "autofps-speaker-boost", "ports": []}] + list(SINKS)
+        self.assertEqual(DA.to_handheld(self.fake), "GO S EQ")      # не наш віртуальний вихід
 
     def test_no_tv_sink(self):
         self.sinks = [x for x in SINKS if "HDMI4" not in x["name"]]
