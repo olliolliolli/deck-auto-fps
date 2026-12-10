@@ -1,5 +1,4 @@
 """0.74: радник енергії, gpu_metrics / fdinfo, економ (проба й відкат), гучніші динаміки."""
-import asyncio
 import logging
 import os
 import shutil
