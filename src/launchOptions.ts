@@ -75,9 +75,11 @@ export function readLaunchOptions(appid: number): Promise<string> {
     try {
       reg = SteamClient.Apps.RegisterForAppDetails(appid, (d: any) => {
         if (!d) return;
-        const opts = typeof d.strLaunchOptions === "string" ? d.strLaunchOptions : "";
-        const id = Number(d.unAppID);
-        if (id === appid) finish(null, opts);
+        // не-Steam ярлик (Battle.net…): параметри — в окремому полі
+        const raw = isShortcut(appid) && typeof d.strShortcutLaunchOptions === "string" ? d.strShortcutLaunchOptions : d.strLaunchOptions;
+        const opts = typeof raw === "string" ? raw : "";
+        const id = Number(d.unAppID) >>> 0;              // ярлик: Steam може віддати знакове int32
+        if (id === appid >>> 0) finish(null, opts);
         else if (!id) candidate = opts;
         // дані іншої гри ігноруємо
       });
@@ -87,8 +89,15 @@ export function readLaunchOptions(appid: number): Promise<string> {
   });
 }
 
+/** appid не-Steam ярлика — верхня половина u32 (Steam сам рахує його для ярлика). */
+export function isShortcut(appid: number): boolean {
+  return appid >= 0x80000000;
+}
+
 export async function writeLaunchOptions(appid: number, value: string): Promise<boolean> {
-  await Promise.resolve(SteamClient.Apps.SetAppLaunchOptions(appid, value));
+  const A = SteamClient.Apps;
+  if (isShortcut(appid) && typeof A.SetShortcutLaunchOptions === "function") await Promise.resolve(A.SetShortcutLaunchOptions(appid, value));
+  else await Promise.resolve(A.SetAppLaunchOptions(appid, value));
   // перевіряємо, що Steam справді зберіг
   for (let i = 0; i < 10; i++) {
     await new Promise((r) => window.setTimeout(r, 150));

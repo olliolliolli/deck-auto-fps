@@ -113,7 +113,8 @@ const getAdvice = callable<[appid?: number | null], AdviceResp>("advice");
 const adviceApply = callable<[appid: number, id: string], { ok: boolean; message: string }>("advice_apply");
 const adviceDismiss = callable<[appid: number, id: string, days: number | null], boolean>("advice_dismiss");
 
-type Game = { appid: number; name: string; enabled: boolean; seen: number; opti: boolean };
+type Game = { appid: number; name: string; enabled: boolean; seen: number; opti: boolean; shortcut?: boolean; launcher?: string };
+const makoProfileCheck = callable<[appid: number], { own: boolean; fg: boolean | null; name?: string | null; default_fg?: boolean | null }>("mako_profile_check");
 type HealthItem = { id: string; level: "ok" | "warn" | "error"; title: string; detail: string; fix: string | null };
 type DisplayState = {
   external: { connector: string; w: number; h: number } | null;
@@ -882,12 +883,33 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       toaster.toast({
         title: "AutoFPS: увімкнено",
         body: (done.length ? done.join(" + ") : "Нічого не змінено") +
-          (combo && !combo.fsrOk
+          (combo && !combo.fsrOk && appid < 0x80000000
             ? combo.ac
               ? ". FSR 4 тут — лише у вкладці FSR 4, на свій ризик (у грі античит)"
               : `. FSR 4 у цій грі недоступний: ${combo.why}`
             : "") + ". Діє з наступного запуску",
       });
+      // не-Steam ярлик (Battle.net): MAKO бере профіль за appid ярлика; без власного — Default
+      if (launcher && appid >= 0x80000000) {
+        try {
+          const pc = await makoProfileCheck(appid);
+          const bn = (await listGames()).find((x) => x.appid === appid)?.launcher === "battlenet";
+          // ярлик може прийти в MAKO як «гра 0» — тоді діє профіль Default
+          const hint =
+            pc.own && pc.fg === false
+              ? `У профілі MAKO «${pc.name}» генерацію кадрів вимкнено — увімкни її у вкладці MAKO.`
+              : pc.default_fg === false
+                ? "У профілі MAKO Default генерацію кадрів вимкнено, а ярлик може отримати саме його — увімкни генерацію в Default (вкладка MAKO)."
+                : "";
+          if (hint || bn)
+            toaster.toast({
+              title: bn ? "AutoFPS: Battle.net" : "AutoFPS: MAKO",
+              body: hint + (bn ? (hint ? " " : "") + "Перед грою закрий Battle.net повністю (меню → Вихід) — інакше MAKO не потрапить у гру" : ""),
+            });
+        } catch {
+          /* MAKO не відповів — без підказки */
+        }
+      }
     } finally {
       setBusy(false);
       reloadOpts();

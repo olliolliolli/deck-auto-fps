@@ -25,11 +25,27 @@ if [ -f "$LOG" ] && [ "$(wc -c <"$LOG" 2>/dev/null || echo 0)" -gt 300000 ]; the
   tail -n 400 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
 fi
 
-APPID="${SteamAppId:-${SteamGameId:-0}}"
+# appid: Steam-гра — SteamAppId; не-Steam ярлик — SteamAppId=0, а SteamGameId = (appid << 32) | 0x02000000
+APPID=""
+for _v in "${SteamAppId:-}" "${STEAM_COMPAT_APP_ID:-}"; do
+  _v="${_v//[^0-9]/}"
+  if [ -n "$_v" ] && [ "$_v" != 0 ]; then APPID="$_v"; break; fi
+done
+_G="${SteamGameId//[^0-9]/}"
+if [ -z "$APPID" ] && [ "${#_G}" -gt 10 ]; then
+  APPID="$(python3 -c 'import sys; print(int(sys.argv[1]) >> 32)' "$_G" 2>/dev/null)"
+elif [ -z "$APPID" ] && [ -n "$_G" ] && [ "$_G" != 0 ]; then
+  APPID="$_G"
+fi
 APPID="${APPID//[^0-9]/}"; [ -n "$APPID" ] || APPID=0   # лише цифри: appid іде в імена файлів
+# лаунчер (Battle.net): гра — його дочірній процес, теки гри в команді немає → файли гри не чіпаємо
+IS_LAUNCHER=0
+if [ "${#APPID}" -ge 10 ] && [ "$APPID" -ge 2147483648 ] 2>/dev/null; then
+  case "$*" in *[Bb]attle.net*|*[Bb]lizzard*) IS_LAUNCHER=1 ;; esac
+fi
 FAST_EXIT="${AUTOFPS_FAST_EXIT:-20}"   # гра, що закрилась швидше — вважається такою, що впала на старті
 
-log "=== Запуск гри appid=$APPID"
+log "=== Запуск гри appid=$APPID$([ "$IS_LAUNCHER" = 1 ] && echo ' (через Battle.net)')"
 # журнал змін: модулі, що змінюють гру, запускаються через journal.py (оригінали файлів
 # зберігаються; якщо гра впаде на старті — зміни відкочуються)
 export AUTOFPS_SESSION="$$-$(date +%s)"
@@ -53,9 +69,13 @@ if [ "$MODE" != "safe" ] && [ -f "$CFG/no_deck_mode" ]; then
 fi
 
 # --- чи гру оновлено з минулого разу (тоді графіку перевіряємо заново, FSR/твіки — нижче)
-[ -f "$DIR/gamecheck.py" ] && timeout 5 python3 "$DIR/gamecheck.py" "$APPID" "$@" >>"$LOG" 2>&1
+# лаунчер: модулі, що шукають теку гри в команді запуску, пропускаємо (там тека Battle.net)
+# будь-який не-Steam ярлик: тека гри невідома (appid ярлика ≠ Steam-гра) — файли гри не чіпаємо
+SKIP_GAME=0
+if [ "${#APPID}" -ge 10 ] && [ "$APPID" -ge 2147483648 ] 2>/dev/null; then SKIP_GAME=1; fi
+[ "$SKIP_GAME" = 0 ] && [ -f "$DIR/gamecheck.py" ] && timeout 5 python3 "$DIR/gamecheck.py" "$APPID" "$@" >>"$LOG" 2>&1
 # --- нова гра: готовий профіль з бази AutoFPS (якщо є для цього пристрою)
-if [ "$MODE" != "safe" ] && [ -f "$DIR/profiles_db.py" ]; then
+if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/profiles_db.py" ]; then
   timeout 8 python3 "$DIR/profiles_db.py" fetch "$APPID" >>"$LOG" 2>&1 || true
 fi
 
@@ -70,9 +90,24 @@ if [ -n "$LSFGVK_PROFILE$LSFGVK_CONFIG$LSFG_PROCESS" ] || [ "$ENABLE_LSFG" = "1"
 fi
 export AUTOFPS_EXT_FG AUTOFPS_FG_TOOL
 
+# --- Battle.net буває лише в одному екземплярі: якщо він уже працює (запущений без MAKO), гра
+#     стартує з ним і не отримає шар MAKO — попереджаємо (плагін покаже тост)
+rm -f "$CACHE/launcher_warn.json" 2>/dev/null
+if [ "$IS_LAUNCHER" = 1 ] && [ "$AUTOFPS_EXT_FG" = 1 ]; then
+  for _p in $(pgrep -i -x 'battle\.net\.exe' 2>/dev/null); do   # ім'я процесу (Wine = ім'я exe), не командний рядок
+    _env="$(tr '\0' '\n' <"/proc/$_p/environ" 2>/dev/null)"
+    [ -n "$_env" ] || continue
+    if ! printf '%s\n' "$_env" | grep -qx 'ENABLE_MAKO=1'; then
+      log "Battle.net уже працює без MAKO — генерація кадрів не потрапить у гру (закрий Battle.net повністю)"
+      printf '{"t":%d,"appid":"%s"}\n' "$(date +%s)" "$APPID" >"$CACHE/launcher_warn.json" 2>/dev/null
+    fi
+    break
+  done
+fi
+
 # --- автопідбір графіки (не в безпечному режимі: зміни конфігів теж можуть бути причиною)
 rm -f "$CACHE/tuning_now" 2>/dev/null
-if [ -f "$DIR/autotune.py" ]; then
+if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/autotune.py" ]; then
   # у безпечному режимі autotune лише повертає оригінальні налаштування гри (якщо ми їх міняли)
   AUTOFPS_SAFE=$([ "$MODE" = "safe" ] && echo 1 || echo 0) \
     timeout 15 python3 "${J[@]}" "$DIR/autotune.py" "$APPID" "$@" >>"$LOG" 2>&1 \
@@ -80,11 +115,11 @@ if [ -f "$DIR/autotune.py" ]; then
 fi
 TUNING="$(cat "$CACHE/tuning_now" 2>/dev/null)"
 # --- роздільність, збережена в самій грі, під поточний екран (консоль 16:10 / телевізор 16:9)
-if [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ]; then
+if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ]; then
   timeout 10 python3 "${J[@]}" "$DIR/res_fix.py" "$APPID" "$@" >>"$LOG" 2>&1     || log "res_fix завершився з помилкою (ігнорую)"
 fi
 # --- Unreal Engine 5: твік Engine.ini (кеш шейдерів, рівніший кадр, дешевші важкі ефекти)
-if [ -f "$DIR/ue_tweaks.py" ]; then
+if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/ue_tweaks.py" ]; then
   if [ "$MODE" != "safe" ]; then UE_CMD=apply; else UE_CMD=remove; fi
   timeout 20 python3 "${J[@]}" "$DIR/ue_tweaks.py" "$UE_CMD" "$APPID" "$@" >>"$LOG" 2>&1 \
     || log "ue_tweaks завершився з помилкою (ігнорую)"
@@ -101,7 +136,7 @@ fi
 # --- OptiScaler («DLSS» для AMD): перевірити файли в грі (після оновлення гри/OptiScaler
 #     перевстановлюється сам) і сказати Wine брати підмінну бібліотеку з теки гри
 OPTI_DLL=""; OPTI_FG=0; OPTI_METHOD=""
-if [ "$MODE" != "safe" ] && [ -f "$DIR/optiscaler.py" ]; then
+if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/optiscaler.py" ]; then
   OPTI_OUT="$(timeout 120 python3 "${J[@]}" "$DIR/optiscaler.py" ensure "$APPID" "$@" 2>>"$LOG")"
   OPTI_DLL="$(echo "$OPTI_OUT" | sed -n 's/^DLL=//p')"
   OPTI_FG="$(echo "$OPTI_OUT" | sed -n 's/^FG=//p')"
@@ -125,7 +160,7 @@ if [ -n "$AUDIO_MS" ] && [ "$AUDIO_MS" != "0" ] && [ -z "${PULSE_LATENCY_MSEC:-}
   export PULSE_LATENCY_MSEC="$AUDIO_MS"
   log "звук: PULSE_LATENCY_MSEC=$AUDIO_MS (більший буфер — без тріску)"
 fi
-if [ "$MODE" = "safe" ] && [ -f "$DIR/hlx.py" ]; then
+if [ "$SKIP_GAME" = 0 ] && [ "$MODE" = "safe" ] && [ -f "$DIR/hlx.py" ]; then
   # безпечний режим: HLX FSR 4 / REFramework прибрати з теки гри (Proton вантажить їх і без override);
   # гра лишається «увімкненою» — повернеться, коли режим знову стане звичайним
   timeout 60 python3 "$DIR/hlx.py" suspend "$APPID" >>"$LOG" 2>&1 || log "hlx suspend: помилка (ігнорую)"
@@ -229,7 +264,7 @@ log "гра завершилась через ${DUR} с, код $RC"
 # --- після гри: роздільність у самій грі назад під екран консолі (16:10). Proton дописує
 #     реєстр уже після виходу гри (wineserver) — чекаємо, поки все закриється, у фоні,
 #     щоб не затримувати Steam
-if [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ]; then
+if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ]; then
   REG="${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/Steam/steamapps/compatdata/$APPID}/pfx/user.reg"
   # окремою сесією (setsid): Steam не має вважати гру «ще запущеною», поки ми чекаємо wineserver
   setsid -f bash -c '
@@ -245,7 +280,7 @@ fi
 # Одне швидке закриття — ще не падіння (користувач міг вийти сам: Steam завершує гру
 # сигналом, код 130 буває і при звичайному виході). Знижуємо режим після ДВОХ поспіль.
 FAST_FILE="$CFG/fast_$APPID"
-if [ "$DUR" -ge "$FAST_EXIT" ]; then
+if [ "$DUR" -ge "$FAST_EXIT" ] || [ "$IS_LAUNCHER" = 1 ]; then
   rm -f "$FAST_FILE" 2>/dev/null
 else
   FAST_N="$(tr -cd '0-9' <"$FAST_FILE" 2>/dev/null | head -c 3)"
@@ -253,7 +288,7 @@ else
   echo "$FAST_N" >"$FAST_FILE"
   log "швидке закриття №$FAST_N поспіль"
 fi
-if [ "$DUR" -lt "$FAST_EXIT" ] && [ "${FAST_N:-0}" -ge 2 ]; then
+if [ "$IS_LAUNCHER" = 0 ] && [ "$DUR" -lt "$FAST_EXIT" ] && [ "${FAST_N:-0}" -ge 2 ]; then
   rm -f "$FAST_FILE" 2>/dev/null
   case "$MODE" in
     *)      NEXT=safe ;;
