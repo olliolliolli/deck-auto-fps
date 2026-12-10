@@ -27,7 +27,7 @@ import main  # noqa: E402
 class AutofpsLatest(unittest.TestCase):
     def test_parse(self):
         rels = [{"tag_name": "latest", "assets": [{"name": "AutoFPS.zip", "browser_download_url": "x"}]},
-                {"tag_name": "v9.9.0-b200", "assets": [{"name": "AutoFPS.zip", "browser_download_url": "u",
+                {"tag_name": "v9.9.0-b200", "prerelease": True, "assets": [{"name": "AutoFPS.zip", "browser_download_url": "u",
                                                          "digest": "sha256:abc"}]}]
         orig = main.O.http_get
         main.O.http_get = lambda *a, **k: json.dumps(rels)

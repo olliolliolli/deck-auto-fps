@@ -4054,7 +4054,7 @@ class Plugin:
             for rel in rels:
                 m = re.fullmatch(r"v(\d+\.\d+\.\d+)-b\d+", rel.get("tag_name", ""))
                 asset = next((a for a in rel.get("assets", []) if a.get("name") == "AutoFPS.zip"), None)
-                if not m or not asset or rel.get("draft") or rel.get("prerelease"):
+                if not m or not asset or rel.get("draft"):     # CI публікує v*-b* як pre-release
                     continue
                 d = str(asset.get("digest") or "")
                 out.update(latest=m.group(1), url=asset["browser_download_url"],
