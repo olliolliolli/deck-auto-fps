@@ -281,18 +281,17 @@ class Boost(unittest.TestCase):
 
 
 class Flags(unittest.TestCase):
-    def test_fg_low_latency_flag(self):
+    def test_low_latency_flag_removed(self):
         tmp = tempfile.mkdtemp()
         orig = main.CFG_DIR
         main.CFG_DIR = tmp
         try:
+            open(os.path.join(tmp, "fg_low_latency"), "w").close()
             p = main.Plugin.__new__(main.Plugin)
-            p.settings = {"no_deck_mode": True, "fg_low_latency": True}
+            p.settings = {"no_deck_mode": True}
             p._write_flags()
-            self.assertTrue(os.path.isfile(os.path.join(tmp, "fg_low_latency")))
-            p.settings["fg_low_latency"] = False
-            p._write_flags()
-            self.assertFalse(os.path.exists(os.path.join(tmp, "fg_low_latency")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "fg_low_latency")))   # 0.75.1: прибрано
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "no_deck_mode")))
         finally:
             main.CFG_DIR = orig
             shutil.rmtree(tmp, ignore_errors=True)

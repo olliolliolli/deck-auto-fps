@@ -1100,7 +1100,79 @@ class REEngineAdapter:
         return ", ".join(parts) or "налаштування RE Engine"
 
 
+class OptiRatioAdapter:
+    """Графіка гри недоступна (Space Marine 2: файл зашифрований), але FSR 4 Lite стоїть через
+    OptiScaler (маршрут scaler): єдиний важіль — роздільність рендеру апскейлера (hlx.set_ratio,
+    той самий ключ, що й «Рендер 50 %» у вкладці FSR 4). Файли гри не чіпаємо."""
+    engine = "opti_ratio"
+    lowres_supported = False
+    ceiling_from_user = False
+    no_lock = True                      # OptiScaler.ini веде hlx (sha у g["files"]) — не «лише читання»
+    RATIOS = [0.0, 1.5, 1.7, 2.0]       # 0 — як вибрала гра; 1.5 ≈ 67 %, 1.7 ≈ 59 %, 2.0 = 50 %
+    MIN_H = 520                         # нижче ≈520p FSR 4 Lite вже «миле»
+
+    def __init__(self, install, compat, device):
+        self.install, self.compat, self.device = install, compat, device
+        self.appid = ""
+
+    @staticmethod
+    def detect(install):
+        return False                    # лише запасний варіант (run() перевіряє сам)
+
+    def _g(self):
+        import hlx as H
+        return H.load_game(str(self.appid))
+
+    def locate(self):
+        g = self._g()
+        ini = os.path.join(g.get("dir", ""), "OptiScaler.ini")
+        return ini if g.get("enabled") and g.get("route") == "scaler" and os.path.isfile(ini) else None
+
+    def read(self, cfg):
+        return {"ratio": f"{float(self._g().get('ratio') or 0):.2f}"}
+
+    def ladder(self, original, lowres=None):
+        if getattr(self, "bound", None) == "cpu":
+            return [dict(original)]     # роздільність не розвантажує процесор (орди Swarm)
+        out_h = int(((self.device or {}).get("res") or [0, 1200])[1] or 1200)
+        return [{"ratio": f"{r:.2f}"} for r in self.RATIOS if not r or out_h / r >= self.MIN_H]
+
+    def write(self, cfg, values):
+        import hlx as H
+        H.set_ratio(self.appid, float(values["ratio"]))
+
+    def restore(self, cfg, original):
+        self.write(cfg, original)
+
+    def comparable(self, values):
+        return dict(values)
+
+    def rank(self, values, ladder):
+        return ladder.index(values) if values in ladder else 0
+
+    def res_scale(self, values):
+        r = float(values.get("ratio") or 0)
+        return int(100 / r) if r else 100
+
+    def describe(self, values):
+        r = float(values.get("ratio") or 0)
+        return f"рендер FSR 4: {int(100 / r)} %" if r else "рендер FSR 4: як у грі"
+
+
 ADAPTERS = [UnrealAdapter, UnityAdapter, REEngineAdapter]
+
+
+def _encrypted_settings(compat):
+    """Saber (Space Marine 2): файли графіки — SSF1 (стиснуті й зашифровані), змінити не можна."""
+    pat = os.path.join(user_root(compat), "AppData", "Local", "*", "*", "storage", "platform", "config", "video*.cfg")
+    for p in glob.glob(pat):
+        try:
+            with open(p, "rb") as f:
+                if f.read(4) == b"SSF1":
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 # ------------------------------------------------------------------ decision
@@ -1270,6 +1342,9 @@ def find_compat(appid):
 
 def _why_not_found(appid, compat, install=None):
     """Зрозуміла причина, чому файл графіки не знайдено, і що зробити користувачу."""
+    if _encrypted_settings(compat):
+        return ("settings_encrypted", "Гра шифрує свій файл графіки — змінити його не можна. Підбираю FPS, "
+                "а з FSR 4 Lite (вкладка FSR 4) — і роздільність рендеру")
     try:
         import generic_settings as G
         k = G.known_path(compat, appid)
@@ -1348,6 +1423,16 @@ def run(appid, args, device=None, log=print):
         except Exception as e:  # noqa: BLE001
             log(f"generic settings: {e!r}")
             adapter = None
+    if not adapter:
+        # графіку гри змінити не можна, але FSR 4 через OptiScaler — підбираємо роздільність рендеру
+        try:
+            a = OptiRatioAdapter(install, compat, device)
+            a.appid = appid
+            if a.locate():
+                adapter = a
+                log(f"графіка: {appid} — файл гри недоступний, підбираю роздільність рендеру FSR 4")
+        except Exception as e:  # noqa: BLE001
+            log(f"opti ratio: {e!r}")
     if not adapter:
         # «unknown» не остаточне: на кожному запуску пробуємо знову (файл міг з'явитися)
         entry["engine"] = "unknown"
@@ -1569,7 +1654,7 @@ def run(appid, args, device=None, log=print):
             return
     else:
         entry.pop("write_failures", None)
-    if settings.get("lock_config", False) or entry.get("force_ini"):
+    if (settings.get("lock_config", False) or entry.get("force_ini")) and not getattr(adapter, "no_lock", False):
         # «лише читання»: гра не перезапише підібране (ні з меню, ні при виході, ні з хмари);
         # для ігор, що самі відновлюють графіку зі свого сейва (force_ini), — завжди
         files = [cfg] + (adapter.overlays(cfg) if hasattr(adapter, "overlays") else [])

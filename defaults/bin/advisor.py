@@ -238,6 +238,7 @@ def advise(rec, ctx):
     # 3. Рендер 50 % (FSR 4 Lite через OptiScaler) — коли GPU у стелі, а графіку вже знижено
     hlx = rec.get("hlx") or {}
     if hlx.get("route") == "scaler" and not hlx.get("ratio") and gpu_bound and row \
+            and tune.get("engine") != "opti_ratio" \
             and (row.get("gpu") or 0) >= 90:
         out.append(_item(
             "render50", "FSR 4: рендер 50 %",

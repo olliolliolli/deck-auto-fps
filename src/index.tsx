@@ -39,7 +39,6 @@ type Settings = {
   autotune: boolean;
   lavd_ab?: boolean;
   no_deck_mode?: boolean;
-  fg_low_latency?: boolean;
   stable_mode?: boolean;
   boost_ab?: boolean;
   vrr_eco?: boolean;
@@ -1215,7 +1214,7 @@ const FG_MODES = [
   { data: "extra-performance", label: "Макс. продуктивність" },
 ];
 
-function MakoTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
+function MakoTab() {
   const appid = useSelected();
   const [info, setInfo] = useState<MakoInfo | null>(null);
   const [inst, setInst] = useState<MakoInstall | null>(null);
@@ -1422,15 +1421,6 @@ function MakoTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           </PanelSectionRow>
           <PanelSectionRow>
             <ToggleField label="Оверлей MAKO" checked={!!cfg.overlay} onChange={(v: boolean) => set({ overlay: v })} />
-          </PanelSectionRow>
-          <Label>Затримка</Label>
-          <PanelSectionRow>
-            <ToggleField
-              label="Менша затримка (черга 1 кадр)"
-              description="SteamOS тримає для DX12-ігор чергу з 3 кадрів, а генерація додає ще пів кадру. Черга 1 — мінус ~25–50 мс без зміни генерації; у грі на межі GPU FPS може трохи знизитись (AutoFPS перевиміряє). Діє з наступного запуску гри"
-              checked={st.settings.fg_low_latency ?? true}
-              onChange={(v: boolean) => update("fg_low_latency", v)}
-            />
           </PanelSectionRow>
           <div style={{ ...C.dim, margin: "4px 0" }}>VRR у грах з MAKO</div>
           <Pills
@@ -1909,7 +1899,7 @@ function Content() {
       </PanelSection>
       {tab === "game" && <GameTab st={st} update={update} />}
       {tab === "fsr" && <FsrTab />}
-      {tab === "mako" && <MakoTab st={st} update={update} />}
+      {tab === "mako" && <MakoTab />}
       {tab === "more" && <MoreTab st={st} update={update} />}
     </>
   );

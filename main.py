@@ -103,7 +103,6 @@ DEFAULT_SETTINGS = {
     "fg_mode": "external",     # генерацією керує окремий плагін (MAKO) — AutoFPS лише враховує множник
     "mango_limiter": True,
     "no_deck_mode": True,      # SteamDeck=0 в іграх: повні налаштування графіки, кнопки Xbox, без урізаних пресетів Deck
-    "fg_low_latency": True,    # з MAKO: черга кадрів vkd3d-proton 1 замість 3 від SteamOS (−25…50 мс затримки)
     "lavd_ab": False,          # експеримент: планувальник CPU LAVD — порівняти з ним і без і лишити кращий
     "vrr_eco": False,
     "stable_mode": False,      # «Стабільний FPS і економія»: ліміт «Авто» замість VRR + найдешевше живлення, що його тримає
@@ -798,8 +797,10 @@ class Plugin:
         eng = {"unreal": "Unreal", "unity": "Unity", "re_engine": "RE Engine",
                "generic:fromsoft": "FromSoftware", "generic:xmltext": "XML", "generic:xmlattr": "XML",
                "generic:kvline": "конфіг", "generic:ini": "INI", "generic:json": "JSON",
-               "generic:func": "video.scr", "generic:winreg": "реєстр"}.get(e.get("engine"), "")
+               "generic:func": "video.scr", "generic:winreg": "реєстр", "opti_ratio": "рендер FSR 4"}.get(e.get("engine"), "")
         if e.get("engine") == "unknown":
+            if e.get("reason") == "settings_encrypted":
+                return "Графіку гри змінити не можна (файл зашифрований) — увімкни FSR 4 Lite: тоді AutoFPS підбиратиме роздільність рендеру"
             return "Рушій гри не підтримується — графіку не змінюю, лише FPS"
         if e.get("user_override"):
             return "Графіка: твої налаштування з меню гри — не чіпаю"
@@ -935,9 +936,12 @@ class Plugin:
             decky.logger.warning(f"прибирання залишків: {e!r}")
 
     def _write_flags(self):
-        """Прапорці для обгортки запуску (bash не читає JSON): ~/.config/autofps/no_deck_mode,
-        fg_low_latency."""
-        for name in ("no_deck_mode", "fg_low_latency"):
+        """Прапорці для обгортки запуску (bash не читає JSON): ~/.config/autofps/no_deck_mode."""
+        try:                                   # 0.75.1: «менша затримка» прибрано — і її прапорець
+            os.remove(os.path.join(CFG_DIR, "fg_low_latency"))
+        except OSError:
+            pass
+        for name in ("no_deck_mode",):
             path = os.path.join(CFG_DIR, name)
             try:
                 if self.settings.get(name, True):
@@ -3366,7 +3370,7 @@ class Plugin:
         return True
 
     def _after_setting(self, key, value):
-        if key in ("no_deck_mode", "fg_low_latency"):
+        if key == "no_deck_mode":
             self._write_flags()
         if key == "stable_mode":
             self.limit_user = None
