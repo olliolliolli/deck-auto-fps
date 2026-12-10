@@ -591,6 +591,7 @@ class Plugin:
         self.thermal_owned = False
         self.sess_win = []
         self.sess = None          # радник: зразки споживання цієї сесії
+        self.frames_ok = 0        # скільки зразків FPS ≥15 — гра справді показувала картинку
         self.adv_t = self.adv_mako_t = self.adv_pd_t = 0.0
         self.energy_last = None
         self.sched_variant = None
@@ -674,6 +675,31 @@ class Plugin:
                 loop.call_soon_threadsafe(lambda: loop.create_task(emit("autofps_toast", title, body)))
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"emit failed: {e}")
+
+    def _hlx_risk_check(self):
+        """FSR 4 «на свій ризик» у грі з античитом, а гра так і не показала картинку (EAC відкинув
+        бібліотеку — «Untrusted system file») — прибрати, щоб наступний запуск був звичайним."""
+        try:
+            appid = str(self.appid)
+            g = H.load_game(appid)
+            if not g.get("enabled") or not g.get("ac_risk") or not (self.cur_info or {}).get("mangohud"):
+                return
+            dur = time.time() - self.game_started
+            if dur >= 240 or getattr(self, "frames_ok", 0) >= 40:
+                return
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"hlx risk check: {e!r}")
+            return
+        ac = g.get("ac_risk")
+
+        def job():
+            H.remove(appid, decky.logger.info)
+            g2 = H.load_game(appid)
+            g2["error"] = (f"гра не показала картинку з FSR 4 ({int(dur)} с) — схоже, античит {ac} не пустив. "
+                           "FSR 4 вимкнено, оригінальні файли повернуто")
+            H.save_game(appid, g2)
+        self._run_io(job)
+        self._notify("AutoFPS: FSR 4 вимкнено", f"Гра з античитом ({ac}) не запустилась з FSR 4 — повернув оригінальні файли")
 
     def _hlx_crash_cleanup(self, appid):
         try:
@@ -2763,6 +2789,7 @@ class Plugin:
                                       f"({self.tm_pending[1]} вікон)")
                 self._memory_check()
                 self._advisor_end()
+                self._hlx_risk_check()
                 self.game_end_t = time.time()
                 crash = _load_json(os.path.join(CACHE_DIR, "last_crash.json"), None) or {}
                 self._sched_end(crashed=str(crash.get("appid")) == str(self.appid)
@@ -2842,6 +2869,7 @@ class Plugin:
             # керування FPS вимкнено, але підбір графіки — окрема функція: міряємо далі
             # (без ліміту — це навіть чесніший замір)
             for fps, gpu in self.reader.read(self.game_started):
+                self.frames_ok += fps >= 15
                 if self.tuning:
                     self.tm_raw.append((now, fps, gpu))
             self.reader.hw = []
@@ -2860,7 +2888,8 @@ class Plugin:
             sv = self.games.get(self._level_key()) or {}
             gate = not (sv.get("device") == self.device["id"] and not self.tuning)   # рівень відомий — без заміру
         if gate:
-            for _ in self.reader.read(self.game_started):
+            for fps, gpu in self.reader.read(self.game_started):
+                self.frames_ok += fps >= 15
                 pass                      # вичитуємо лог, щоб не накопичувати кадри меню
             self.reader.hw = []
             self.samples = []
@@ -2894,6 +2923,7 @@ class Plugin:
             return
 
         for fps, gpu in self.reader.read(self.game_started):
+            self.frames_ok += fps >= 15
             if self._counts_generated():
                 fps = fps / max(2, self.mult)  # MangoHud бачить і згенеровані кадри
             self.samples.append((now, fps, gpu))
@@ -3744,14 +3774,14 @@ class Plugin:
             decky.logger.error(f"hlx_status: {e!r}")
             return {"installed": None, "latest": None, "update": False, "check_error": str(e), "game": None}
 
-    async def hlx_enable(self, appid):
+    async def hlx_enable(self, appid, risk=False):
         def run():
             a, inst, name = self._game_info(appid)
             if not inst:
                 raise RuntimeError("гру не знайдено серед встановлених")
             if str(self.appid) == a:
                 raise RuntimeError("гра зараз запущена — закрий її й увімкни ще раз")
-            return H.install(a, inst, name, decky.logger.info)
+            return H.install(a, inst, name, decky.logger.info, risk=bool(risk))
         try:
             g = await self._blocking(run)
             return {"ok": True, "route": g["route"], "ref": g["ref"], "version": g["version"]}

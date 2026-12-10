@@ -255,8 +255,20 @@ class Hlx(unittest.TestCase):
     def test_anticheat_blocks(self):
         g = self.game({"game.exe": b"MZ", "EasyAntiCheat/x": b"", hlx.DLL: b"".join(hlx.FFX_EXPORTS)})
         a = hlx.assess("9", g)
-        self.assertIsNone(a["route"])
         self.assertTrue(a["anticheat"])
+        self.assertIn("ризик", a["why"])
+
+    def test_anticheat_only_on_own_risk(self):
+        ffx = b"MZ" + b"".join(hlx.FFX_EXPORTS)
+        g = self.game({"game.exe": b"MZ", "EasyAntiCheat/x": b"", hlx.DLL: ffx})
+        with self.assertRaises(RuntimeError):
+            hlx.install("9", g)                                   # без згоди — ні
+        self.assertFalse(hlx.load_game("9").get("enabled"))
+        st = hlx.install("9", g, risk=True)                       # «на свій ризик»
+        self.assertEqual(st["ac_risk"], "EasyAntiCheat")
+        self.assertTrue(hlx.ensure("9")[1])                       # перед запуском не прибирається
+        self.assertTrue(hlx.load_game("9").get("enabled"))
+        hlx.remove("9")
 
 
 class Mako(unittest.TestCase):
