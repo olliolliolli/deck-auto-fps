@@ -493,6 +493,7 @@ def cleanup_leftovers(log=print, game_running=False):
     libs = [os.path.join(steam, "steamapps")]
     vdf = C.read_text(os.path.join(steam, "steamapps", "libraryfolders.vdf")) or ""
     libs += [os.path.join(p, "steamapps") for p in re.findall(r'"path"\s+"([^"]+)"', vdf)]
+    libs = list(dict.fromkeys(os.path.realpath(p) for p in libs))   # домашня бібліотека є й у vdf
     mods = [m for lib in libs for m in glob.glob(os.path.join(lib, "common", "* Mod Files"))
             if os.path.isdir(os.path.join(m, "HelixSR-Decky"))]
     helix_left = mods + [p for p in (os.path.join(hb, "settings", "HelixSR-Decky"), os.path.join(C.HOME, "HelixSR"),
@@ -544,6 +545,12 @@ def cleanup_leftovers(log=print, game_running=False):
             for pat in pats:
                 for f in glob.glob(os.path.join(C.HOME, pat)):
                     rm(f)
+        for old in glob.glob(os.path.join(root(), "helixsr-takeover", "*")):
+            try:
+                if time.time() - os.path.getmtime(old) > 14 * 86400:
+                    rm(old)                      # 2 тижні без проблем — бекап HelixSR більше не потрібен
+            except OSError:
+                pass
     if removed:
         log(f"прибрано залишки: {len(removed)} шт.")
     return removed
@@ -635,9 +642,42 @@ def _install(appid, install_path, name="", log=print, offline=False):
         save_game(appid, g)
         raise
     g.update(files=tx.files, pending=False)
+    if prev.get("ratio") and g["route"] == "scaler":
+        try:
+            _apply_ratio(g, prev["ratio"])
+            g["ratio"] = prev["ratio"]
+        except Exception as e:  # noqa: BLE001
+            log(f"HLX: рендер апскейлера не повернуто: {e}")
     save_game(appid, g)
     log(f"HLX FSR 4 Lite {ver} у {name or appid}: {a['route']}" + (" + REFramework" if a["ref"] else ""))
     return g
+
+
+RATIO_KEYS = ("Upscalers.UpscaleRatioOverrideEnabled", "Upscalers.UpscaleRatioOverrideValue")
+
+
+def _apply_ratio(g, ratio):
+    """OptiScaler (маршрут scaler): рендер у ratio разів менший за вихід (2.0 = 50 %). 0 — як вибрала гра."""
+    ini = os.path.join(g.get("dir", ""), "OptiScaler.ini")
+    if not os.path.isfile(ini):
+        raise RuntimeError("нижчий рендер можна лише через OptiScaler (маршрут scaler)")
+    O.ini_set(ini, {RATIO_KEYS[0]: "true" if ratio else "false", RATIO_KEYS[1]: f"{ratio or 1.5:.2f}"})
+    rel = os.path.relpath(ini, g["install"])
+    for f in g.get("files", []):
+        if f["rel"] == rel:
+            f["new"] = O.sha256(ini)
+
+
+def set_ratio(appid, ratio):
+    with LOCK:
+        g = load_game(str(appid))
+        if not g.get("enabled") or g.get("route") != "scaler":
+            raise RuntimeError("FSR 4 у цій грі не через OptiScaler — нижчий рендер недоступний")
+        ratio = max(0.0, min(3.0, float(ratio)))
+        _apply_ratio(g, ratio)
+        g["ratio"] = ratio
+        save_game(str(appid), g)
+        return g
 
 
 def _undo(appid, install, files, log=print):
@@ -720,6 +760,7 @@ def find_install(appid):
     libs = [os.path.join(steam, "steamapps")]
     vdf = C.read_text(os.path.join(steam, "steamapps", "libraryfolders.vdf")) or ""
     libs += [os.path.join(p, "steamapps") for p in re.findall(r'"path"\s+"([^"]+)"', vdf)]
+    libs = list(dict.fromkeys(os.path.realpath(p) for p in libs))   # домашня бібліотека є й у vdf
     for lib in libs:
         acf = C.read_text(os.path.join(lib, f"appmanifest_{appid}.acf")) or ""
         m = re.search(r'"installdir"\s+"([^"]+)"', acf)
@@ -820,6 +861,7 @@ def status(appid=None, install_path="", name=""):
                        "version": g.get("version", ""), "error": g.get("error", ""),
                        "why": a["why"], "helixsr": a["helixsr"], "anticheat": a["anticheat"],
                        "engine": a["engine"], "verdict": verdict(appid),
+                       "ratio": g.get("ratio", 0),
                        "capcom": str(appid) in REF_GAMES, "busy": steam_busy(appid, g.get("install") or install_path)
                        if (g.get("install") or install_path) else ""}
     return out
