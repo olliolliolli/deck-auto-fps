@@ -3764,6 +3764,43 @@ class Plugin:
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
 
+    # ---------------- «Перевірити оновлення» (AutoFPS, MAKO, FSR 4 Lite) — на вимогу
+
+    AFPS_RELEASES = "https://api.github.com/repos/olliolliolli/deck-auto-fps/releases?per_page=8"
+
+    def _autofps_latest(self):
+        """Останній версійний реліз AutoFPS (теги v<версія>-b<збірка>) з AutoFPS.zip і sha256."""
+        cur = _load_json(os.path.join(_PLUGIN_DIR, "package.json"), {}).get("version", "?")
+        out = {"current": cur, "latest": None, "url": "", "sha256": "", "update": False, "error": ""}
+        try:
+            rels = json.loads(O.http_get(self.AFPS_RELEASES, timeout=20))
+            for rel in rels:
+                m = re.fullmatch(r"v(\d+\.\d+\.\d+)-b\d+", rel.get("tag_name", ""))
+                asset = next((a for a in rel.get("assets", []) if a.get("name") == "AutoFPS.zip"), None)
+                if not m or not asset or rel.get("draft") or rel.get("prerelease"):
+                    continue
+                d = str(asset.get("digest") or "")
+                out.update(latest=m.group(1), url=asset["browser_download_url"],
+                           sha256=d.split(":", 1)[1] if d.startswith("sha256:") else "")
+                break
+            vt = lambda v: tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])   # noqa: E731
+            out["update"] = bool(out["latest"]) and vt(out["latest"]) > vt(cur)
+        except Exception as e:  # noqa: BLE001
+            out["error"] = str(e)[:200]
+        return out
+
+    async def check_updates(self):
+        """Кнопка «Перевірити оновлення»: усе одразу, свіжо (без кешу)."""
+        def run():
+            a = self._autofps_latest()
+            M.check_latest(True)
+            H.check_latest(True)
+            return {"autofps": a, "mako": M.status(), "hlx": H.status()}
+        try:
+            return await self._blocking(run)
+        except Exception as e:  # noqa: BLE001
+            return {"error": str(e)}
+
     # ---------------- MAKO (лише версії й оновлення; налаштування — через API самого MAKO)
 
     async def mako_status(self, force=False):

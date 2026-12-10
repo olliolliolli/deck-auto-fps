@@ -151,6 +151,13 @@ const setAudioLatency = callable<[appid: number, ms: number], { ok: boolean; err
 const setSpeakersAwake = callable<[on: boolean], { ok: boolean; on?: boolean; error?: string }>("set_speakers_awake");
 const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audio");
 const qamSeen = callable<[key?: number], boolean>("qam_seen");
+type UpdInfo = {
+  autofps?: { current: string; latest: string | null; url: string; sha256: string; update: boolean; error: string };
+  mako?: MakoInfo;
+  hlx?: HlxStatus;
+  error?: string;
+};
+const checkUpdates = callable<[], UpdInfo>("check_updates");
 
 // MAKO має власний бекенд у Decky — його налаштування пишемо через його ж API (він сам перевіряє й
 // зберігає conf.toml, тож нічого не перезатирається)
@@ -1348,6 +1355,85 @@ function SoundSection() {
   );
 }
 
+function UpdatesSection() {
+  const [info, setInfo] = useState<UpdInfo | null>(null);
+  const [busy, setBusy] = useState("");
+  const check = async () => {
+    setBusy("Перевіряю…");
+    try {
+      setInfo(await checkUpdates());
+    } catch (e) {
+      toaster.toast({ title: "AutoFPS", body: `Не вдалося перевірити: ${String(e)}` });
+    }
+    setBusy("");
+  };
+  const deckyInstall = async (url: string, name: string, ver: string, sha: string) => {
+    // Decky сам покаже вікно підтвердження, завантажить (перевірить sha256) і встановить
+    await deckyBackend().call("utilities/install_plugin", url, name, ver, sha, 2);
+  };
+  const a = info?.autofps;
+  const m = info?.mako;
+  const h = info?.hlx;
+  const row = (title: string, cur: string | null | undefined, latest: string | null | undefined, upd: boolean, err: string | undefined) => (
+    <div style={{ display: "flex", justifyContent: "space-between", padding: "3px 0" }}>
+      <span style={{ fontSize: "13px" }}>{title}</span>
+      <span style={{ ...C.dim, color: upd ? C.warn : err ? "#ff6b6b" : C.ok }}>
+        {err ? "помилка перевірки" : upd ? `${cur ?? "—"} → ${latest}` : `${cur ?? "—"} · актуальна`}
+      </span>
+    </div>
+  );
+  return (
+    <PanelSection title="Оновлення">
+      <PanelSectionRow>
+        <ButtonItem layout="below" disabled={!!busy} onClick={check}>
+          {busy || "Перевірити оновлення"}
+        </ButtonItem>
+      </PanelSectionRow>
+      {info && (
+        <div style={C.card}>
+          {info.error && <Note>Не вдалося: {info.error}</Note>}
+          {a && row("AutoFPS", a.current, a.latest, a.update, a.error)}
+          {m && row("MAKO", m.plugin, m.latest, !!m.update, m.check_error)}
+          {h && row("FSR 4 Lite + OptiScaler", h.installed ?? "не завантажено", h.latest, !!h.update, h.check_error)}
+        </div>
+      )}
+      {a?.update && a.url && (
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={!!busy || !a.sha256} onClick={() => deckyInstall(a.url, "AutoFPS", a.latest!, a.sha256)}>
+            ⬆ Оновити AutoFPS до {a.latest}
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+      {m?.update && m.url && (
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={!!busy || !m.sha256} onClick={() => deckyInstall(m.url, MAKO, m.latest!, m.sha256)}>
+            ⬆ Оновити MAKO до {m.latest}
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+      {h?.update && (
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={!!busy}
+            onClick={async () => {
+              setBusy("Завантажую FSR 4 Lite (~300 МБ)…");
+              const r = await hlxUpdate();
+              toaster.toast({ title: "AutoFPS", body: r.ok ? `FSR 4 Lite ${r.version}: ігри оновляться при наступному запуску` : `Не вдалося: ${r.error}` });
+              setBusy("");
+              check();
+            }}
+          >
+            ⬆ Оновити FSR 4 Lite до {h.latest}
+            {h.verified === false ? " (ще не перевірена AutoFPS)" : ""}
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+      {info && !a?.update && !m?.update && !h?.update && !info.error && <Note>✓ Усе актуальне</Note>}
+    </PanelSection>
+  );
+}
+
 function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
   const s = st.settings;
   const ac = !!st.power?.ac;
@@ -1469,6 +1555,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           </PanelSectionRow>
         )}
       </PanelSection>
+      <UpdatesSection />
       <SoundSection />
       {st.events.length > 0 && (
         <PanelSection title="Останні дії">
