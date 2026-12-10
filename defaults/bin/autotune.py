@@ -1184,7 +1184,10 @@ def decide(entry, target, n, floor=0):
     failed = set(entry.get("failed", []))
     ok = set(entry.get("ok", []))
     r = p10 / target
-    (ok if r >= 0.97 else failed).add(lvl)
+    if r >= 0.97:
+        ok.add(lvl)
+    elif r < 0.95:
+        failed.add(lvl)                                # між 0.95 і 0.97 — на межі: ще не вирок
     entry["failed"], entry["ok"] = sorted(failed), sorted(ok)
 
     want = predict_level(hist, target, n, lvl)

@@ -708,7 +708,8 @@ class Plugin:
         step = f"сходинка {e['applied_level'] + 1}/{e.get('steps', '?')}"
         if e.get("lowres"):
             step += ", рендер ≈HD заради графіки"
-        verb = "Змінено графіку" if e.get("changed") else "Графіка без змін"
+        changed = e.get("changed") and e.get("applied_values") != e.get("original")
+        verb = "Змінено графіку" if changed else "Графіка без змін"
         return f"{verb} ({eng}, {step}): {e.get('summary', '')}. {e.get('note', '')}".strip()
 
     def _out_fps(self):
@@ -2063,7 +2064,7 @@ class Plugin:
         cur = int(e.get("level", 0))
         target = C.quality_target(self.settings, self.device)
         try:
-            new, note = AT.decide(e, target, int(e["steps"]))
+            new, note = AT.decide(e, target, int(e["steps"]), e.get("user_level") or 0)
         except Exception as ex:  # noqa: BLE001
             decky.logger.warning(f"прогноз графіки: {ex}")
             return
@@ -2071,6 +2072,9 @@ class Plugin:
             return                                   # ще замало чистої гри для поради
         key = (new, bool(e.get("converged")))
         if key == getattr(self, "tm_forecast", None):
+            return
+        if key != getattr(self, "tm_fc_pending", None):
+            self.tm_fc_pending = key         # прогноз має повторитись у наступному вікні — без «пилки»
             return
         self.tm_forecast = key
         if new != cur:
@@ -3396,7 +3400,7 @@ class Plugin:
             g = await self._blocking(run)
             return {"ok": True, "route": g["route"], "ref": g["ref"], "version": g["version"]}
         except Exception as e:  # noqa: BLE001
-            decky.logger.error(f"hlx_enable: {e!r}")
+            decky.logger.error(f"hlx_enable {appid} ({self._game_name(appid)}): {e!r}")
             return {"ok": False, "error": str(e)}
 
     async def hlx_disable(self, appid):

@@ -49,6 +49,8 @@ SCALER_INPUTS = {"nvngx_dlss.dll", "libxess.dll", "ffx_fsr2_api_x64.dll", "ffx_f
 # Capcom (RE Engine) з FSR 3.1, де HLX без REFramework падає (перевірено HelixSR) + решта RE Engine
 REF_GAMES = {"3764200", "2246340", "3357650", "2638890", "2054970"}
 PROXY = {"1174180": "winmm.dll"}          # RDR2: dxgi.dll не вантажиться
+# ігри, де «direct» дає звичайний AMD FSR 3.1, а не HLX (перевірено: Control 03.12 — «requested: AMD's original»)
+PREFER_SCALER = {"3669870"}
 SCALER_INI = {"Upscalers.Dx12Upscaler": "ffx", "FSR.UpscalerIndex": "0",   # 0 = HLX, 1 = рідний AMD
               "Menu.UseHQFont": "false", "Log.LogToFile": "true", "Log.LogLevel": "2"}
 MARK = "AUTOFPS_HLX.json"
@@ -286,6 +288,15 @@ def steam_busy(appid, install):
     return ""
 
 
+def prefers_scaler(appid):
+    """OptiScaler замість «direct»: відомі ігри + вибір гравця в HelixSR-Decky (route_preferences)."""
+    if str(appid) in PREFER_SCALER:
+        return True
+    sf = os.path.join(C.HOME, "homebrew", "settings", "HelixSR-Decky", "settings.json")
+    prefs = C.load_json(sf, {}).get("route_preferences") or {}
+    return prefs.get(f"steam:{appid}") == "optiscaler"
+
+
 def assess(appid, install, name=""):
     """Що можна зробити з грою. route: direct | scaler | None (why — чому ні)."""
     appid = str(appid)
@@ -308,7 +319,7 @@ def assess(appid, install, name=""):
         if SCALER_INPUTS & set(low):
             inputs = True
     exe_dir = O.find_target(appid, install, name)
-    if direct:
+    if direct and not (inputs and prefers_scaler(appid)):
         direct.sort(key=lambda d: (d != exe_dir, d.count("/")))
         res.update(route="direct", dir=direct[0], ref=appid in REF_GAMES)
     elif inputs:
@@ -411,8 +422,9 @@ def install(appid, install_path, name="", log=print, offline=False):
         else:
             proxy = os.path.join(d, a["proxy"])
             busy = [f for f in FOREIGN + (a["proxy"],) if os.path.exists(os.path.join(d, f))]
-            opt = os.path.join(d, "OptiScaler")
-            if (os.path.isdir(opt) and not _only_logs(opt)) or os.path.isdir(os.path.join(d, "HelixSR")):
+            opt, hs = os.path.join(d, "OptiScaler"), os.path.join(d, "HelixSR")
+            # залишки після прибирання в HelixSR (порожня HelixSR/, журнали в OptiScaler/) — не чужий мод
+            if (os.path.isdir(opt) and not _only_logs(opt)) or (os.path.isdir(hs) and not _only_logs(hs)):
                 busy.append("OptiScaler/")
             if busy:
                 raise RuntimeError(f"у теці гри вже є {', '.join(sorted(set(busy)))} (інший мод?) — "
@@ -542,8 +554,10 @@ def ensure(appid, log=print):
         save_game(appid, g)
         return None, ""
     cur = installed_version()
-    if not _intact(g) or (cur and cur != g.get("version")):
-        why = "нова версія HLX" if _intact(g) else "файли змінено (оновлення гри?)"
+    reroute = g.get("route") == "direct" and prefers_scaler(appid)
+    if not _intact(g) or (cur and cur != g.get("version")) or reroute:
+        why = ("краще через OptiScaler (у цій грі «direct» дає звичайний FSR 3.1)" if reroute else
+               "нова версія HLX" if _intact(g) else "файли змінено (оновлення гри?)")
         log(f"HLX: перевстановлюю — {why}")
         try:
             remove(appid, log, keep=True)
