@@ -99,6 +99,11 @@ def _profile(conf_text, power="handheld", appid=None):
     return {**{k: v for k, v in prof.items() if not isinstance(v, dict)}, **variant}
 
 
+def profile(ac=False, appid=None):
+    """Поля профілю MAKO для гри (для радника: performance_mode, flow_scale)."""
+    return _profile(C.read_text(CONF), "docked" if ac else "handheld", appid)
+
+
 def multiplier(ac=False, appid=None):
     """Скільки кадрів на екрані на один кадр гри з MAKO (1 — генерацію вимкнено)."""
     p = _profile(C.read_text(CONF), "docked" if ac else "handheld", appid)

@@ -46,15 +46,25 @@ def tv_sink(lst):
     return None
 
 
+def _ours(name):
+    """Вузли AutoFPS (фільтр «гучніші динаміки»): їх не переносимо й не вибираємо виходом."""
+    return str(name or "").startswith("autofps-")
+
+
 def _switch(target, run=None):
     _pactl("set-default-sink", target, run=run)
-    for line in _pactl("list", "short", "sink-inputs", run=run).splitlines():
-        idx = line.split("\t", 1)[0].strip()
-        if idx.isdigit():
-            try:
-                _pactl("move-sink-input", idx, target, run=run)
-            except RuntimeError:
-                pass
+    try:
+        inputs = json.loads(_pactl("-f", "json", "list", "sink-inputs", run=run) or "[]")
+    except (RuntimeError, ValueError):
+        inputs = []
+    for si in inputs:
+        idx = str(si.get("index", ""))
+        if not idx.isdigit() or _ours((si.get("properties") or {}).get("node.name")):
+            continue                     # вихід нашого фільтра прив'язаний до динаміків — не чіпати
+        try:
+            _pactl("move-sink-input", idx, target, run=run)
+        except RuntimeError:
+            pass
 
 
 def to_tv(run=None):
@@ -73,8 +83,8 @@ def to_handheld(run=None):
     """Повернути звук на консоль (вихід, що був до телевізора). Повертає назву або None."""
     prev = C.load_json(STATE, {}).get("prev")
     names = [s.get("name") for s in sinks(run)]
-    if not prev or prev not in names:
-        prev = next((n for n in names if n and "hdmi" not in n.lower()), None)
+    if not prev or prev not in names or _ours(prev):
+        prev = next((n for n in names if n and "hdmi" not in n.lower() and not _ours(n)), None)
     if not prev:
         return None
     if _pactl("get-default-sink", run=run).strip() != prev:

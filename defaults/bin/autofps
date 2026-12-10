@@ -190,6 +190,14 @@ fi
 EXT_FG="$AUTOFPS_EXT_FG"
 WANT=0; FG_WANT=0; USE_LSFG=0
 log "mangohud=$USE_MANGO, генерація кадрів MAKO: $EXT_FG"
+# SteamOS (gamescope-session) ставить VKD3D_SWAPCHAIN_LATENCY_FRAMES=3, anti_lag MAKO лишає «чуже»
+# значення → DX12-гра випереджає показ на 3 кадри поверх утримання кадру генерацією. 1 — мінус 25–50 мс.
+if [ "$EXT_FG" = 1 ] && [ "$MODE" != "safe" ] && [ -f "$CFG/fg_low_latency" ]; then
+  case "${VKD3D_SWAPCHAIN_LATENCY_FRAMES:-}" in
+    ""|3) export VKD3D_SWAPCHAIN_LATENCY_FRAMES=1; log "MAKO FG: черга кадрів vkd3d 1 (менша затримка)";;
+    *) log "MAKO FG: VKD3D_SWAPCHAIN_LATENCY_FRAMES=$VKD3D_SWAPCHAIN_LATENCY_FRAMES (вибір користувача — не чіпаю)";;
+  esac
+fi
 
 printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"lsfg":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_fg":%d,"opti_method":"%s","ext_fg":%d,"fg_tool":"%s"}\n' \
   "$APPID" "$$" "$(date +%s)" "$MODE" "$USE_MANGO" "$USE_LSFG" "$WANT" "$FG_WANT" "$OPTI_DLL" "${OPTI_FG:-0}" "$OPTI_METHOD" "$EXT_FG" "$AUTOFPS_FG_TOOL" >"$CACHE/current.json"

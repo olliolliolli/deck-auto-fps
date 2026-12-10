@@ -30,6 +30,8 @@ import optiscaler as O  # noqa: E402
 import power as P  # noqa: E402
 import hlx as H  # noqa: E402
 import mako as M  # noqa: E402
+import energy as EN  # noqa: E402
+import advisor as ADV  # noqa: E402
 
 C.set_home(decky.DECKY_USER_HOME)
 HOME = C.HOME
@@ -101,6 +103,7 @@ DEFAULT_SETTINGS = {
     "fg_mode": "external",     # генерацією керує окремий плагін (MAKO) — AutoFPS лише враховує множник
     "mango_limiter": True,
     "no_deck_mode": True,      # SteamDeck=0 в іграх: повні налаштування графіки, кнопки Xbox, без урізаних пресетів Deck
+    "fg_low_latency": True,    # з MAKO: черга кадрів vkd3d-proton 1 замість 3 від SteamOS (−25…50 мс затримки)
     "lavd_ab": False,          # експеримент: планувальник CPU LAVD — порівняти з ним і без і лишити кращий
     "vrr_eco": False,
     "stable_mode": False,      # «Стабільний FPS і економія»: ліміт «Авто» замість VRR + найдешевше живлення, що його тримає
@@ -551,6 +554,9 @@ class Plugin:
         self.skip_since = 0
         self.thermal_owned = False
         self.sess_win = []
+        self.sess = None          # радник: зразки споживання цієї сесії
+        self.adv_t = self.adv_mako_t = self.adv_pd_t = 0.0
+        self.energy_last = None
         self.sched_variant = None
         self.boost_variant = None
         self.last_apply = 0.0
@@ -867,17 +873,19 @@ class Plugin:
             decky.logger.warning(f"прибирання залишків: {e!r}")
 
     def _write_flags(self):
-        """Прапорці для обгортки запуску (bash не читає JSON): ~/.config/autofps/no_deck_mode."""
-        path = os.path.join(CFG_DIR, "no_deck_mode")
-        try:
-            if self.settings.get("no_deck_mode", True):
-                os.makedirs(CFG_DIR, exist_ok=True)
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write("1")
-            elif os.path.exists(path):
-                os.remove(path)
-        except OSError as e:
-            decky.logger.warning(f"прапорці обгортки: {e}")
+        """Прапорці для обгортки запуску (bash не читає JSON): ~/.config/autofps/no_deck_mode,
+        fg_low_latency."""
+        for name in ("no_deck_mode", "fg_low_latency"):
+            path = os.path.join(CFG_DIR, name)
+            try:
+                if self.settings.get(name, True):
+                    os.makedirs(CFG_DIR, exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write("1")
+                elif os.path.exists(path):
+                    os.remove(path)
+            except OSError as e:
+                decky.logger.warning(f"прапорці обгортки: {e}")
 
     def _fg_next(self, appid, mult):
         """Рішення про генерацію кадрів для НАСТУПНОГО запуску (читає обгортка)."""
@@ -1559,6 +1567,13 @@ class Plugin:
                 or self.tdp_cur >= len(self.pw.levels) - 1 or getattr(self, "hot", False):
             return False
         self.tdp_floor = max(self.tdp_floor, self.tdp_cur)
+        try:
+            _ok, med, _g = self._perf_window(time.time())
+            if med and med >= 15 and self.tdp_key:
+                g = self.games.setdefault(str(self.appid), {})
+                g.setdefault("tdp_fps", {}).setdefault(self.tdp_key, {})[self.pw.key(self.tdp_cur)] = round(med, 1)
+        except Exception:  # noqa: BLE001
+            pass
         self._tdp_set(self.tdp_cur + 1, "(не тримало FPS)")
         if self.tdp_state == "descending":
             self.tdp_state = "settled"
@@ -2706,6 +2721,7 @@ class Plugin:
                     decky.logger.info(f"замір графіки при виході: {self.tm_pending[0]:.1f} FPS "
                                       f"({self.tm_pending[1]} вікон)")
                 self._memory_check()
+                self._advisor_end()
                 self.game_end_t = time.time()
                 crash = _load_json(os.path.join(CACHE_DIR, "last_crash.json"), None) or {}
                 self._sched_end(crashed=str(crash.get("appid")) == str(self.appid)
@@ -2719,10 +2735,15 @@ class Plugin:
             self._power_tick(now)
             return
         self._power_tick(now)
+        try:
+            self._advisor_tick(now)
+        except Exception:  # noqa: BLE001
+            decky.logger.exception("радник: зразок")
 
         if str(cur.get("appid")) != str(self.appid) or cur.get("pid") != self.pid:
             if self.appid is not None:
                 # гра перезапустила себе / лаунчер змінив процес — повернути все від попередньої сесії
+                self._advisor_end()
                 self._sched_end()
                 self._boost_end()
                 self._restore_display()
@@ -3102,6 +3123,7 @@ class Plugin:
                               "clock": self.gpu_cur, "min": self.gc.min, "max": self.gc.max,
                               "error": self.gc.error}},
             "battery": self._battery_info(),
+            "energy": self._energy_now(),
             "render": self._render_size(appid),
             "game_update": getattr(self, "game_update", None),
             "graphics_target": C.quality_target(eff, self.device),
@@ -3273,7 +3295,7 @@ class Plugin:
         return True
 
     def _after_setting(self, key, value):
-        if key == "no_deck_mode":
+        if key in ("no_deck_mode", "fg_low_latency"):
             self._write_flags()
         if key == "stable_mode":
             self.limit_user = None
@@ -3728,7 +3750,16 @@ class Plugin:
         import audio as AU
         a = str(appid or self.appid or "")
         return {"latency": AU.effective(a) if a else 0, "known": a in AU.KNOWN,
-                "choices": AU.CHOICES, "speakers_awake": AU.speakers_awake()}
+                "choices": AU.CHOICES, "speakers_awake": AU.speakers_awake(),
+                "boost": AU.boost_db(), "boost_choices": AU.BOOST_CHOICES}
+
+    async def set_speaker_boost(self, db):
+        import audio as AU
+        try:
+            r = await self._blocking(AU.set_speaker_boost, int(db))
+            return {"ok": True, "boost": r}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e), "boost": AU.boost_db()}
 
     async def set_audio_latency(self, appid, ms):
         import audio as AU
@@ -3763,6 +3794,235 @@ class Plugin:
             return {"ok": True}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
+
+    # ---------------- Радник: на що йде енергія і що реально заощадить (advisor.py, energy.py)
+
+    ADVICE_FILE = os.path.join(CFG_DIR, "advice_state.json")
+    SESSIONS_FILE = os.path.join(CFG_DIR, "sessions.jsonl")
+
+    def _advisor_tick(self, now):
+        """Раз на 5 с чистої гри — зразок споживання (sysfs, <1 мс); частка MAKO — раз на 30 с у фоні."""
+        if not self.appid or now - getattr(self, "adv_t", 0) < ADV.SAMPLE_S or \
+                self.phase not in ("locked", "manual"):
+            return
+        self.adv_t = now
+        if self.tdp_cur is not None and now - self.tdp_last < 15:
+            return                                   # щойно перемкнули профіль — ще перехідне
+        ok, med, gpu = self._perf_window(now)
+        if not ok:
+            return
+        if getattr(self, "sess", None) is None or self.sess.appid != str(self.appid):
+            self.sess = ADV.SessAgg(self.appid, self.game_started)
+        w, _wh, dis = P.battery_power()
+        s = EN.snapshot(w, dis)
+        prof = self.pw.key(self.tdp_cur) if self.tdp_cur is not None and self.pw.levels else "?"
+        s.update(prof=prof, ac=bool(self.ac), dis=dis, fps=med, gpu=gpu,
+                 charge_w=(w if self.ac and not dis else None))
+        self.sess.add(s, now)
+        self.energy_last = dict(s, t=now, mako=(self.energy_last or {}).get("mako"))
+        if self.ac and now - getattr(self, "adv_pd_t", 0) > 60:
+            self.adv_pd_t = now
+            self.pd_w = EN.pd_contract()
+        if self._mako_active() and now - getattr(self, "adv_mako_t", 0) >= 30:
+            self.adv_mako_t = now
+            sess, pid = self.sess, self.pid
+            if not hasattr(self, "mako_share"):
+                self.mako_share = EN.MakoShare()
+
+            def job():
+                share = self.mako_share.sample(int(pid or 0))
+                if share is not None:
+                    sess.add_mako(share)
+                    if self.energy_last is not None:
+                        self.energy_last["mako"] = round(share, 3)
+            self._run_io(job)
+
+    def _energy_now(self):
+        e = getattr(self, "energy_last", None)
+        if not e or not self.appid or time.time() - e.get("t", 0) > 30:
+            return None
+        return {k: (round(v, 1) if isinstance(v, float) else v) for k, v in e.items()
+                if k in ("sys", "soc", "gfx", "cpu", "misc", "rest", "br", "throttle", "mako", "prof")}
+
+    def _advisor_end(self):
+        sess, self.sess = getattr(self, "sess", None), None
+        if not sess or not self.appid:
+            return
+        try:
+            self._advisor_finish(sess)
+        except Exception:  # noqa: BLE001
+            decky.logger.exception("радник: підсумок сесії")
+
+    def _adv_ctx(self, appid, tune, model):
+        g = self.games.get(appid) or {}
+        tkey = self.tdp_key or self._tdp_saved_key()
+        tkey = tkey.replace(":ac:", ":bat:")
+        levels = [self.pw.key(i) for i in range(len(self.pw.levels))] if self.pw.available else []
+        s = self.settings
+        vrr = self._vrr()
+        managed = bool(s.get("stable_mode")) or (s.get("auto_tdp", "battery") != "off"
+                                                 and (not vrr or s.get("vrr_eco")))
+        return {"levels": levels if managed else [], "tdp_w": (g.get("tdp_w") or {}).get(tkey),
+                "tdp_fps": (g.get("tdp_fps") or {}).get(tkey), "spl": dict(P.PowerCtl.spl),
+                "wh_full": EN.battery_full_wh(), "tune": tune, "model": model,
+                "pd_w": getattr(self, "pd_w", None), "eco": g.get("eco")}
+
+    def _advisor_finish(self, sess):
+        appid = str(self.appid)
+        tune = self._tune_entry(appid) or {}
+        r = getattr(self, "reader", None)
+        mem = {}
+        if r is not None and getattr(r, "swap_min", None) is not None:
+            vals = sorted(getattr(r, "swap_vals", []) or [])
+            mem = {"swap_min": round(r.swap_min, 2),
+                   "swap_med": round(vals[len(vals) // 2], 2) if vals else round(r.swap_min, 2),
+                   "spikes": getattr(r, "spikes", 0), "spikes_mem": getattr(r, "spikes_mem", 0)}
+        hg = H.load_game(appid) or {}
+        mk = M.profile(self.ac, appid) if self._mako_active() else {}
+        info = {"base": self.base, "mult": self.mult, "mode": self._mode(), "tv": bool(self.device.get("tv")),
+                "tune": {k: tune.get(k) for k in ("level", "steps", "bound", "user_level", "mem_drop",
+                                                  "engine", "converged")},
+                "hlx": {"route": hg.get("route") if hg.get("enabled") else None, "ratio": hg.get("ratio")},
+                "mako": {"mult": self.sfg, "perf": bool(mk.get("performance_mode"))} if mk else {},
+                "mem": mem}
+        rec = sess.finalize(info)
+        try:
+            os.makedirs(CFG_DIR, exist_ok=True)
+            lines = []
+            if os.path.isfile(self.SESSIONS_FILE):
+                with open(self.SESSIONS_FILE, encoding="utf-8") as f:
+                    lines = f.read().splitlines()[-299:]
+            lines.append(json.dumps(rec, ensure_ascii=False))
+            with open(self.SESSIONS_FILE, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError as e:
+            decky.logger.warning(f"радник: sessions.jsonl: {e}")
+        st = _load_json(self.ADVICE_FILE, {})
+        st["model"] = ADV.learn_backlight(st.get("model"), rec.get("bl_pairs"))
+        gs = st.setdefault("games", {}).setdefault(appid, {})
+        ctx = self._adv_ctx(appid, tune, st["model"])
+        items = ADV.advise(rec, ctx)
+        key, row = ADV.main_prof(rec)
+        if row:
+            gs["last"] = dict(row, prof=key, mako=rec.get("mako_share"), thr=rec.get("thr"),
+                              t=int(time.time()), dur=rec.get("dur"))
+        eco = (self.games.get(appid) or {}).get("eco") or {}
+        if eco.get("state") == "trial":
+            res = ADV.eco_result(rec, eco, ctx["wh_full"])
+            if res and res["worth"]:
+                eco.update(state="kept", result=res)
+                _save_json(GAMES_FILE, self.games)
+                self._notify("AutoFPS: економ працює",
+                             f"−{res['dw']:.1f} Вт ({res['w']:.0f} Вт), +{res['dm']} хв від батареї. "
+                             "Не подобається картинка — AutoFPS → Гра → «Як було»")
+            elif res:
+                self._eco_revert(appid)
+                self._notify("AutoFPS: економ не дав ефекту",
+                             f"Споживання майже те саме ({res['w']:.0f} Вт) — повернув графіку і живлення як було")
+        eco = (self.games.get(appid) or {}).get("eco") or {}
+        if eco.get("state") == "kept" and eco.get("result"):
+            r_ = eco["result"]
+            items.insert(0, {"id": "eco_kept", "title": f"Економ: −{r_['dw']:.1f} Вт, +{r_['dm']} хв",
+                             "body": f"Графіка на {eco.get('to_level', 0) - eco.get('from_level', 0)} сход. нижче, "
+                                     "тихіший профіль живлення. Не подобається картинка — поверни",
+                             "sig": f"eco:{eco.get('t')}", "gain_w": r_["dw"], "gain_min": r_["dm"],
+                             "action": {"kind": "eco_revert", "label": "Як було"}, "toast": False, "prio": 1000})
+        gs["items"], gs["t"] = items, int(time.time())
+        gst = gs.setdefault("st", {})
+        it = ADV.pick_toast(ADV.visible(items, gst), gst)
+        if it:
+            now = time.time()
+            gst["_toast_t"] = now
+            gst.setdefault(it["id"], {}).update(toast_sig=it["sig"], toast_t=now)
+            self._notify(f"AutoFPS: {it['title']}", it["body"] + "\n(AutoFPS → Гра → Порада)")
+        _save_json(self.ADVICE_FILE, st)
+        decky.logger.info(f"радник: {appid} — {len(items)} порад, "
+                          + ", ".join(f"{i['id']}" for i in items))
+
+    def _eco_trial(self, appid, act):
+        e = self._tune_entry(appid)
+        if not e:
+            raise RuntimeError("гру ще не підбирали — спершу зіграй з AutoFPS")
+        old = int(e.get("level") or 0)
+        new = min(int(e.get("steps") or 12) - 1, old + int(act.get("steps") or 1))
+        if new <= old:
+            raise RuntimeError("графіку нижче знижувати нікуди")
+        self._modify_tune(appid, lambda x: x.update(level=new))
+        g = self.games.setdefault(appid, {})
+        saved = g.setdefault("tdp", {})
+        from_tdp = {k: v for k, v in saved.items() if ":bat:" in k}
+        for k in from_tdp:
+            saved.pop(k, None)             # інакше підбір живлення одразу поставить старий профіль
+        g["eco"] = {"state": "trial", "from_level": old, "to_level": new, "from_tdp": from_tdp,
+                    "base_w": act.get("base_w"), "t": int(time.time())}
+        _save_json(GAMES_FILE, self.games)
+        decky.logger.info(f"радник: економ для {appid}: сходинка {old + 1} → {new + 1}, профіль — підбір заново")
+        return f"Графіка {old + 1} → {new + 1} сходинка з наступного запуску; живлення підбереться тихіше"
+
+    def _eco_revert(self, appid):
+        g = self.games.get(appid) or {}
+        eco = g.pop("eco", None)
+        if not eco:
+            return "Економ не був увімкнений"
+        frm = int(eco.get("from_level") or 0)
+        self._modify_tune(appid, lambda x: x.update(level=frm))
+        g.setdefault("tdp", {}).update(eco.get("from_tdp") or {})
+        _save_json(GAMES_FILE, self.games)
+        return f"Повернуто: сходинка графіки {frm + 1} і колишнє живлення — з наступного запуску"
+
+    async def advice(self, appid=None):
+        appid = str(appid or self._last_app() or "")
+        st = _load_json(self.ADVICE_FILE, {})
+        gs = (st.get("games") or {}).get(appid) or {}
+        return {"appid": appid, "items": ADV.visible(gs.get("items") or [], gs.get("st") or {}),
+                "last": gs.get("last"), "t": gs.get("t"),
+                "eco": ((self.games.get(appid) or {}).get("eco") or {}).get("state")}
+
+    async def advice_apply(self, appid, id_):
+        appid = str(appid)
+        st = _load_json(self.ADVICE_FILE, {})
+        gs = (st.get("games") or {}).get(appid) or {}
+        it = next((i for i in gs.get("items") or [] if i.get("id") == id_), None)
+        if not it or not it.get("action"):
+            return {"ok": False, "message": "Порада вже неактуальна"}
+        kind = it["action"].get("kind")
+        try:
+            if kind == "eco_trial":
+                msg = self._eco_trial(appid, it["action"])
+            elif kind == "eco_revert":
+                msg = self._eco_revert(appid)
+            elif kind == "mem_drop":
+                if not self._modify_tune(appid, lambda e: e.update(mem_drop=max(1, int(e.get("mem_drop") or 0)))):
+                    raise RuntimeError("гру ще не підбирали")
+                msg = "Текстури на рівень нижче — з наступного запуску"
+            elif kind == "render50":
+                await self._blocking(H.set_ratio, appid, 2.0)
+                msg = "Рендер 50 % (FSR 4) — з наступного запуску гри"
+            else:
+                return {"ok": False, "message": "Невідома дія"}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "message": f"Не вдалося: {e}"}
+        gs["items"] = [i for i in gs.get("items") or [] if i.get("id") != id_]
+        gs.setdefault("st", {})[id_] = {"sig": it["sig"], "applied": int(time.time()),
+                                        "until": time.time() + 30 * 86400}
+        _save_json(self.ADVICE_FILE, st)
+        decky.logger.info(f"радник: {appid} застосовано {id_} — {msg}")
+        return {"ok": True, "message": msg}
+
+    async def advice_dismiss(self, appid, id_, days=None):
+        """«Не зараз» (days) або «Не показувати» (None — доки порада та сама)."""
+        appid = str(appid)
+        st = _load_json(self.ADVICE_FILE, {})
+        gs = st.setdefault("games", {}).setdefault(appid, {})
+        it = next((i for i in gs.get("items") or [] if i.get("id") == id_), None)
+        rec = {"sig": (it or {}).get("sig")}
+        if days:
+            rec["until"] = time.time() + float(days) * 86400
+        else:
+            rec["never"] = True
+        gs.setdefault("st", {})[id_] = rec
+        _save_json(self.ADVICE_FILE, st)
+        return True
 
     # ---------------- «Перевірити оновлення» (AutoFPS, MAKO, FSR 4 Lite) — на вимогу
 
