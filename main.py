@@ -1558,7 +1558,11 @@ class Plugin:
         if not self.appid or self.tdp_cur is None:
             return
         g = self.games.setdefault(str(self.appid), {})
-        g.setdefault("tdp", {})[self.tdp_key or self._tdp_saved_key()] = self.pw.key(self.tdp_cur)
+        key = self.tdp_key or self._tdp_saved_key()
+        eco = g.get("eco") or {}
+        if eco.get("state") == "trial" and eco.get("t", 0) > self.game_started and self._bat_key(key):
+            return                          # економ увімкнено під час цієї гри — підбір з наступного запуску
+        g.setdefault("tdp", {})[key] = self.pw.key(self.tdp_cur)
         _save_json(GAMES_FILE, self.games)
 
     def _tdp_rescue(self):
@@ -2447,7 +2451,8 @@ class Plugin:
         key = self._level_key()
         old = self.games.get(key) or {}
         self.games[key] = {
-            **{k: old[k] for k in ("tdp", "gpu", "gpu_fail", "gpu_starved", "drop_pending") if k in old},
+            **{k: old[k] for k in ("tdp", "tdp_w", "tdp_fps", "eco", "gpu", "gpu_fail", "gpu_starved",
+                                   "drop_pending") if k in old},
             "base": base, "mult": mult,
             "native_p10": round(self.native_p10, 1),
             "device": self.device["id"], "updated": int(time.time()),
@@ -3830,7 +3835,7 @@ class Plugin:
                 self.mako_share = EN.MakoShare()
 
             def job():
-                share = self.mako_share.sample(int(pid or 0))
+                share = self.mako_share.sample(int(pid or 0))      # pid обгортки: гра й MAKO — нащадки
                 if share is not None:
                     sess.add_mako(share)
                     if self.energy_last is not None:
@@ -3878,7 +3883,10 @@ class Plugin:
                    "swap_med": round(vals[len(vals) // 2], 2) if vals else round(r.swap_min, 2),
                    "spikes": getattr(r, "spikes", 0), "spikes_mem": getattr(r, "spikes_mem", 0)}
         hg = H.load_game(appid) or {}
-        mk = M.profile(self.ac, appid) if self._mako_active() else {}
+        try:
+            mk = M.profile(self.ac, appid) if self._mako_active() else {}
+        except Exception:  # noqa: BLE001
+            mk = {}
         info = {"base": self.base, "mult": self.mult, "mode": self._mode(), "tv": bool(self.device.get("tv")),
                 "tune": {k: tune.get(k) for k in ("level", "steps", "bound", "user_level", "mem_drop",
                                                   "engine", "converged")},
@@ -3912,11 +3920,13 @@ class Plugin:
             if res and res["worth"]:
                 eco.update(state="kept", result=res)
                 _save_json(GAMES_FILE, self.games)
+                gs.setdefault("st", {})["_toast_t"] = time.time()
                 self._notify("AutoFPS: економ працює",
                              f"−{res['dw']:.1f} Вт ({res['w']:.0f} Вт), +{res['dm']} хв від батареї. "
                              "Не подобається картинка — AutoFPS → Гра → «Як було»")
             elif res:
                 self._eco_revert(appid)
+                gs.setdefault("st", {})["_toast_t"] = time.time()
                 self._notify("AutoFPS: економ не дав ефекту",
                              f"Споживання майже те саме ({res['w']:.0f} Вт) — повернув графіку і живлення як було")
         eco = (self.games.get(appid) or {}).get("eco") or {}
@@ -3950,14 +3960,21 @@ class Plugin:
         self._modify_tune(appid, lambda x: x.update(level=new))
         g = self.games.setdefault(appid, {})
         saved = g.setdefault("tdp", {})
-        from_tdp = {k: v for k, v in saved.items() if ":bat:" in k}
+        from_tdp = {k: v for k, v in saved.items() if self._bat_key(k)}
         for k in from_tdp:
             saved.pop(k, None)             # інакше підбір живлення одразу поставить старий профіль
         g["eco"] = {"state": "trial", "from_level": old, "to_level": new, "from_tdp": from_tdp,
-                    "base_w": act.get("base_w"), "t": int(time.time())}
+                    "base_w": act.get("base_w"), "base_soc": act.get("base_soc"), "base": act.get("base"),
+                    "t": int(time.time())}
         _save_json(GAMES_FILE, self.games)
         decky.logger.info(f"радник: економ для {appid}: сходинка {old + 1} → {new + 1}, профіль — підбір заново")
         return f"Графіка {old + 1} → {new + 1} сходинка з наступного запуску; живлення підбереться тихіше"
+
+    @staticmethod
+    def _bat_key(k):
+        """Ключ збереженого живлення консолі від батареї (не ТВ і не зарядка)."""
+        parts = str(k).split(":")
+        return len(parts) >= 3 and parts[-2] == "bat" and not any(p.startswith("tv") for p in parts)
 
     def _eco_revert(self, appid):
         g = self.games.get(appid) or {}

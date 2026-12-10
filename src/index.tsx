@@ -328,9 +328,13 @@ function GameCard({ appid, running, enabled }: { appid: number | null; running: 
 function AdviceCard({ appid, running }: { appid: number | null; running: boolean }) {
   const [adv, setAdv] = useState<AdviceResp | null>(null);
   const [busy, setBusy] = useState(false);
+  const seq = useRef(0);
   const load = () => {
+    const n = ++seq.current;
     if (appid === null) return setAdv(null);
-    getAdvice(appid).then(setAdv).catch(() => setAdv(null));
+    getAdvice(appid)
+      .then((r) => n === seq.current && setAdv(r))
+      .catch(() => n === seq.current && setAdv(null));
   };
   useEffect(load, [appid, running]);
   const it = adv?.items?.[0];
@@ -389,8 +393,15 @@ function EnergySection({ st }: { st: Status }) {
   const appid = useSelected();
   const [adv, setAdv] = useState<AdviceResp | null>(null);
   useEffect(() => {
-    if (appid === null) return setAdv(null);
-    getAdvice(appid).then(setAdv).catch(() => setAdv(null));
+    let alive = true;
+    if (appid === null) setAdv(null);
+    else
+      getAdvice(appid)
+        .then((r) => alive && setAdv(r))
+        .catch(() => alive && setAdv(null));
+    return () => {
+      alive = false;
+    };
   }, [appid, !!st.appid]);
   const live = st.energy;
   const e: (Energy & { fps?: number }) | null | undefined = live?.soc != null ? live : adv?.last;
@@ -1365,7 +1376,7 @@ function MakoTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           <PanelSectionRow>
             <ToggleField
               label="Менша затримка (черга 1 кадр)"
-              description="SteamOS тримає для DX12-ігор чергу з 3 кадрів, а генерація додає ще пів кадру. Черга 1 — мінус ~25–50 мс без зміни генерації. Діє з наступного запуску гри"
+              description="SteamOS тримає для DX12-ігор чергу з 3 кадрів, а генерація додає ще пів кадру. Черга 1 — мінус ~25–50 мс без зміни генерації; у грі на межі GPU FPS може трохи знизитись (AutoFPS перевиміряє). Діє з наступного запуску гри"
               checked={st.settings.fg_low_latency ?? true}
               onChange={(v: boolean) => update("fg_low_latency", v)}
             />
@@ -1499,15 +1510,21 @@ function SoundSection() {
             onPick={async (id) => {
               if (busy) return;
               setBusy(true);
-              const r = await setSpeakerBoost(Number(id));
-              setBoost(r.boost);
-              toaster.toast({ title: "AutoFPS", body: r.ok ? (r.boost ? `Динаміки +${r.boost} дБ` : "Підсилення вимкнено") : `Не вдалося: ${r.error}` });
-              setBusy(false);
+              try {
+                const r = await setSpeakerBoost(Number(id));
+                setBoost(r.boost);
+                toaster.toast({ title: "AutoFPS", body: r.ok ? (r.boost ? `Динаміки +${r.boost} дБ` : "Підсилення вимкнено") : `Не вдалося: ${r.error}` });
+              } catch (e) {
+                toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e)}` });
+              } finally {
+                setBusy(false);
+              }
             }}
           />
           <Note>
             Лише вбудовані динаміки: підсилення з м'яким обмежувачем (без хрипу на вибухах) і зрізом басу, якого динаміки не відтворюють.
-            Звук чутно й на низьких кроках повзунка. Навушники, HDMI, Bluetooth — без змін. +12 — найгучніше, можливе спотворення
+            Звук чутно й на низьких кроках повзунка. Навушники, HDMI, Bluetooth — без змін. Почни з +6; +12 — найгучніше, але
+            динаміки працюють на межі (можливе спотворення й нагрів на повній гучності)
           </Note>
         </>
       )}

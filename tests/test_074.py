@@ -177,6 +177,61 @@ class EcoTrial(unittest.TestCase):
         self.assertFalse(r["worth"])
 
 
+class ReviewFixes(unittest.TestCase):
+    def test_remember_keeps_eco(self):
+        tmp = tempfile.mkdtemp()
+        orig = main.GAMES_FILE
+        main.GAMES_FILE = os.path.join(tmp, "g.json")
+        try:
+            p = main.Plugin.__new__(main.Plugin)
+            p.appid, p.base, p.mult, p.native_p10 = "7", 40, 2, 41.0
+            p.device = {"id": "legion_go_s"}
+            p.games = {"7": {"eco": {"state": "trial"}, "tdp_w": {"k": {}}, "tdp_fps": {"k": {}}, "tdp": {}}}
+            p._remember()
+            for k in ("eco", "tdp_w", "tdp_fps"):
+                self.assertIn(k, p.games["7"])
+        finally:
+            main.GAMES_FILE = orig
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_bat_key(self):
+        B = main.Plugin._bat_key
+        self.assertTrue(B("legion_go_s:bat:80"))
+        self.assertFalse(B("legion_go_s:ac:80"))
+        self.assertFalse(B("legion_go_s:tv120:bat:60"))
+
+    def test_tdp_save_skips_trial_started_mid_game(self):
+        p = main.Plugin.__new__(main.Plugin)
+        p.appid, p.tdp_cur, p.tdp_key, p.game_started = "7", 3, "legion_go_s:bat:80", 100.0
+        p.games = {"7": {"eco": {"state": "trial", "t": 200}, "tdp": {}}}
+        p._tdp_save()
+        self.assertEqual(p.games["7"]["tdp"], {})
+
+    def test_mako_share_tree(self):
+        orig = (EN.comm, EN.drm_engine_ns, EN.drm_fds)
+        names = {10: "SB.exe", 11: "mako-fg-host", 12: "wineserver"}
+        ns = {10: [1000], 11: [100]}
+        EN.comm = lambda p: names.get(p, "")
+        EN.drm_fds = lambda p: ["3"]
+        EN.drm_engine_ns = lambda p, fds: (ns[p].pop(0) if ns.get(p) else None)
+        try:
+            m = EN.MakoShare()
+            self.assertIsNone(m.sample(1, now=1, tree=[10, 11, 12]))
+            ns.update({10: [1900], 11: [200]})
+            self.assertAlmostEqual(m.sample(1, now=2, tree=[10, 11, 12]), 0.1)
+        finally:
+            (EN.comm, EN.drm_engine_ns, EN.drm_fds) = orig
+
+    def test_eco_result_uses_apu(self):
+        eco = {"base_w": 36.2, "base_soc": 25.0, "base": 40}
+        r = ADV.eco_result(rec(sys_w=33.0, soc=25.0, br=20), eco, 54.0)     # лише яскравість
+        self.assertFalse(r["worth"])
+        r = ADV.eco_result(rec(sys_w=27.0, soc=16.0, base=30), eco, 54.0)   # нижчий ліміт FPS
+        self.assertFalse(r["worth"])
+        r = ADV.eco_result(rec(sys_w=27.0, soc=16.0), eco, 54.0)
+        self.assertTrue(r["worth"])
+
+
 class Boost(unittest.TestCase):
     def test_speaker_sink_and_config(self):
         sinks = [{"name": "alsa_output.pci-0000_c3_00.6.HiFi__Headphones__sink",
@@ -212,6 +267,12 @@ class Boost(unittest.TestCase):
             self.assertEqual(AU.boost_db(), 12)
             self.assertEqual(AU.set_speaker_boost(0), 0)
             self.assertEqual(AU.boost_db(), 0)
+            AU.set_speaker_boost(6, sleep=lambda s: None)
+            AU._restart = lambda u: (_ for _ in ()).throw(RuntimeError("timeout")) if AU.boost_db() == 9 else None
+            with self.assertRaises(RuntimeError):
+                AU.set_speaker_boost(9, sleep=lambda s: None)
+            self.assertEqual(AU.boost_db(), 6)                              # повернуто попередні +6
+            AU._restart = lambda u: calls.append(u)
             AU._foreign_filters = lambda: ["valve-eq.conf"]
             with self.assertRaises(RuntimeError):
                 AU.set_speaker_boost(9)

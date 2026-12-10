@@ -54,9 +54,9 @@ def throttle_kind(bits):
     4–7 — температура. Повертає 'power' / 'hot' / None."""
     if not bits:
         return None
-    if bits & 0xF0:
+    if bits & 0x670:                 # THM_CORE/GFX/SOC (4–6), PROCHOT (9–10)
         return "hot"
-    if bits & 0x0F:
+    if bits & 0x198F:                # SPL / FPPT / SPPT / SPPT_APU (0–3), TDC (7–8), EDC (11–12)
         return "power"
     return None
 
@@ -149,6 +149,36 @@ def drm_engine_ns(pid, fds):
     return parse_fdinfo(texts) if texts else None
 
 
+def _ppid_map():
+    kids = {}
+    for st in glob.glob("/proc/[0-9]*/stat"):
+        try:
+            with open(st) as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            kids.setdefault(ppid, []).append(int(st.split("/")[2]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return kids
+
+
+def descendants(root, kids=None):
+    kids = _ppid_map() if kids is None else kids
+    out, todo = [], [root]
+    while todo:
+        for c in kids.get(todo.pop(), []):
+            out.append(c)
+            todo.append(c)
+    return out
+
+
+def comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
 class MakoShare:
     """Частка MAKO (mako-fg-host) у роботі GPU разом з грою: Δнс MAKO / Δнс (гра + MAKO)."""
 
@@ -165,15 +195,18 @@ class MakoShare:
             self.fds[pid] = c
         return c[1]
 
-    def sample(self, game_pid, now=None):
+    def sample(self, root_pid, now=None, tree=None):
+        """root_pid — процес обгортки AutoFPS: гра (через pressure-vessel) і mako-fg-host — його нащадки."""
         now = now or time.time()
-        mako = find_pids("mako-fg-host")
-        if not game_pid or not mako:
+        tree = descendants(root_pid) if tree is None and root_pid else (tree or [])
+        mako = [p for p in tree if comm(p) == "mako-fg-host"]
+        if not mako:
             self.prev = None
             return None
-        g = drm_engine_ns(game_pid, self._fds(game_pid, now))
+        self.fds = {p: c for p, c in self.fds.items() if p in tree}      # мертві pid — геть
+        g = sum(drm_engine_ns(p, self._fds(p, now)) or 0 for p in tree if p not in mako)
         m = sum(drm_engine_ns(p, self._fds(p, now)) or 0 for p in mako)
-        if g is None:
+        if not g:
             return None
         prev, self.prev = self.prev, (g, m)
         if not prev:

@@ -219,7 +219,8 @@ def advise(rec, ctx):
                         f"сход{'инку' if n == 1 else 'инки'} нижче дозволить тихіший профіль живлення: "
                         f"{est}{w_new:.0f} Вт, {base} FPS ті самі. Спробую в наступній грі; не сподобається — «Як було»",
                         f"{key}>{lower}:{n}:{round(dw)}", gain_w=dw, gain_min=dm,
-                        action={"kind": "eco_trial", "steps": n, "from": key, "to": lower, "base_w": row["sys"], "label": "Спробувати"}, prio=dm or dw * 5))
+                        action={"kind": "eco_trial", "steps": n, "from": key, "to": lower, "base_w": row["sys"], "base_soc": row["soc"],
+                                "base": base, "label": "Спробувати"}, prio=dm or dw * 5))
 
     # 2. Підкачка: текстури на рівень нижче
     mem = rec.get("mem") or {}
@@ -289,10 +290,13 @@ def eco_result(rec, eco, wh_full):
     w0 = eco.get("base_w")
     if not w0:
         return None
-    dw = w0 - row["sys"]
-    dm = (battery_minutes(wh_full, row["sys"]) or 0) - (battery_minutes(wh_full, w0) or 0)
+    soc0 = eco.get("base_soc")
+    # за APU (×втрати VRM), а не за всією системою: яскравість екрана не змішується з ефектом економу
+    dw = (soc0 - row["soc"]) * VRM_LOSS if soc0 and row.get("soc") is not None else w0 - row["sys"]
+    dm = (battery_minutes(wh_full, w0 - dw) or 0) - (battery_minutes(wh_full, w0) or 0)
+    same_fps = int(rec.get("base") or 0) >= int(eco.get("base") or 0)     # нижчий ліміт — не заслуга економу
     return {"prof": key, "w": row["sys"], "dw": round(dw, 1), "dm": dm, "fps": row.get("fps"),
-            "worth": dw >= 1.5}
+            "worth": dw >= 1.5 and same_fps}
 
 
 def visible(items, state, now=None):

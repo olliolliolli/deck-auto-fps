@@ -220,20 +220,34 @@ def set_speaker_boost(db, sleep=None, wait_s=6.0):
     foreign = _foreign_filters()
     if foreign:
         raise RuntimeError("SteamOS уже має свій фільтр динаміків (" + ", ".join(foreign)[:80] + ") — не накладаю другий")
+    prev = None
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            prev = f.read()
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, "w", encoding="utf-8") as f:
         f.write(boost_config(sink, db))
-    _restart(["filter-chain"])
-    t = 0.0
-    while t < wait_s:
-        if _boost_live():
-            return db
-        sleep(0.5)
-        t += 0.5
-    os.remove(p)
+    live = False
     try:
         _restart(["filter-chain"])
-    finally:
+        t = 0.0
+        while t < wait_s and not live:
+            live = _boost_live()
+            if not live:
+                sleep(0.5)
+                t += 0.5
+    except Exception:  # noqa: BLE001
+        live = False
+    if live:
+        return db
+    if prev is None:                         # повернути як було: попереднє підсилення або без нього
+        os.remove(p)
+    else:
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(prev)
+    try:
+        _restart(["filter-chain"])
+    except Exception:  # noqa: BLE001
         pass
     raise RuntimeError("фільтр не запустився — повернув як було")
 
