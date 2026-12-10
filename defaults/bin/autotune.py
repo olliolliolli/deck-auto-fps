@@ -1167,7 +1167,200 @@ class OptiRatioAdapter:
         return f"рендер FSR 4: {round(100 / r)} %" if r else "рендер FSR 4: як у грі"
 
 
-ADAPTERS = [UnrealAdapter, UnityAdapter, REEngineAdapter]
+# ------------------------------------------------------------------ Saber Swarm (Space Marine 2)
+
+# наш ключ → (Ref у меню, шкала uid від найдешевшого, ключі в video_quality.cfg)
+SWARM_KEYS = {
+    "render":   ("renderResolutionPresetRef",
+                 ["ULTRA_PERFORMANCE", "PERFORMANCE", "BALANCED", "QUALITY", "NATIVE"], ["RenderResolutionPreset"]),
+    "shadows":  ("shadowsQualityRef", ["LOW", "MEDIUM", "HIGH"], ["ShadowsQuality"]),
+    "ssr":      ("ssrQualityRef", ["OFF", "LOW", "HIGH"], ["SSRQuality"]),
+    "fog":      ("fogVolumesQualityRef", ["LOW", "MEDIUM", "HIGH"], ["FogVolumesQuality"]),
+    "effects":  ("effectsQualityRef", ["LOW", "MEDIUM", "HIGH"], ["EffectsQuality"]),
+    "ssao":     ("ssaoQualityRef", ["OFF", "LOW", "HIGH"], ["SSAOQuality"]),
+    "details":  ("detailsQualityRef", ["LOW", "MEDIUM", "HIGH", "ULTRA"], ["DetailsQuality"]),
+    "textures": ("texturesQualityRef", ["LOW", "MEDIUM", "HIGH", "ULTRA"], ["TexturesQuality"]),
+}
+SWARM_GPU_ORDER = ["ssr", "shadows", "fog", "effects", "ssao", "details"]
+SWARM_CPU_REFS = ["swarmQualityRef", "physicsQualityRef", "clothQualityRef"]    # лише до LOW (значення відоме)
+SWARM_LABELS = {"render": "рендер", "shadows": "тіні", "ssr": "SSR", "fog": "туман", "effects": "ефекти",
+                "ssao": "SSAO", "details": "деталі", "textures": "текстури"}
+SWARM_RENDER_MIN = 1          # нижче PERFORMANCE (ULTRA_PERFORMANCE) — лише в самому кінці драбини
+
+
+class SwarmAdapter:
+    """Space Marine 2: меню (platform_usr_settings.cfg) + робочий файл (video_quality.cfg, SSF1)."""
+    engine = "swarm"
+    lowres_supported = False
+    ceiling_from_user = True            # підвищив графіку в меню гри — це нова стеля підбору
+    no_lock = True                      # гра переписує обидва файли на виході — «лише читання» зламає меню
+
+    def __init__(self, install, compat, device):
+        self.install, self.compat, self.device = install, compat, device
+        self.appid = ""
+
+    @staticmethod
+    def detect(install):
+        return os.path.isdir(os.path.join(install, "client_pc", "root")) and \
+            bool(glob.glob(os.path.join(install, "Warhammer 40000 Space Marine 2*.exe")))
+
+    def _root(self):
+        return os.path.join(user_root(self.compat), "AppData", "Local", "Saber", "Space Marine 2", "storage")
+
+    def locate(self):
+        c = glob.glob(os.path.join(self._root(), "user", "*", "MainLocal", "config", "platform_usr_settings.cfg"))
+        return max(c, key=os.path.getmtime) if c else None
+
+    def _vq_path(self):
+        return os.path.join(self._root(), "platform", "config", "video_quality.cfg")
+
+    @staticmethod
+    def _load(cfg):
+        import json
+        with open(cfg, encoding="utf-8") as f:
+            return json.load(f)
+
+    def _vq(self):
+        import json
+        import ssf
+        p = self._vq_path()
+        try:
+            with open(p, "rb") as f:
+                return json.loads(ssf.decode(f.read())).get("VideoQuality", {})
+        except (OSError, ValueError):
+            return {}
+
+    def read(self, cfg):
+        video = (self._load(cfg).get("PlatformUserSettings") or {}).get("Video") or {}
+        vq = self._vq()
+        out = {}
+        for k, (ref, scale, vkeys) in SWARM_KEYS.items():
+            r = video.get(ref)
+            uid = str(r.get("uid", "")).upper() if isinstance(r, dict) else ""
+            if not uid and vkeys and isinstance(vq.get(vkeys[0]), str):
+                uid = vq[vkeys[0]].upper()              # null у меню — діє значення з робочого файлу
+            if uid in scale:
+                out[k] = str(scale.index(uid))
+            elif uid:
+                out[k] = uid                            # напр. DYNAMIC_RESOLUTION — не числом
+        for ref in SWARM_CPU_REFS:
+            r = video.get(ref)
+            if isinstance(r, dict) and r.get("uid"):
+                out["cpu." + ref] = str(r["uid"]).upper()
+        return out
+
+    def ladder(self, original, lowres=None):
+        cur = {k: v for k, v in original.items()}
+        steps = [dict(cur)]
+        if getattr(self, "bound", None) == "cpu":
+            nxt = dict(cur)
+            for k in list(nxt):
+                if k.startswith("cpu.") and nxt[k] != "LOW":
+                    nxt[k] = "LOW"
+            for k in ("details", "effects"):
+                if k in nxt and nxt[k].isdigit() and int(nxt[k]) > 0:
+                    nxt[k] = str(int(nxt[k]) - 1)
+            if nxt != cur:
+                steps.append(nxt)
+            return steps
+        render = cur.get("render")
+        if render is not None and not render.isdigit():
+            cur["render"] = render = "3"                # динамічна роздільність → «Якість» як стеля
+            steps = [dict(cur)]
+        for _ in range(24):
+            changed = 0
+            for k in SWARM_GPU_ORDER:
+                v = cur.get(k)
+                if v is not None and v.isdigit() and int(v) > 0:
+                    cur[k] = str(int(v) - 1)
+                    changed += 1
+                    if changed == 2:                    # не більше двох змін на сходинку
+                        break
+            if not changed:
+                r = cur.get("render")
+                if r is not None and r.isdigit() and int(r) > SWARM_RENDER_MIN:
+                    cur["render"] = str(int(r) - 1)
+                    changed = 1
+            if not changed:
+                break
+            steps.append(dict(cur))
+        r = cur.get("render")
+        if r is not None and r.isdigit() and int(r) > 0:
+            cur["render"] = "0"                         # ULTRA_PERFORMANCE — останній крок
+            steps.append(dict(cur))
+        return steps
+
+    def _uid(self, k, v):
+        scale = SWARM_KEYS[k][1]
+        return scale[int(v)] if str(v).isdigit() and int(v) < len(scale) else str(v).upper()
+
+    def write(self, cfg, values):
+        import json
+        import re as _re
+        import ssf
+        backup_once(cfg)
+        data = self._load(cfg)
+        video = data.setdefault("PlatformUserSettings", {}).setdefault("Video", {})
+        for k, v in values.items():
+            if k.startswith("cpu."):
+                video[k[4:]] = {"json_version": 1, "uid": str(v)}
+            elif k in SWARM_KEYS:
+                video[SWARM_KEYS[k][0]] = {"json_version": 1, "uid": self._uid(k, v)}
+        tmp = cfg + ".autofps.tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(data, indent=3, ensure_ascii=False))
+        os.replace(tmp, cfg)
+        # робочий файл: лише рядкові значення (числа гри з 17 знаками не переписуємо)
+        p = self._vq_path()
+        try:
+            with open(p, "rb") as f:
+                text = ssf.decode(f.read())
+        except (OSError, ValueError):
+            return                                      # нема / невідомий формат — гра візьме з меню
+        new = text
+        for k, v in values.items():
+            if k not in SWARM_KEYS:
+                continue
+            low = self._uid(k, v).lower()
+            for vk in SWARM_KEYS[k][2]:
+                new = _re.sub(r'("%s"\s*:\s*)"[^"]*"' % vk, lambda m: m.group(1) + '"' + low + '"', new)
+            if k == "ssr":
+                new = _re.sub(r'("UseSSR"\s*:\s*)(true|false)', lambda m: m.group(1) + ("false" if low == "off" else "true"), new)
+        if new != text:
+            backup_once(p)
+            blob = ssf.encode(new)
+            if ssf.decode(blob) != new:                  # самоперевірка перед записом
+                return
+            with open(p + ".autofps.tmp", "wb") as f:
+                f.write(blob)
+            os.replace(p + ".autofps.tmp", p)
+
+    def restore(self, cfg, original):
+        self.write(cfg, original)
+
+    def comparable(self, values):
+        return dict(values)
+
+    def rank(self, values, ladder):
+        return ladder.index(values) if values in ladder else 0
+
+    def res_scale(self, values):
+        return 100
+
+    def describe(self, values):
+        names = {0: "низ.", 1: "сер.", 2: "вис.", 3: "ультра"}
+        parts = []
+        if "render" in values:
+            parts.append("рендер " + self._uid("render", values["render"]).replace("_", " ").lower())
+        for k in ("shadows", "effects", "fog", "ssao", "ssr", "details", "textures"):
+            if k in values and str(values[k]).isdigit():
+                v = int(values[k])
+                lab = {0: "вимк.", 1: "низ.", 2: "вис."}.get(v, str(v)) if k in ("ssao", "ssr") else names.get(v, str(v))
+                parts.append(f"{SWARM_LABELS[k]} {lab}")
+        return ", ".join(parts) or "налаштування Space Marine 2"
+
+
+ADAPTERS = [UnrealAdapter, UnityAdapter, REEngineAdapter, SwarmAdapter]
 
 
 def _encrypted_settings(compat):
@@ -1403,7 +1596,7 @@ def run(appid, args, device=None, log=print):
 
     adapter = None
     for A in ADAPTERS:
-        if entry.get("engine") in (None, "unknown", A.engine) and A.detect(install):
+        if entry.get("engine") in (None, "unknown", "opti_ratio", A.engine) and A.detect(install):
             adapter = A(install, compat, device)
             adapter.appid = appid
             break
@@ -1453,6 +1646,17 @@ def run(appid, args, device=None, log=print):
         log(f"графіка: {reason} — {note}")
         C.save_json(C.TUNE_FILE, tune)
         return
+    if entry.get("engine") == "opti_ratio" and adapter.engine != "opti_ratio":
+        # раніше підбирали лише роздільність рендеру FSR 4 — прибрати наш override і почати заново
+        try:
+            import hlx as H
+            if H.load_game(str(appid)).get("ratio") and entry.get("applied_values"):
+                H.set_ratio(str(appid), 0)
+        except Exception as e:  # noqa: BLE001
+            log(f"opti ratio → {adapter.engine}: {e!r}")
+        for k in ("history", "failed", "ok", "converged", "ineffective", "last", "original", "applied_values",
+                  "applied_level", "start_scaled", "summary", "ladder_sig", "bound", "bound_vote"):
+            entry.pop(k, None)
     entry["engine"] = adapter.engine
     if entry.pop("reason", None):
         entry.pop("note", None)          # файл знайшовся — стара причина вже неактуальна
