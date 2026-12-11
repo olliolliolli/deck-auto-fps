@@ -135,11 +135,76 @@ def game(gid, launch=None):
             "compat": compat, "anticheat": bool(g.get("antiCheat")), "name": g.get("name") or g.get("title") or gid}
 
 
+DEFAULT_ROOT = os.path.join(C.HOME, "Games", "Xodus Nexus")
+BAD_FS = {"vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"}     # без symlink / прав — Nexus не запустить гру
+
+
+def drives():
+    """Куди можна ставити ігри: внутрішня пам'ять і змонтовані знімні диски (SD-карта)."""
+    import shutil
+    out = []
+
+    def free(p):
+        try:
+            return round(shutil.disk_usage(p).free / 1e9)
+        except OSError:
+            return None
+    out.append({"id": "internal", "label": "Внутрішня", "root": DEFAULT_ROOT, "free_gb": free(C.HOME), "ok": True})
+    try:
+        with open("/proc/mounts") as f:
+            lines = f.readlines()
+    except OSError:
+        lines = []
+    seen = set()
+    for ln in lines:
+        parts = ln.split()
+        if len(parts) < 3:
+            continue
+        dev, mnt, fs = parts[0], parts[1].replace("\\040", " "), parts[2]
+        if not mnt.startswith("/run/media/") or mnt in seen or not os.access(mnt, os.W_OK):
+            continue
+        seen.add(mnt)
+        out.append({"id": mnt, "label": "SD-карта" if "mmcblk" in dev else os.path.basename(mnt),
+                    "root": os.path.join(mnt, "Games", "Xodus Nexus"), "free_gb": free(mnt),
+                    "ok": fs not in BAD_FS, "fs": fs})
+    return out
+
+
+def install_root():
+    return ((_state().get("settings") or {}).get("installRoot")) or DEFAULT_ROOT
+
+
+def set_install_root(drive_id):
+    """Куди Nexus за замовчуванням ставить нові ігри (поле «Install location» на сторінці гри)."""
+    if running():
+        raise RuntimeError("закрий Nexus — інакше він перезапише свої налаштування")
+    if not os.path.isfile(STATE):
+        raise RuntimeError("спершу один раз відкрий Nexus (він створить свої налаштування)")
+    d = next((x for x in drives() if x["id"] == drive_id), None)
+    if not d:
+        raise RuntimeError("диск не знайдено (SD-карту вставлено?)")
+    if not d["ok"]:
+        raise RuntimeError(f"файлова система {d.get('fs')} не підходить для ігор Nexus — потрібна ext4 / btrfs")
+    os.makedirs(d["root"], exist_ok=True)
+    with open(STATE, encoding="utf-8") as f:
+        st = json.load(f)
+    st.setdefault("settings", {})["installRoot"] = d["root"]
+    tmp = STATE + ".autofps.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)     # як у Nexus — лише для власника
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE)
+    return d["root"]
+
+
 def status():
     own = C.load_json(OWN, {}) or {}
     st = _state()
     games = [g for g in st.get("games", []) if isinstance(g, dict) and g.get("installState", "ready") == "ready"]
     return {"installed": os.path.isfile(APP), "path": APP, "version": own.get("version"), "ours": bool(own),
+            "install_root": install_root(), "drives": drives(),
             "configured": os.path.isfile(STATE), "games": len(games), "running": running()}
 
 
