@@ -16,7 +16,7 @@ GAME_SETTINGS_FILE = os.path.join(CFG_DIR, "game_settings.json")
 
 # Налаштування, які можна задати окремо для гри (як «профіль гри» у швидкому меню SteamOS)
 PER_GAME_KEYS = ("bat_mode", "ac_mode", "quality_target", "auto_tdp", "auto_gpu_clock",
-                 "mango_limiter", "respect_manual_graphics", "lock_config", "clean_picture")
+                 "mango_limiter", "respect_manual_graphics", "lock_config", "clean_picture", "skip_intros")
 
 # файли налаштувань, які можна робити «лише читання» (гра тоді не перезапише підібране);
 # реєстр Wine, сейви й PlayerPrefs — ніколи (там і прогрес, і все інше)

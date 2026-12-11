@@ -124,6 +124,11 @@ if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/ue_tweaks.py" ]; then
   timeout 20 python3 "${J[@]}" "$DIR/ue_tweaks.py" "$UE_CMD" "$APPID" "$@" >>"$LOG" 2>&1 \
     || log "ue_tweaks завершився з помилкою (ігнорую)"
 fi
+# --- пропуск вступних заставок (перемикач у меню; у безпечному режимі — повернути як було)
+if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/intro.py" ]; then
+  if [ "$MODE" != "safe" ]; then IN_CMD=apply; else IN_CMD=remove; fi
+  timeout 15 python3 "$DIR/intro.py" "$IN_CMD" "$APPID" "$@" >>"$LOG" 2>&1 || log "intro завершився з помилкою (ігнорую)"
+fi
 
 # --- додаткові бібліотеки з теки гри для цієї гри (напр. міст FSR2→FSR4 як dinput8.dll):
 #     ~/.config/autofps/dlloverride_<appid> — назви через кому (лише літери/цифри/_)

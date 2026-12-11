@@ -118,6 +118,7 @@ DEFAULT_SETTINGS = {
     "autotune": True,          # автопідбір графіки гри (Unreal/Unity)
     "ue5_tweak": True,         # твік Engine.ini для ігор на Unreal Engine 5
     "clean_picture": False,    # Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки
+    "skip_intros": False,      # пропуск вступних заставок (відомі ігри + загальний спосіб Unreal)
     "idle_fps": True,          # немає вводу з геймпада 45 с (пауза, меню Steam, ролик) — 30 FPS до першого руху
     "unity_tweak": True,       # твік boot.config для ігор на Unity
     "quality_target": "auto",  # базовий FPS, під який підбирається графіка

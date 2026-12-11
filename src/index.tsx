@@ -42,6 +42,7 @@ type Settings = {
   no_deck_mode?: boolean;
   clean_picture?: boolean;
   idle_fps?: boolean;
+  skip_intros?: boolean;
   stable_mode?: boolean;
   boost_ab?: boolean;
   vrr_eco?: boolean;
@@ -1144,6 +1145,14 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпаються. З наступного запуску гри"
           checked={!!s.clean_picture}
           onChange={(v: boolean) => update("clean_picture", v)}
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <ToggleField
+          label="Пропуск заставок"
+          description="Без логотипів видавця й рушія на старті. Відомі ігри (Lies of P, Jedi: Survivor, Ghost of Tsushima, God of War, Days Gone, Silent Hill 2, Starfield, Fallout 4, Skyrim…) — перевірений спосіб, інші на Unreal — загальний. Ігри з античитом не чіпаються. Вимкнути — повертає як було"
+          checked={!!s.skip_intros}
+          onChange={(v: boolean) => update("skip_intros", v)}
         />
       </PanelSectionRow>
 
