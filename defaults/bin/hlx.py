@@ -875,6 +875,7 @@ def status(appid=None, install_path="", name=""):
                        "why": a["why"], "helixsr": a["helixsr"], "anticheat": a["anticheat"],
                        "engine": a["engine"], "verdict": verdict(appid),
                        "ratio": g.get("ratio", 0), "ac_risk": g.get("ac_risk", ""),
+                       "preset_auto": bool((C.game_preset(appid).get("hlx") or {}).get("auto")),
                        "capcom": str(appid) in REF_GAMES, "busy": steam_busy(appid, g.get("install") or install_path)
                        if (g.get("install") or install_path) else ""}
     return out

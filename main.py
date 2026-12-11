@@ -3609,7 +3609,37 @@ class Plugin:
                     os.remove(os.path.join(CFG_DIR, fn))
                 except OSError:
                     pass
+            self._preset_hlx(str(appid))
         return True
+
+    def _preset_hlx(self, appid):
+        """Перевірений набір гри з FSR 4 Lite (Space Marine 2): ставимо разом з AutoFPS — один раз;
+        вимкнув гравець — більше сам не вмикаємо. Завантаження HLX (~300 МБ) — у фоні."""
+        if not (C.game_preset(appid).get("hlx") or {}).get("auto"):
+            return
+        done = _load_json(self.PRESETS_DONE, {})
+        if f"{appid}:hlx" in done or H.load_game(appid).get("enabled"):
+            return
+
+        def job():
+            a, inst, name = self._game_info(appid)
+            if not inst or str(self.appid) == a:
+                return                           # гру не знайдено / вона саме йде — наступного разу
+            try:
+                H.install(a, inst, name, decky.logger.info, risk=True)
+                done = _load_json(self.PRESETS_DONE, {})
+                done[f"{a}:hlx"] = {"ok": True, "t": int(time.time())}
+                _save_json(self.PRESETS_DONE, done)
+                self._notify("AutoFPS: FSR 4 Lite увімкнено",
+                             f"{name or a}: перевірений набір — FSR 4 Lite через OptiScaler, у грі апскейлер DLSS "
+                             "(AutoFPS поставить його сам). Вимкнути — вкладка FSR 4")
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"набір FSR 4 {a}: {e!r}")
+        loop = getattr(self, "loop", None)
+        if loop:
+            loop.run_in_executor(None, job)
+        else:
+            job()
 
     def _installed_games(self, shortcuts=True):
         """{appid: {"name", "install"}} з appmanifest усіх бібліотек Steam (+ не-Steam ярлики)."""
@@ -3831,7 +3861,15 @@ class Plugin:
             decky.logger.error(f"hlx_enable {appid} ({self._game_name(appid)}): {e!r}")
             return {"ok": False, "error": str(e)}
 
+    def _preset_hlx_off(self, appid):
+        """Гравець сам вимкнув FSR 4 у грі з набором — більше не вмикаємо автоматично."""
+        if (C.game_preset(str(appid)).get("hlx") or {}).get("auto"):
+            done = _load_json(self.PRESETS_DONE, {})
+            done[f"{appid}:hlx"] = {"ok": False, "note": "вимкнено гравцем", "t": int(time.time())}
+            _save_json(self.PRESETS_DONE, done)
+
     async def hlx_disable(self, appid):
+        self._preset_hlx_off(appid)
         if str(self.appid) == str(appid):
             return {"ok": False, "error": "гра зараз запущена — закрий її й вимкни ще раз"}
         try:

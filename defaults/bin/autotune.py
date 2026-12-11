@@ -1192,6 +1192,7 @@ SWARM_KEYS = {
     "ssao":     ("ssaoQualityRef", ["OFF", "LOW", "HIGH"], ["SSAOQuality"]),
     "details":  ("detailsQualityRef", ["LOW", "MEDIUM", "HIGH", "ULTRA"], ["DetailsQuality"]),
     "textures": ("texturesQualityRef", ["LOW", "MEDIUM", "HIGH", "ULTRA"], ["TexturesQuality"]),
+    "aa":       ("antialiasingMethodRef", ["TAA", "FSR2", "DLSS"], []),      # не знижується — лише набір
 }
 SWARM_GPU_ORDER = ["ssr", "shadows", "fog", "effects", "ssao", "details"]
 SWARM_CPU_REFS = ["swarmQualityRef", "physicsQualityRef", "clothQualityRef"]    # лише до LOW (значення відоме)
