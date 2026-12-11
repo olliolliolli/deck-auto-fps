@@ -52,6 +52,19 @@ REF_GAMES = {"3764200", "2246340", "3357650", "2638890", "2054970"}
 PROXY = {"1174180": "winmm.dll"}          # RDR2: dxgi.dll не вантажиться
 # ігри, де «direct» дає звичайний AMD FSR 3.1, а не HLX (перевірено: Control 03.12 — «requested: AMD's original»)
 PREFER_SCALER = {"3669870"}
+VK_INI = {"Upscalers.VulkanUpscaler": "ffx_12"}     # FSR 4 через міст Vulkan→DX12 (vkd3d-proton)
+
+
+def scaler_has_vk(pkg):
+    """Збірка OptiScaler HelixSR уміє міст Vulkan→DX12 (рядок у бінарнику)."""
+    try:
+        with open(os.path.join(pkg, SCALER, "OptiScaler.dll"), "rb") as f:
+            data = f.read()
+        return b"ffx_12" in data and b"Vulkan w/Dx12" in data
+    except OSError:
+        return False
+
+
 SCALER_INI = {"Upscalers.Dx12Upscaler": "ffx", "FSR.UpscalerIndex": "0",   # 0 = HLX, 1 = рідний AMD
               "Menu.UseHQFont": "false", "Log.LogToFile": "true", "Log.LogLevel": "2"}
 MARK = "AUTOFPS_HLX.json"
@@ -336,9 +349,19 @@ def assess(appid, install, name=""):
     ac = O.has_anticheat(install) or C.game_facts(appid).get("ac") or ""
     res["engine"] = O.detect_engine(install)
     if vulkan_only(install, appid):
-        res["why"] = ("гра на Vulkan — FSR 4 Lite (HelixSR) існує лише для DX12. У меню гри вибери XeSS 2 або FSR 3.1")
+        # Vulkan: HLX FSR 4 Lite лише для DX12 — міст OptiScaler HelixSR Vulkan→DX12 (VulkanUpscaler=ffx_12)
+        if C.game_facts(appid).get("dx"):
+            res["why"] = ("гра має і DirectX 11, і Vulkan — FSR 4 Lite не ставлю (у DX11 міст не діє). "
+                          "Якщо в меню гри є DX12 — перемкни, і FSR 4 стане звичайним шляхом")
+            return res
+        inputs = any((SCALER_INPUTS | {"amd_fidelityfx_vk.dll"}) & set(low) for _r, low in _scan(install, depth=4))
+        if not inputs:
+            res["why"] = "Vulkan-гра без FSR / DLSS / XeSS — FSR 4 нема що підмінити"
+            return res
+        res.update(route="scaler", vk=True, dir=O.find_target(appid, install, name), proxy="dxgi.dll")
         if ac:
             res["anticheat"] = str(ac)
+            res["why"] = AC_WARN.format(ac=ac)
         return res
     direct, inputs = [], False
     for r, low in _scan(install):
@@ -622,6 +645,7 @@ def _install(appid, install_path, name="", log=print, offline=False, risk=False)
     d = a["dir"]
     g = {"enabled": True, "route": a["route"], "version": ver, "install": install_path, "name": name,
          "dir": d, "proxy": a.get("proxy", ""), "ref": bool(a["ref"]), "ref_tag": prev.get("ref_tag", ""),
+         "vk": bool(a.get("vk")),
          "files": [], "t": int(time.time()), "error": "", "pending": True,
          "ac_risk": str(a["anticheat"]) if a["anticheat"] else ""}
 
@@ -654,6 +678,12 @@ def _install(appid, install_path, name="", log=print, offline=False, risk=False)
             ini = os.path.join(d, "OptiScaler.ini")
             tx.place(os.path.join(src, "OptiScaler.ini"), ini, own=True)
             O.ini_set(ini, SCALER_INI)
+            if a.get("vk"):
+                if not scaler_has_vk(pkg):
+                    raise RuntimeError("ця збірка OptiScaler HelixSR не вміє міст Vulkan→DX12 — FSR 4 для Vulkan-гри недоступний")
+                # журнал — у справжню теку гри (Nexus запускає гру з тимчасової теки, що зникає після виходу)
+                log_path = "Z:" + os.path.join(d, "OptiScaler.log").replace("/", "\\")
+                O.ini_set(ini, dict(VK_INI, **{"Log.LogFileName": log_path}))
             tx.written(ini)
         if a["ref"]:
             exe_dir = O.find_target(appid, install_path, name)
@@ -982,6 +1012,7 @@ def status(appid=None, install_path="", name=""):
                        "ratio": g.get("ratio", 0), "ac_risk": g.get("ac_risk", ""),
                        "ll": bool(g.get("ll_limit")), "ll_base": ll_base(appid),
                        "preset_auto": bool((C.game_preset(appid).get("hlx") or {}).get("auto")),
+                       "vk": bool(g.get("vk") if g.get("enabled") else a.get("vk")),
                        "capcom": str(appid) in REF_GAMES, "busy": steam_busy(appid, g.get("install") or install_path)
                        if (g.get("install") or install_path) else ""}
     return out
