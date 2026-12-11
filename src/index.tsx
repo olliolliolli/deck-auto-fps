@@ -114,7 +114,7 @@ const adviceApply = callable<[appid: number, id: string], { ok: boolean; message
 const adviceDismiss = callable<[appid: number, id: string, days: number | null], boolean>("advice_dismiss");
 
 type Game = { appid: number; name: string; enabled: boolean; seen: number; opti: boolean; shortcut?: boolean; launcher?: string };
-const gamePreset = callable<[appid: number], { name: string; mako: Record<string, unknown>; done: boolean } | null>("game_preset");
+const gamePreset = callable<[appid: number], { name: string; mako: Record<string, Record<string, unknown>>; done: boolean } | null>("game_preset");
 const gamePresetDone = callable<[appid: number, ok: boolean, note: string], boolean>("game_preset_done");
 
 /** Перевірений набір MAKO для гри (Space Marine 2): MAKO створює профіль гри лише поки вона йде —
@@ -122,28 +122,48 @@ const gamePresetDone = callable<[appid: number, ok: boolean, note: string], bool
 async function applyMakoPreset(appid: number): Promise<void> {
   const p = await gamePreset(appid).catch(() => null);
   if (!p || p.done) return;
+  const same = (cfg: Record<string, unknown> | undefined, want: Record<string, unknown>) =>
+    !!cfg && Object.entries(want).every(([k, v]) => cfg[k] === v);
+  let mine: string | null = null;                          // профіль, який створили саме ми
   for (let i = 0; i < 5; i++) {
     try {
-      const pr = await makoCall<{ profile_details?: { profile_name: string; steam_app_id: string | number | null }[] }>("get_profiles");
-      if (pr.profile_details?.some((d) => String(d.steam_app_id) === String(appid))) {
+      const pr = await makoCall<{ current_profile?: string; profile_details?: { profile_name: string; steam_app_id: string | number | null }[] }>("get_profiles");
+      const own = pr.profile_details?.find((d) => String(d.steam_app_id) === String(appid));
+      if (own && own.profile_name !== mine) {
         await gamePresetDone(appid, false, "у MAKO вже є профіль цієї гри — не чіпаю");
         return;
       }
-      const r = await makoCall<{ success: boolean; profile_name?: string; error?: string }>("capture_game_profile", String(appid), p.name, "mako");
-      if (r?.success && r.profile_name) {
-        const cfg = await makoCall<{ separate_power_modes?: boolean }>("get_profile_config", r.profile_name, "");
-        for (const mode of cfg?.separate_power_modes ? ["handheld", "docked"] : [""]) {
-          await makoCall("update_profile_config_fields", r.profile_name, p.mako, mode);
+      if (!mine) {
+        // гра вже йде з налаштуваннями, що збігаються з набором (напр. у самого автора) — нічого не створюємо
+        const cur = await makoCall<{ separate_power_modes?: boolean; config?: Record<string, unknown> }>("get_profile_config", pr.current_profile ?? "mako", "handheld");
+        if (same(cur?.config, p.mako.handheld ?? {})) {
+          await gamePresetDone(appid, true, "налаштування MAKO вже такі самі");
+          return;
         }
-        await gamePresetDone(appid, true, r.profile_name);
-        toaster.toast({
-          title: "AutoFPS: MAKO",
-          body: `${p.name}: перевірені налаштування MAKO (генерація ×2, Performance, VRR). Профіль «${r.profile_name}» — змінити можна у вкладці MAKO`,
-        });
-        return;
+        const r = await makoCall<{ success: boolean; profile_name?: string; message?: string; error?: string }>("capture_game_profile", String(appid), p.name, "mako");
+        if (!r?.success || !r.profile_name) throw new Error(r?.error || "MAKO ще не бачить гру");
+        if (!/created/i.test(r.message ?? "")) {
+          await gamePresetDone(appid, false, `MAKO прив'язав наявний профіль «${r.profile_name}» — не чіпаю`);
+          return;
+        }
+        mine = r.profile_name;
       }
+      const cfg = await makoCall<{ separate_power_modes?: boolean }>("get_profile_config", mine, "");
+      const modes: [string, Record<string, unknown>][] = cfg?.separate_power_modes
+        ? [["handheld", p.mako.handheld ?? {}], ["docked", p.mako.docked ?? p.mako.handheld ?? {}]]
+        : [["", p.mako.handheld ?? {}]];
+      for (const [mode, fields] of modes) {
+        const u = await makoCall<{ success: boolean; error?: string }>("update_profile_config_fields", mine, fields, mode);
+        if (!u?.success) throw new Error(u?.error || "MAKO не зберіг налаштування");
+      }
+      await gamePresetDone(appid, true, mine);
+      toaster.toast({
+        title: "AutoFPS: MAKO",
+        body: `${p.name}: перевірені налаштування MAKO (генерація ×2, режим Performance). Профіль «${mine}» — змінити можна у вкладці MAKO. Повністю діє з наступного запуску гри`,
+      });
+      return;
     } catch {
-      /* MAKO не відповів / гра ще вантажиться */
+      /* MAKO не відповів / гра ще вантажиться — повтор */
     }
     await new Promise((res) => window.setTimeout(res, 20000));
     if (runningAppId() !== appid) return;
@@ -1995,6 +2015,7 @@ export default definePlugin(() => {
     if (running === null) {
       seenSince = {};
       warned.clear();
+      makoTried.clear();                                     // наступний запуск — нова спроба (presets_done стереже повтор)
       return;
     }
     seenSince[running] ??= Date.now();

@@ -35,7 +35,9 @@ class Preset(unittest.TestCase):
     def test_file(self):
         p = C.game_preset("2183900")
         self.assertEqual(p["graphics"]["engine"], "swarm")
-        self.assertEqual(p["mako"]["multiplier"], 2)
+        self.assertEqual(p["mako"]["handheld"]["multiplier"], 2)
+        self.assertTrue(p["mako"]["handheld"]["performance_mode"])
+        self.assertFalse(p["mako"]["docked"]["performance_mode"])            # док — як у автора
         self.assertEqual(C.game_preset("1"), {})
 
     def test_graphics_on_first_tune_only(self):
@@ -84,15 +86,37 @@ class Preset(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class SwarmNullRefs(unittest.TestCase):
+    def test_write_none_restores_default(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            menu = os.path.join(tmp, "m.cfg")
+            shutil.copy(os.path.join(DATA, "platform_usr_settings.cfg"), menu)
+            a = AT.SwarmAdapter("", tmp, {})
+            a.write(menu, {"cpu.swarmQualityRef": None, "shadows": None})
+            with open(menu, encoding="utf-8") as f:
+                v = json.load(f)["PlatformUserSettings"]["Video"]
+            self.assertIsNone(v["swarmQualityRef"])
+            self.assertIsNone(v["shadowsQualityRef"])
+            self.assertIn("cpu.physicsQualityRef", AT.SwarmAdapter.preset_keys())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class MakoPreset(unittest.TestCase):
     def test_only_running_with_mako_and_once(self):
         tmp = tempfile.mkdtemp()
         p = main.Plugin.__new__(main.Plugin)
         p.PRESETS_DONE = os.path.join(tmp, "done.json")
         p.appid, p.cur_info = "2183900", {"ext_fg": 1}
+        p.device = {"vrr": True}
         try:
             r = asyncio.run(p.game_preset(2183900))
-            self.assertEqual(r["mako"]["mako_fg_mode"], "performance")
+            self.assertEqual(r["mako"]["handheld"]["mako_fg_mode"], "performance")
+            self.assertEqual(r["mako"]["handheld"]["gamescope_vrr_mode"], "on")
+            p.device = {"vrr": False}                                            # Steam Deck LCD — без VRR
+            self.assertNotIn("gamescope_vrr_mode", asyncio.run(p.game_preset(2183900))["mako"]["docked"])
+            p.device = {"vrr": True}
             self.assertFalse(r["done"])
             asyncio.run(p.game_preset_done(2183900, True, "Space Marine 2"))
             self.assertTrue(asyncio.run(p.game_preset(2183900))["done"])

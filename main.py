@@ -1161,7 +1161,13 @@ class Plugin:
                     e["mem_drop"], e["mem_ok"] = old - 1, 0
         self._modify_tune(self.appid, upd)
         spk, spk_mem = getattr(r, "spikes", 0), getattr(r, "spikes_mem", 0)
-        if not hungry and not drop and spk_mem >= 5 and spk_mem >= spk * 0.3 and getattr(self, "sess", None) is None:
+        try:
+            te = self._tune_entry(self.appid) or {}
+        except Exception:  # noqa: BLE001
+            te = {}
+        advisor_has_it = getattr(self, "sess", None) is not None and not int(te.get("mem_drop") or 0) \
+            and str(te.get("engine") or "").startswith(("unreal", "swarm"))
+        if not hungry and not drop and spk_mem >= 5 and spk_mem >= spk * 0.3 and not advisor_has_it:
             self._notify("AutoFPS: ривки через нестачу пам'яті",
                          f"{spk_mem} з {spk} ривків збіглися з підкачкою. Знизь у грі текстури на рівень — "
                          "так вони зникнуть (якщо повториться, AutoFPS зробить це сам)")
@@ -3286,6 +3292,8 @@ class Plugin:
                       "native_result", "lowres_done", "from_community",
                       "disabled", "restore_pending"):
                 e.pop(k, None)
+            if e.get("pre_preset"):
+                e["original"] = {k: v for k, v in e.pop("pre_preset").items() if v is not None}
             e["level"] = self.device["start_level"]
             e["start_from_user"] = True   # старт — від того, що зараз стоїть у меню гри
             e["note"] = "Підбір почнеться з наступного запуску гри — від твоїх налаштувань у меню"
@@ -4197,7 +4205,11 @@ class Plugin:
         if not p.get("mako") or str(self.appid) != a or not self._mako_active():
             return None
         done = _load_json(self.PRESETS_DONE, {})
-        return {"name": p.get("name") or self._game_name(a), "mako": p["mako"], "done": bool(done.get(a))}
+        mako = {m: dict(v) for m, v in p["mako"].items()}
+        if not self.device.get("vrr") or self.device.get("tv"):
+            for v in mako.values():
+                v.pop("gamescope_vrr_mode", None)
+        return {"name": p.get("name") or self._game_name(a), "mako": mako, "done": bool(done.get(a))}
 
     async def game_preset_done(self, appid, ok, note=""):
         done = _load_json(self.PRESETS_DONE, {})
@@ -4329,6 +4341,7 @@ class Plugin:
         tune = _load_json(TUNE_FILE, {})
         for e in tune.values():
             e.pop("original", None)  # великий і не потрібен
+            e.pop("pre_preset", None)
         add({"tune.json": tune})
 
         sec("Параметри запуску Steam з AutoFPS (localconfig.vdf)")
