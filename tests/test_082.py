@@ -132,3 +132,21 @@ class InstallRoot(unittest.TestCase):
         finally:
             NX.STATE, NX.running, NX.drives = orig
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class VulkanGuard(unittest.TestCase):
+    def test_vulkan_only(self):
+        import hlx
+        tmp = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(tmp, "amd_ffx"))
+            open(os.path.join(tmp, "amd_ffx", "amd_fidelityfx_vk.dll"), "w").close()
+            open(os.path.join(tmp, "NRC_Vulkan.dll"), "w").close()
+            self.assertTrue(hlx.vulkan_only(tmp))
+            a = hlx.assess("0", tmp)
+            self.assertIsNone(a["route"])
+            self.assertIn("Vulkan", a["why"])
+            open(os.path.join(tmp, "amd_fidelityfx_dx12.dll"), "w").close()      # є і DX12 — не Vulkan-only
+            self.assertFalse(hlx.vulkan_only(tmp))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)

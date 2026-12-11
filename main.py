@@ -3896,7 +3896,14 @@ class Plugin:
         a = str(appid)
         info = self._installed_games().get(a) or {}
         g = H.load_game(a)
-        return a, g.get("install") or info.get("install", ""), info.get("name") or g.get("name", "")
+        inst = g.get("install") or info.get("install", "")
+        if not inst and SC.is_shortcut(a):
+            sc = SC.get(a) or {}
+            if sc.get("nexus_id"):              # гра Xbox / Game Pass (Nexus): тека — з його налаштувань
+                m = re.search(r'"?(/[^"]*xodus-nexus/shortcuts/launch-game)', sc.get("opts", ""))
+                ng = NX.game(sc["nexus_id"], m.group(1) if m else None) or {}
+                inst = ng.get("install", "")
+        return a, inst, info.get("name") or g.get("name", "")
 
     async def hlx_status(self, appid=None):
         def run():
@@ -3908,7 +3915,7 @@ class Plugin:
                     st["game"]["old_opti"] = bool(O.load_game(a).get("enabled"))
                     if getattr(self, "_hlx_bg", None) == a and not st["game"].get("enabled"):
                         st["game"]["busy"] = "FSR 4 Lite ставиться у фоні (перевірений набір)"
-                    if SC.is_shortcut(a) and not st["game"].get("enabled"):
+                    if SC.is_shortcut(a) and not st["game"].get("enabled") and not inst:
                         bn = (SC.get(a) or {}).get("launcher") == "battlenet"
                         nx = (SC.get(a) or {}).get("launcher") == "nexus"
                         st["game"].update(route=None, why=(

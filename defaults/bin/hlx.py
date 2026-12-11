@@ -273,6 +273,23 @@ def _ffx_api(path):
         return False
 
 
+VK_MARKERS = ("amd_fidelityfx_vk.dll", "ffx_fsr2_api_vk_x64.dll")
+DX12_MARKERS = ("amd_fidelityfx_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "ffx_fsr2_api_dx12_x64.dll",
+                "d3d12core.dll", "d3d12sdklayers.dll")
+
+
+def vulkan_only(install, appid=""):
+    """Гра на Vulkan без DX12: FSR 4 Lite (HLX) — лише для DX12. Факти PCGW, інакше файли гри."""
+    f = C.game_facts(appid) if appid else {}
+    if f.get("vk") and f.get("dx") and not any("12" in str(x) for x in (f.get("dx") or [])):
+        return True
+    vk = dx = False
+    for _r, low in _scan(install, depth=4):
+        vk = vk or any(m in low for m in VK_MARKERS) or any(n.endswith("_vulkan.dll") for n in low)
+        dx = dx or any(m in low for m in DX12_MARKERS)
+    return vk and not dx
+
+
 def _scan(install, depth=9):
     """[(тека, {імена файлів у нижньому регістрі: справжнє ім'я})] без службових тек."""
     base = install.rstrip("/").count("/")
@@ -316,6 +333,11 @@ def assess(appid, install, name=""):
         return res
     ac = O.has_anticheat(install) or C.game_facts(appid).get("ac") or ""
     res["engine"] = O.detect_engine(install)
+    if vulkan_only(install, appid):
+        res["why"] = ("гра на Vulkan — FSR 4 Lite (HelixSR) існує лише для DX12. У меню гри вибери XeSS 2 або FSR 3.1")
+        if ac:
+            res["anticheat"] = str(ac)
+        return res
     direct, inputs = [], False
     for r, low in _scan(install):
         if "helixsr-install.json" in low or "helixsr.log" in low or (
