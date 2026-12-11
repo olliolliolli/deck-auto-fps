@@ -60,7 +60,7 @@ def scaler_has_vk(pkg):
     try:
         with open(os.path.join(pkg, SCALER, "OptiScaler.dll"), "rb") as f:
             data = f.read()
-        return b"w/Dx12" in data and b"VulkanUpscaler" in data
+        return b"ffx_12" in data and b"Vulkan w/Dx12" in data
     except OSError:
         return False
 
@@ -350,6 +350,14 @@ def assess(appid, install, name=""):
     res["engine"] = O.detect_engine(install)
     if vulkan_only(install, appid):
         # Vulkan: HLX FSR 4 Lite лише для DX12 — міст OptiScaler HelixSR Vulkan→DX12 (VulkanUpscaler=ffx_12)
+        if C.game_facts(appid).get("dx"):
+            res["why"] = ("гра має і DirectX 11, і Vulkan — FSR 4 Lite не ставлю (у DX11 міст не діє). "
+                          "Якщо в меню гри є DX12 — перемкни, і FSR 4 стане звичайним шляхом")
+            return res
+        inputs = any((SCALER_INPUTS | {"amd_fidelityfx_vk.dll"}) & set(low) for _r, low in _scan(install, depth=4))
+        if not inputs:
+            res["why"] = "Vulkan-гра без FSR / DLSS / XeSS — FSR 4 нема що підмінити"
+            return res
         res.update(route="scaler", vk=True, dir=O.find_target(appid, install, name), proxy="dxgi.dll")
         if ac:
             res["anticheat"] = str(ac)

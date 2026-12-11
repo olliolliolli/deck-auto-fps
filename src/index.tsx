@@ -1503,7 +1503,7 @@ function FsrTab() {
           ? "У грі є власний FSR 3.1 — його бібліотеку буде замінено на HLX FSR 4 Lite (оригінал зберігається)." +
             (g.ref ? " Для Capcom (RE Engine) разом ставиться REFramework — без нього гра падає." : "")
           : g.vk
-            ? "Гра на Vulkan: FSR 4 Lite — через міст OptiScaler HelixSR Vulkan→DX12 (експеримент: коштує трохи FPS, порівняй з FSR 3.1 гри). Якщо гра не запуститься — AutoFPS прибере FSR 4 сам"
+            ? "Гра на Vulkan: FSR 4 Lite — через міст OptiScaler HelixSR Vulkan→DX12 (експеримент: коштує трохи FPS, порівняй з FSR 3.1 гри). Якщо гра не запуститься — вимкни FSR 4 тут"
             : "У грі є DLSS/XeSS — буде OptiScaler зі збіркою HelixSR, HLX FSR 4 Lite замість DLSS.";
       if (g.old_opti) desc += "\nСтарий FSR 4 / OptiScaler від AutoFPS у цій грі буде замінено.";
     }
