@@ -177,7 +177,7 @@ def run(appid, args, drm=None, compat=None, log=print, restore=False):
     if not scr or str(appid) in ("", "0"):
         return 0
     res_file = os.path.join(C.CFG_DIR, "resolution.json")
-    compat = compat or os.environ.get("STEAM_COMPAT_DATA_PATH") or \
+    compat = compat or os.environ.get("AUTOFPS_COMPAT") or os.environ.get("STEAM_COMPAT_DATA_PATH") or \
         os.path.join(C.HOME, ".local/share/Steam/steamapps/compatdata", str(appid))
     n = 0
     reg = os.path.join(compat, "pfx", "user.reg")
@@ -187,8 +187,8 @@ def run(appid, args, drm=None, compat=None, log=print, restore=False):
         for ini in glob.glob(os.path.join(user, "AppData", "Local", "*", "Saved", "Config", "*",
                                           "GameUserSettings.ini")):
             n += fix_ini(ini, scr, appid, res_file, log)
-    install = None
-    for a in args:
+    install = os.environ.get("AUTOFPS_INSTALL") or None
+    for a in ([] if install else args):
         m = re.search(r"(.*/steamapps/common/[^/]+)", a)
         if m:
             install = m.group(1)

@@ -79,7 +79,8 @@ NEXUS_ID=""; SKIP_FSR=0
 case "$*" in *xodus-nexus/shortcuts/launch-game*)
   NEXUS_ID="$(printf '%s\n' "$@" | grep -m1 -xE '[a-f0-9]{16}')" ;; esac
 if [ -n "$NEXUS_ID" ] && [ -f "$DIR/nexus.py" ]; then
-  NX="$(timeout 5 python3 "$DIR/nexus.py" info "$NEXUS_ID" 2>/dev/null)"
+  NX_LAUNCH="$(printf '%s\n' "$@" | grep -m1 'xodus-nexus/shortcuts/launch-game')"
+  NX="$(timeout 5 python3 "$DIR/nexus.py" info "$NEXUS_ID" "$NX_LAUNCH" 2>/dev/null)"
   NX_INSTALL="$(echo "$NX" | sed -n 's/^INSTALL=//p')"
   NX_COMPAT="$(echo "$NX" | sed -n 's/^COMPAT=//p')"
   SKIP_FSR=1
@@ -295,7 +296,7 @@ log "гра завершилась через ${DUR} с, код $RC"
 if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ]; then
   REG="${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/Steam/steamapps/compatdata/$APPID}/pfx/user.reg"
   # окремою сесією (setsid): Steam не має вважати гру «ще запущеною», поки ми чекаємо wineserver
-  setsid -f bash -c '
+  AUTOFPS_COMPAT="$NX_COMPAT" AUTOFPS_INSTALL="$NX_INSTALL" setsid -f bash -c '
     for _ in $(seq 1 30); do
       pgrep -x wineserver >/dev/null 2>&1 || break
       sleep 1

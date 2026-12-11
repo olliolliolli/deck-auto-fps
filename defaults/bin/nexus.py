@@ -7,6 +7,7 @@ AutoFPS лише встановлює AppImage з GitHub-релізу (sha256 + 
 
   nexus.py info <gameId>   — для обгортки: INSTALL=… COMPAT=… AC=0|1 (порожньо — не готова)
 """
+import glob
 import hashlib
 import json
 import os
@@ -30,7 +31,11 @@ GAME_ID_RE = re.compile(r"xodus-nexus/shortcuts/launch-game\"?\s+\"?([a-f0-9]{16
 
 
 def running():
-    r = subprocess.run(["pgrep", "-f", r"xodus-nexus\.bin"], capture_output=True, text=True)
+    import optiscaler as O
+    try:
+        r = subprocess.run(["pgrep", "-f", r"xodus-nexus\.bin"], capture_output=True, text=True, env=O._env(), timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
     return r.returncode == 0
 
 
@@ -60,16 +65,20 @@ def install(log=print):
     import optiscaler as O
     want512 = O.http_get(lat["sha512_url"], timeout=20).split()[0].lower() if lat["sha512_url"] else ""
     os.makedirs(APP_DIR, 0o755, exist_ok=True)
+    for old in glob.glob(os.path.join(APP_DIR, ".autofps-dl-*")):
+        try:
+            os.remove(old)                     # недокачане з минулого разу
+        except OSError:
+            pass
     fd, tmp = tempfile.mkstemp(dir=APP_DIR, prefix=".autofps-dl-")
+    os.close(fd)
     h256, h512 = hashlib.sha256(), hashlib.sha512()
     try:
-        from urllib.request import Request, urlopen
-        req = Request(lat["url"], headers={"User-Agent": "AutoFPS"})
-        with os.fdopen(fd, "wb") as f, urlopen(req, timeout=60) as r:
-            for chunk in iter(lambda: r.read(1 << 20), b""):
+        O.http_get(lat["url"], dest=tmp, timeout=900)
+        with open(tmp, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
                 h256.update(chunk)
                 h512.update(chunk)
-                f.write(chunk)
         if (lat["sha256"] and h256.hexdigest() != lat["sha256"]) or (want512 and h512.hexdigest() != want512):
             raise RuntimeError("контрольна сума не збіглася — файл пошкоджено")
         os.chmod(tmp, 0o755)                   # без запису для групи / інших — інакше self-updater відмовить
@@ -89,6 +98,8 @@ def remove(log=print):
     """Прибрати лише програму. Ігри, префікси (сейви), налаштування й акаунт лишаються."""
     if running():
         raise RuntimeError("Nexus зараз відкритий — закрий його")
+    if not os.path.isfile(OWN):
+        raise RuntimeError("Nexus ставив не AutoFPS — прибери його так само, як ставив")
     for p in (APP, OWN):
         try:
             os.remove(p)
@@ -97,13 +108,18 @@ def remove(log=print):
     log("Nexus прибрано (ігри й сейви лишились)")
 
 
-def _state():
+def _state(launch=None):
+    """launcher-state.json; launch — шлях …/<профіль>/shortcuts/launch-game з ярлика гри."""
+    if launch:
+        p = os.path.join(os.path.dirname(os.path.dirname(launch)), "launcher-state.json")
+        if os.path.isfile(p):
+            return C.load_json(p, {}) or {}
     return C.load_json(STATE, {}) or {}
 
 
-def game(gid):
+def game(gid, launch=None):
     """Встановлена гра Nexus: {install, exe, compat, anticheat, name} або None."""
-    st = _state()
+    st = _state(launch)
     g = next((x for x in st.get("games", []) if isinstance(x, dict) and x.get("id") == gid), None)
     if not g or g.get("installState", "ready") != "ready" or g.get("updateIncomplete"):
         return None
@@ -123,13 +139,14 @@ def status():
     own = C.load_json(OWN, {}) or {}
     st = _state()
     games = [g for g in st.get("games", []) if isinstance(g, dict) and g.get("installState", "ready") == "ready"]
-    return {"installed": os.path.isfile(APP), "path": APP, "version": own.get("version"),
+    return {"installed": os.path.isfile(APP), "path": APP, "version": own.get("version"), "ours": bool(own),
             "configured": os.path.isfile(STATE), "games": len(games), "running": running()}
 
 
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "info":
-        g = game(sys.argv[2]) if re.fullmatch(r"[a-f0-9]{16}", sys.argv[2]) else None
+        launch = sys.argv[3] if len(sys.argv) > 3 else None
+        g = game(sys.argv[2], launch) if re.fullmatch(r"[a-f0-9]{16}", sys.argv[2]) else None
         if g and g["install"]:
             print(f"INSTALL={g['install']}")
             print(f"COMPAT={g['compat'] or ''}")

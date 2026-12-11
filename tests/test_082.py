@@ -71,3 +71,34 @@ class Nexus(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Install(unittest.TestCase):
+    def test_bad_checksum_cleans_up(self):
+        import optiscaler as O
+        tmp = tempfile.mkdtemp()
+        orig = (NX.APP_DIR, NX.APP, NX.OWN, NX.latest, NX.running, O.http_get)
+        NX.APP_DIR = tmp
+        NX.APP = os.path.join(tmp, "Nexus-Launcher.AppImage")
+        NX.OWN = os.path.join(tmp, "own.json")
+        NX.running = lambda: False
+        NX.latest = lambda: {"version": "0.5.1", "url": "u", "sha256": "0" * 64, "sha512_url": "", "size": 1, "page": ""}
+
+        def fake_get(url, dest=None, timeout=60):
+            with open(dest, "wb") as f:
+                f.write(b"appimage")
+        O.http_get = fake_get
+        try:
+            with self.assertRaises(RuntimeError):
+                NX.install(log=lambda *a: None)
+            self.assertEqual(os.listdir(tmp), [])                     # ні тимчасового, ні AppImage
+            import hashlib
+            NX.latest = lambda: {"version": "0.5.1", "url": "u", "sha256": hashlib.sha256(b"appimage").hexdigest(),
+                                 "sha512_url": "", "size": 1, "page": ""}
+            r = NX.install(log=lambda *a: None)
+            self.assertEqual(r["version"], "0.5.1")
+            self.assertTrue(os.path.isfile(NX.APP))
+            self.assertTrue(NX.status()["ours"])
+        finally:
+            NX.APP_DIR, NX.APP, NX.OWN, NX.latest, NX.running, O.http_get = orig
+            shutil.rmtree(tmp, ignore_errors=True)

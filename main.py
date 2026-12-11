@@ -381,7 +381,7 @@ def first_run_settings(device):
 
 
 # журнали MangoHud лаунчерів (Battle.net і його вбудований браузер): FPS вікна лаунчера — не гри
-LAUNCHER_CSV = re.compile(r"(battle\.net|agent(\.exe)?_|blizzard|steamwebhelper|cefsharp|xodus|nexus|electron)", re.I)
+LAUNCHER_CSV = re.compile(r"(battle\.net|agent(\.exe)?_|blizzard|steamwebhelper|cefsharp|xodus)", re.I)
 
 
 class Plugin:
