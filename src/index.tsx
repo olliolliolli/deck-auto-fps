@@ -1,7 +1,8 @@
 import {
-  ButtonItem,
   DialogButton,
-  DropdownItem,
+  Menu,
+  MenuItem,
+  showContextMenu,
   Focusable,
   Field,
   PanelSection,
@@ -584,8 +585,90 @@ function FButton({ style, ...rest }: any) {
   );
 }
 
+/** Кнопка дії в стилі плагіна (замість сірої ButtonItem Decky): на всю ширину, підсвітка фокусу,
+ *  опис — під кнопкою. layout ігнорується (завжди «below»). */
+function ActionButton({ children, description, disabled, onClick, danger }: any) {
+  const warn = danger || /Вимкнути|Прибрати|Видалити|Скинути|Забути/.test(String(Array.isArray(children) ? children.join("") : children ?? ""));
+  return (
+    <div style={{ width: "100%" }}>
+      <FButton
+        disabled={disabled}
+        onClick={onClick}
+        style={{
+          width: "100%",
+          padding: "9px 10px",
+          borderRadius: "10px",
+          fontSize: "14px",
+          fontWeight: 700,
+          lineHeight: "18px",
+          whiteSpace: "normal",
+          background: warn ? "rgba(255,107,107,0.14)" : "rgba(26,159,255,0.16)",
+          color: disabled ? "#7d8796" : warn ? "#ffb3b3" : "#e8f3ff",
+          border: `1px solid ${warn ? "rgba(255,107,107,0.35)" : "rgba(26,159,255,0.45)"}`,
+          opacity: disabled ? 0.6 : 1,
+        }}
+      >
+        {children}
+      </FButton>
+      {description && <div style={{ ...C.dim, padding: "4px 2px 0" }}>{description}</div>}
+    </div>
+  );
+}
+
+/** Вибір із довгого списку (гра): повна назва ліворуч на всю ширину, список — меню Steam. */
+function Select<T extends string | number>({
+  options,
+  value,
+  onPick,
+  placeholder,
+  title,
+}: {
+  options: { data: T; label: string }[];
+  value: T | null;
+  onPick: (v: T) => void;
+  placeholder: string;
+  title: string;
+}) {
+  const cur = options.find((o) => o.data === value);
+  return (
+    <FButton
+      onClick={(e: any) =>
+        showContextMenu(
+          <Menu label={title} cancelText="Назад">
+            {options.map((o) => (
+              <MenuItem key={String(o.data)} onSelected={() => onPick(o.data)}>
+                {o.data === value ? "● " : ""}
+                {o.label}
+              </MenuItem>
+            ))}
+          </Menu>,
+          e?.currentTarget ?? window,
+        )
+      }
+      style={{
+        width: "100%",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "8px",
+        padding: "9px 12px",
+        borderRadius: "10px",
+        background: C.pill,
+        color: "#dfe6ef",
+        fontSize: "14px",
+        fontWeight: 700,
+        textAlign: "left",
+      }}
+    >
+      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{cur?.label ?? placeholder}</span>
+      <span style={{ color: C.accent, flexShrink: 0 }}>▾</span>
+    </FButton>
+  );
+}
+
 /** Кнопки-«пігулки» (як у концепті): навігація геймпадом вліво/вправо. */
 function Pills({ options, value, onPick }: { options: { id: string; label: string }[]; value: string; onPick: (id: string) => void }) {
+  const long = options.length >= 5 || options.some((o) => o.label.length > 8);
   return (
     <Focusable style={{ display: "flex", gap: "6px" }} flow-children="horizontal">
       {options.map((o) => (
@@ -595,9 +678,11 @@ function Pills({ options, value, onPick }: { options: { id: string; label: strin
           style={{
             flex: 1,
             minWidth: 0,
-            padding: "8px 0",
+            padding: long ? "8px 2px" : "8px 0",
             borderRadius: "10px",
-            fontSize: "14px",
+            fontSize: long ? "12px" : "14px",
+            lineHeight: "16px",
+            whiteSpace: "normal",
             fontWeight: 700,
             background: o.id === value ? C.accent : C.pill,
             color: o.id === value ? "#fff" : "#dfe6ef",
@@ -749,16 +834,15 @@ const GamePicker = memo(function GamePicker() {
     return list;
   }, [games, running]);
   return (
-    <PanelSectionRow>
-      <DropdownItem
-        key={opts.length}
-        label="Гра"
-        rgOptions={opts}
-        selectedOption={appid}
-        strDefaultLabel={games.length ? "Вибери гру" : "Завантаження…"}
-        onChange={(o: { data: number }) => selectGame(Number(o.data))}
+    <div style={{ margin: "6px 0" }}>
+      <Select
+        title="Гра"
+        options={opts}
+        value={appid}
+        placeholder={games.length ? "Вибери гру" : "Завантаження…"}
+        onPick={(v) => selectGame(Number(v))}
       />
-    </PanelSectionRow>
+    </div>
   );
 });
 
@@ -1025,16 +1109,14 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       )}
 
       <Label>Графіка</Label>
-      <PanelSectionRow>
-        <DropdownItem
-          rgOptions={[
-            { data: true, label: "Авто — підбір (усі ігри)" },
-            { data: false, label: "Не змінювати графіку (усі ігри)" },
-          ]}
-          selectedOption={!!s.autotune}
-          onChange={(o: { data: boolean }) => update("autotune", o.data)}
-        />
-      </PanelSectionRow>
+      <Pills
+        options={[
+          { id: "on", label: "Авто-підбір" },
+          { id: "off", label: "Не змінювати" },
+        ]}
+        value={s.autotune ? "on" : "off"}
+        onPick={(v) => update("autotune", v === "on")}
+      />
       {t && (
         <Note>
           {[TUNE_STATE[t.state] ?? t.state, t.bound === "cpu" ? "упор у процесор" : t.bound === "gpu" ? "упор у відеокарту" : "", t.summary]
@@ -1046,20 +1128,22 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       {appid !== null && audio && (
         <>
           <Label>Звук у грі</Label>
-          <PanelSectionRow>
-            <DropdownItem
-              rgOptions={AUDIO_OPTS.some((o) => o.data === audio.latency) ? AUDIO_OPTS : [...AUDIO_OPTS, { data: audio.latency, label: `Буфер ${audio.latency} мс` }]}
-              selectedOption={audio.latency}
-              onChange={async (o: { data: number }) => {
-                const r = await setAudioLatency(appid, o.data);
-                if (r.ok) setAudio({ ...audio, latency: o.data });
-                toaster.toast({
-                  title: "AutoFPS",
-                  body: !r.ok ? `Не вдалося: ${r.error}` : o.data ? `Буфер звуку ${o.data} мс — з наступного запуску гри` : "Звук без змін",
-                });
-              }}
-            />
-          </PanelSectionRow>
+          <Pills
+            options={(AUDIO_OPTS.some((o) => o.data === audio.latency) ? AUDIO_OPTS : [...AUDIO_OPTS, { data: audio.latency, label: `${audio.latency} мс` }]).map((o) => ({
+              id: String(o.data),
+              label: o.data ? `${o.data} мс` : "Звич.",
+            }))}
+            value={String(audio.latency)}
+            onPick={async (id) => {
+              const ms = Number(id);
+              const r = await setAudioLatency(appid, ms);
+              if (r.ok) setAudio({ ...audio, latency: ms });
+              toaster.toast({
+                title: "AutoFPS",
+                body: !r.ok ? `Не вдалося: ${r.error}` : ms ? `Буфер звуку ${ms} мс — з наступного запуску гри` : "Звук без змін",
+              });
+            }}
+          />
           <Note>Тріщить звук (напр. при стрільбі)? Більший буфер прибирає тріск ціною невеликої затримки{audio.known ? ". Для цієї гри — увімкнено за замовчуванням" : ""}</Note>
         </>
       )}
@@ -1201,8 +1285,7 @@ function FsrTab() {
         </div>
         {appid !== null && g && (g.enabled || (canEnable && g.route)) && (
           <PanelSectionRow>
-            <ButtonItem
-              layout="below"
+            <ActionButton
               disabled={!!busy}
               onClick={
                 g.enabled
@@ -1229,7 +1312,7 @@ function FsrTab() {
                     : g.ref && g.route === "direct"
                       ? "⚡ Встановити FSR 4 Lite + REFramework"
                       : "⚡ Увімкнути FSR 4 Lite")}
-            </ButtonItem>
+            </ActionButton>
           </PanelSectionRow>
         )}
         {appid !== null && g && g.enabled && g.route === "scaler" && (
@@ -1249,7 +1332,7 @@ function FsrTab() {
         )}
         {appid !== null && g && !g.enabled && g.old_opti && !canEnable && (
           <PanelSectionRow>
-            <ButtonItem layout="below" disabled={!!busy} onClick={disable}>{busy || "Прибрати старий OptiScaler AutoFPS"}</ButtonItem>
+            <ActionButton disabled={!!busy} onClick={disable}>{busy || "Прибрати старий OptiScaler AutoFPS"}</ActionButton>
           </PanelSectionRow>
         )}
       </PanelSection>
@@ -1262,8 +1345,7 @@ function FsrTab() {
         </div>
         {st?.update && (
           <PanelSectionRow>
-            <ButtonItem
-              layout="below"
+            <ActionButton
               disabled={!!busy}
               onClick={async () => {
                 setBusy("Завантажую оновлення (~300 МБ)…");
@@ -1274,7 +1356,7 @@ function FsrTab() {
               }}
             >
               {busy || `⬆ Оновити до ${st.latest}`}
-            </ButtonItem>
+            </ActionButton>
           </PanelSectionRow>
         )}
       </PanelSection>
@@ -1289,10 +1371,10 @@ type MakoProfileResp = { success: boolean; config: MakoCfg; separate_power_modes
 type MakoInstall = { installed: boolean; installed_engine_version?: string; expected_engine_version?: string; engine_update_required?: boolean };
 
 const FG_MODES = [
-  { data: "quality", label: "Якість" },
-  { data: "balanced", label: "Баланс" },
-  { data: "performance", label: "Продуктивність" },
-  { data: "extra-performance", label: "Макс. продуктивність" },
+  { data: "quality", short: "Якість", label: "Якість — найменше артефактів, найважча модель" },
+  { data: "balanced", short: "Баланс", label: "Баланс якості й навантаження" },
+  { data: "performance", short: "Швидко", label: "Продуктивність — легша модель, менше навантаження" },
+  { data: "extra-performance", short: "Макс.", label: "Макс. продуктивність — найлегша модель" },
 ];
 
 function MakoTab() {
@@ -1416,15 +1498,14 @@ function MakoTab() {
         )}
         {(notInstalled || info?.update) && info?.url && !!info.sha256 && (
           <PanelSectionRow>
-            <ButtonItem layout="below" disabled={!!busy} onClick={() => installPlugin(!notInstalled)}>
+            <ActionButton disabled={!!busy} onClick={() => installPlugin(!notInstalled)}>
               {busy || (notInstalled ? `Встановити MAKO ${info.latest}` : `⬆ Оновити MAKO до ${info.latest}`)}
-            </ButtonItem>
+            </ActionButton>
           </PanelSectionRow>
         )}
         {rendererOld && (
           <PanelSectionRow>
-            <ButtonItem
-              layout="below"
+            <ActionButton
               disabled={!!busy}
               onClick={async () => {
                 setBusy("Встановлюю рендерер MAKO…");
@@ -1439,7 +1520,7 @@ function MakoTab() {
               }}
             >
               {busy || "Встановити рендерер MAKO"}
-            </ButtonItem>
+            </ActionButton>
           </PanelSectionRow>
         )}
       </PanelSection>
@@ -1466,14 +1547,14 @@ function MakoTab() {
           </PanelSectionRow>
           {cfg.frame_generation_model !== "mako-fg" && (
             <PanelSectionRow>
-              <ButtonItem layout="below" description="Зараз у MAKO вибрано модель Lossless Scaling — AutoFPS працює лише з MAKO FG" onClick={() => set({ frame_generation_model: "mako-fg" })}>
+              <ActionButton description="Зараз у MAKO вибрано модель Lossless Scaling — AutoFPS працює лише з MAKO FG" onClick={() => set({ frame_generation_model: "mako-fg" })}>
                 Перейти на MAKO FG
-              </ButtonItem>
+              </ActionButton>
             </PanelSectionRow>
           )}
-          <PanelSectionRow>
-            <DropdownItem label="Режим MAKO FG" rgOptions={FG_MODES} selectedOption={cfg.mako_fg_mode} onChange={(o: { data: string }) => set({ mako_fg_mode: o.data })} />
-          </PanelSectionRow>
+          <Label>Режим MAKO FG</Label>
+          <Pills options={FG_MODES.map((m) => ({ id: m.data, label: m.short }))} value={String(cfg.mako_fg_mode)} onPick={(v) => set({ mako_fg_mode: v })} />
+          <Note>{FG_MODES.find((m) => m.data === cfg.mako_fg_mode)?.label ?? ""}</Note>
           <PanelSectionRow>
             <ToggleField label="Адаптивний множник" description="Генерує стільки кадрів, скільки треба до цілі" checked={!!cfg.adaptive} onChange={(v: boolean) => set({ adaptive: v })} />
           </PanelSectionRow>
@@ -1546,22 +1627,23 @@ function GameResolution({ nativeH }: { nativeH: number }) {
   }, [appid]);
   if (appid === null || res === null || nativeH < 1080) return null;
   return (
-    <PanelSectionRow>
-      <DropdownItem
-        label="Роздільність вибраної гри"
-        rgOptions={RES_16_10.map((r) => ({ data: r.h >= nativeH ? "Default" : `${r.w}x${r.h}`, label: r.label }))}
-        selectedOption={RES_16_10.some((r) => `${r.w}x${r.h}` === res && r.h < nativeH) ? res : "Default"}
-        onChange={async (o: { data: string }) => {
+    <>
+      <Label>Роздільність вибраної гри</Label>
+      <Pills
+        options={RES_16_10.map((r) => ({ id: r.h >= nativeH ? "Default" : `${r.w}x${r.h}`, label: `${r.h}p` }))}
+        value={RES_16_10.some((r) => `${r.w}x${r.h}` === res && r.h < nativeH) ? res : "Default"}
+        onPick={async (v) => {
           try {
-            SteamClient.Apps.SetAppResolutionOverride(appid, o.data);
-            await setGameResolution(appid, o.data);
-            setRes(o.data);
+            SteamClient.Apps.SetAppResolutionOverride(appid, v);
+            await setGameResolution(appid, v);
+            setRes(v);
           } catch (e) {
             toaster.toast({ title: "AutoFPS", body: `Steam не змінив роздільність: ${String(e)}` });
           }
         }}
       />
-    </PanelSectionRow>
+      <Note>{RES_16_10.find((r) => (r.h >= nativeH ? "Default" : `${r.w}x${r.h}`) === (RES_16_10.some((x) => `${x.w}x${x.h}` === res && x.h < nativeH) ? res : "Default"))?.label}</Note>
+    </>
   );
 }
 
@@ -1588,8 +1670,7 @@ function HealthPanel({ appid }: { appid: string | null }) {
           <div style={{ fontSize: "13px", color: it.level === "error" ? "#ff6b6b" : C.warn }}>{it.title}</div>
           <div style={C.dim}>{it.detail}</div>
           {it.fix && !it.fix.startsWith("wrapper:") && (
-            <ButtonItem
-              layout="below"
+            <ActionButton
               disabled={busy}
               onClick={async () => {
                 const r = await healthFix(it.fix!);
@@ -1598,12 +1679,12 @@ function HealthPanel({ appid }: { appid: string | null }) {
               }}
             >
               Виправити
-            </ButtonItem>
+            </ActionButton>
           )}
         </div>
       ))}
       <PanelSectionRow>
-        <ButtonItem layout="below" disabled={busy} onClick={run}>{busy ? "Перевіряю…" : "Перевірити ще раз"}</ButtonItem>
+        <ActionButton disabled={busy} onClick={run}>{busy ? "Перевіряю…" : "Перевірити ще раз"}</ActionButton>
       </PanelSectionRow>
     </PanelSection>
   );
@@ -1668,8 +1749,7 @@ function SoundSection() {
         </PanelSectionRow>
       )}
       <PanelSectionRow>
-        <ButtonItem
-          layout="below"
+        <ActionButton
           disabled={busy}
           description="Якщо звук хрипить чи зник (напр. після сну). У запущеній грі звук може зникнути до її перезапуску"
           onClick={async () => {
@@ -1680,7 +1760,7 @@ function SoundSection() {
           }}
         >
           Перезапустити звук
-        </ButtonItem>
+        </ActionButton>
       </PanelSectionRow>
     </PanelSection>
   );
@@ -1716,9 +1796,9 @@ function UpdatesSection() {
   return (
     <PanelSection title="Оновлення">
       <PanelSectionRow>
-        <ButtonItem layout="below" disabled={!!busy} onClick={check}>
+        <ActionButton disabled={!!busy} onClick={check}>
           {busy || "Перевірити оновлення"}
-        </ButtonItem>
+        </ActionButton>
       </PanelSectionRow>
       {info && (
         <div style={C.card}>
@@ -1730,22 +1810,21 @@ function UpdatesSection() {
       )}
       {a?.update && a.url && (
         <PanelSectionRow>
-          <ButtonItem layout="below" disabled={!!busy || !a.sha256} onClick={() => deckyInstall(a.url, "AutoFPS", a.latest!, a.sha256)}>
+          <ActionButton disabled={!!busy || !a.sha256} onClick={() => deckyInstall(a.url, "AutoFPS", a.latest!, a.sha256)}>
             ⬆ Оновити AutoFPS до {a.latest}
-          </ButtonItem>
+          </ActionButton>
         </PanelSectionRow>
       )}
       {m?.update && m.url && (
         <PanelSectionRow>
-          <ButtonItem layout="below" disabled={!!busy || !m.sha256} onClick={() => deckyInstall(m.url, MAKO, m.latest!, m.sha256)}>
+          <ActionButton disabled={!!busy || !m.sha256} onClick={() => deckyInstall(m.url, MAKO, m.latest!, m.sha256)}>
             ⬆ Оновити MAKO до {m.latest}
-          </ButtonItem>
+          </ActionButton>
         </PanelSectionRow>
       )}
       {h?.update && (
         <PanelSectionRow>
-          <ButtonItem
-            layout="below"
+          <ActionButton
             disabled={!!busy}
             onClick={async () => {
               setBusy("Завантажую FSR 4 Lite (~300 МБ)…");
@@ -1757,7 +1836,7 @@ function UpdatesSection() {
           >
             ⬆ Оновити FSR 4 Lite до {h.latest}
             {h.verified === false ? " (ще не перевірена AutoFPS)" : ""}
-          </ButtonItem>
+          </ActionButton>
         </PanelSectionRow>
       )}
       {info && !a?.update && !m?.update && !h?.update && !info.error && <Note>✓ Усе актуальне</Note>}
@@ -1849,40 +1928,36 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             }}
           />
         </PanelSectionRow>
-        <PanelSectionRow>
-          <DropdownItem
-            label="Роздільність гри на ТВ"
-            rgOptions={[1080, 1440, 2160].map((h) => ({ data: h, label: h === 2160 ? "4K" : `${h}p` }))}
-            selectedOption={s.tv_max_height ?? 1080}
-            onChange={(o: { data: number }) => update("tv_max_height", o.data)}
-          />
-        </PanelSectionRow>
+        <Label>Роздільність гри на ТВ</Label>
+        <Pills
+          options={[1080, 1440, 2160].map((h) => ({ id: String(h), label: h === 2160 ? "4K" : `${h}p` }))}
+          value={String(s.tv_max_height ?? 1080)}
+          onPick={(v) => update("tv_max_height", Number(v))}
+        />
       </PanelSection>
       <PanelSection title="Вибрана гра">
         <GamePicker />
         <GameResolution nativeH={st.device.res?.[1] ?? 0} />
         <PanelSectionRow>
-          <ButtonItem
-            layout="below"
+          <ActionButton
             onClick={async () => {
               const ok = await restoreOriginal();
               toaster.toast({ title: "AutoFPS", body: ok ? "Оригінальні налаштування гри повернуться при наступному запуску" : "Цю гру ще не запускали з AutoFPS" });
             }}
           >
             Повернути оригінальну графіку гри
-          </ButtonItem>
+          </ActionButton>
         </PanelSectionRow>
         {st.tune?.appid && (
           <PanelSectionRow>
-            <ButtonItem
-              layout="below"
+            <ActionButton
               onClick={async () => {
                 const r = await retune(st.tune!.appid);
                 toaster.toast({ title: "AutoFPS", body: r.message });
               }}
             >
               Підібрати графіку заново
-            </ButtonItem>
+            </ActionButton>
           </PanelSectionRow>
         )}
       </PanelSection>
@@ -1904,15 +1979,14 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       <HealthPanel appid={st.appid ?? st.tune?.appid ?? null} />
       <PanelSection>
         <PanelSectionRow>
-          <ButtonItem
-            layout="below"
+          <ActionButton
             onClick={async () => {
               const r = await collectDiagnostics();
               toaster.toast({ title: "AutoFPS", body: r.ok ? `Збережено ${r.path}` : `Не вдалося: ${r.error}` });
             }}
           >
             Зібрати діагностику
-          </ButtonItem>
+          </ActionButton>
         </PanelSectionRow>
       </PanelSection>
     </>
