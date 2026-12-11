@@ -132,3 +132,37 @@ class InstallRoot(unittest.TestCase):
         finally:
             NX.STATE, NX.running, NX.drives = orig
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class VulkanGuard(unittest.TestCase):
+    def test_vulkan_only(self):
+        import hlx
+        tmp = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(tmp, "amd_ffx"))
+            open(os.path.join(tmp, "amd_ffx", "amd_fidelityfx_vk.dll"), "w").close()
+            open(os.path.join(tmp, "NRC_Vulkan.dll"), "w").close()
+            self.assertTrue(hlx.vulkan_only(tmp))
+            a = hlx.assess("0", tmp)
+            self.assertIsNone(a["route"])
+            self.assertIn("Vulkan", a["why"])
+            open(os.path.join(tmp, "amd_fidelityfx_dx12.dll"), "w").close()      # є і DX12 — не Vulkan-only
+            self.assertFalse(hlx.vulkan_only(tmp))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class VulkanFacts(unittest.TestCase):
+    def test_pcgw_dx12_wins(self):
+        import hlx
+        tmp = tempfile.mkdtemp()
+        orig = hlx.C.game_facts
+        try:
+            open(os.path.join(tmp, "Foo_Vulkan.dll"), "w").close()
+            hlx.C.game_facts = lambda a: {"dx": ["11", "12"], "vk": True}
+            self.assertFalse(hlx.vulkan_only(tmp, "77"))                # PCGW: є DX12
+            hlx.C.game_facts = lambda a: {}
+            self.assertTrue(hlx.vulkan_only(tmp, "77"))
+        finally:
+            hlx.C.game_facts = orig
+            shutil.rmtree(tmp, ignore_errors=True)

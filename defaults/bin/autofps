@@ -73,8 +73,8 @@ fi
 # будь-який не-Steam ярлик: тека гри невідома (appid ярлика ≠ Steam-гра) — файли гри не чіпаємо
 SKIP_GAME=0
 if [ "${#APPID}" -ge 10 ] && [ "$APPID" -ge 2147483648 ] 2>/dev/null; then SKIP_GAME=1; fi
-# Xbox / Game Pass через Nexus: тека гри й префікс — з налаштувань Nexus; FSR 4 не ставимо
-# (файли гри зашифровані), ігри з античитом не змінюємо
+# Xbox / Game Pass через Nexus: тека гри й префікс — з налаштувань Nexus. FSR 4 Lite — як у Steam-ігор
+# (зашифровані бібліотеки HLX сам не чіпає), ігри з античитом не змінюємо
 NEXUS_ID=""; SKIP_FSR=0
 case "$*" in *xodus-nexus/shortcuts/launch-game*)
   NEXUS_ID="$(printf '%s\n' "$@" | grep -m1 -xE '[a-f0-9]{16}')" ;; esac
@@ -83,7 +83,6 @@ if [ -n "$NEXUS_ID" ] && [ -f "$DIR/nexus.py" ]; then
   NX="$(timeout 5 python3 "$DIR/nexus.py" info "$NEXUS_ID" "$NX_LAUNCH" 2>/dev/null)"
   NX_INSTALL="$(echo "$NX" | sed -n 's/^INSTALL=//p')"
   NX_COMPAT="$(echo "$NX" | sed -n 's/^COMPAT=//p')"
-  SKIP_FSR=1
   if [ -n "$NX_INSTALL" ] && [ "$(echo "$NX" | sed -n 's/^AC=//p')" = 0 ]; then
     SKIP_GAME=0
     log "Nexus (Game Pass): $NX_INSTALL"
@@ -165,7 +164,7 @@ fi
 #     перевстановлюється сам) і сказати Wine брати підмінну бібліотеку з теки гри
 OPTI_DLL=""; OPTI_FG=0; OPTI_METHOD=""
 if [ "$SKIP_GAME" = 0 ] && [ "$SKIP_FSR" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/optiscaler.py" ]; then
-  OPTI_OUT="$(timeout 120 python3 "${J[@]}" "$DIR/optiscaler.py" ensure "$APPID" "$@" 2>>"$LOG")"
+  OPTI_OUT="$(AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout 120 python3 "${J[@]}" "$DIR/optiscaler.py" ensure "$APPID" "$@" 2>>"$LOG")"
   OPTI_DLL="$(echo "$OPTI_OUT" | sed -n 's/^DLL=//p')"
   OPTI_FG="$(echo "$OPTI_OUT" | sed -n 's/^FG=//p')"
   OPTI_METHOD="$(echo "$OPTI_OUT" | sed -n 's/^METHOD=//p')"
@@ -192,7 +191,7 @@ fi
 if [ "$SKIP_GAME" = 0 ] && [ "$SKIP_FSR" = 0 ] && [ "$MODE" = "safe" ] && [ -f "$DIR/hlx.py" ]; then
   # безпечний режим: HLX FSR 4 / REFramework прибрати з теки гри (Proton вантажить їх і без override);
   # гра лишається «увімкненою» — повернеться, коли режим знову стане звичайним
-  timeout 60 python3 "$DIR/hlx.py" suspend "$APPID" >>"$LOG" 2>&1 || log "hlx suspend: помилка (ігнорую)"
+  AUTOFPS_INSTALL="$NX_INSTALL" timeout 60 python3 "$DIR/hlx.py" suspend "$APPID" >>"$LOG" 2>&1 || log "hlx suspend: помилка (ігнорую)"
 fi
 if [ -n "$OPTI_DLL" ]; then
   export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}${OPTI_DLL}=n,b"
