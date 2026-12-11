@@ -143,9 +143,9 @@ class VulkanGuard(unittest.TestCase):
             open(os.path.join(tmp, "amd_ffx", "amd_fidelityfx_vk.dll"), "w").close()
             open(os.path.join(tmp, "NRC_Vulkan.dll"), "w").close()
             self.assertTrue(hlx.vulkan_only(tmp))
+            open(os.path.join(tmp, "Game.exe"), "w").close()
             a = hlx.assess("0", tmp)
-            self.assertIsNone(a["route"])
-            self.assertIn("Vulkan", a["why"])
+            self.assertEqual((a["route"], a.get("vk"), a["proxy"]), ("scaler", True, "dxgi.dll"))   # міст Vulkan→DX12
             open(os.path.join(tmp, "amd_fidelityfx_dx12.dll"), "w").close()      # є і DX12 — не Vulkan-only
             self.assertFalse(hlx.vulkan_only(tmp))
         finally:

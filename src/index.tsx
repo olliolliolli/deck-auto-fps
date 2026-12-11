@@ -308,6 +308,7 @@ type HlxGame = {
   ac_risk?: string;
   ll?: boolean;
   ll_base?: number | null;
+  vk?: boolean;
   preset_auto?: boolean;
   engine: string;
   capcom: boolean;
@@ -1464,7 +1465,11 @@ function FsrTab() {
     if (g.enabled) {
       title = `⚡ FSR 4 Lite увімкнено${g.ref ? " + REFramework" : ""}`;
       desc =
-        (g.route === "direct" ? "Замість FSR 3.1 гри. У грі вибери AMD FSR." : "Через OptiScaler HelixSR. У грі вибери DLSS (або FSR).") +
+        (g.route === "direct"
+          ? "Замість FSR 3.1 гри. У грі вибери AMD FSR."
+          : g.vk
+            ? "Vulkan-гра: міст OptiScaler Vulkan→DX12 (експеримент, коштує трохи FPS). У грі вибери FSR 3.1 або XeSS."
+            : "Через OptiScaler HelixSR. У грі вибери DLSS (або FSR).") +
         (g.verdict ? (g.verdict.ok ? `\n✓ Працює: ${g.verdict.detail}` : `\n⚠ ${g.verdict.detail}`) : "\nПеревірка — після першої гри") +
         (g.error ? `\n⚠ ${g.error}` : "") +
         (g.anticheat ? `\n⚠ Античит (${g.anticheat}) — увімкнено на твій ризик. Перед мережевою грою краще вимкни` : "");
@@ -1497,7 +1502,9 @@ function FsrTab() {
         g.route === "direct"
           ? "У грі є власний FSR 3.1 — його бібліотеку буде замінено на HLX FSR 4 Lite (оригінал зберігається)." +
             (g.ref ? " Для Capcom (RE Engine) разом ставиться REFramework — без нього гра падає." : "")
-          : "У грі є DLSS/XeSS — буде OptiScaler зі збіркою HelixSR, HLX FSR 4 Lite замість DLSS.";
+          : g.vk
+            ? "Гра на Vulkan: FSR 4 Lite — через міст OptiScaler HelixSR Vulkan→DX12 (експеримент: коштує трохи FPS, порівняй з FSR 3.1 гри). Якщо гра не запуститься — AutoFPS прибере FSR 4 сам"
+            : "У грі є DLSS/XeSS — буде OptiScaler зі збіркою HelixSR, HLX FSR 4 Lite замість DLSS.";
       if (g.old_opti) desc += "\nСтарий FSR 4 / OptiScaler від AutoFPS у цій грі буде замінено.";
     }
   }
