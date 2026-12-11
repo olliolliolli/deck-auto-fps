@@ -73,9 +73,26 @@ fi
 # будь-який не-Steam ярлик: тека гри невідома (appid ярлика ≠ Steam-гра) — файли гри не чіпаємо
 SKIP_GAME=0
 if [ "${#APPID}" -ge 10 ] && [ "$APPID" -ge 2147483648 ] 2>/dev/null; then SKIP_GAME=1; fi
-[ "$SKIP_GAME" = 0 ] && [ -f "$DIR/gamecheck.py" ] && timeout 5 python3 "$DIR/gamecheck.py" "$APPID" "$@" >>"$LOG" 2>&1
+# Xbox / Game Pass через Nexus: тека гри й префікс — з налаштувань Nexus; FSR 4 не ставимо
+# (файли гри зашифровані), ігри з античитом не змінюємо
+NEXUS_ID=""; SKIP_FSR=0
+case "$*" in *xodus-nexus/shortcuts/launch-game*)
+  NEXUS_ID="$(printf '%s\n' "$@" | grep -m1 -xE '[a-f0-9]{16}')" ;; esac
+if [ -n "$NEXUS_ID" ] && [ -f "$DIR/nexus.py" ]; then
+  NX="$(timeout 5 python3 "$DIR/nexus.py" info "$NEXUS_ID" 2>/dev/null)"
+  NX_INSTALL="$(echo "$NX" | sed -n 's/^INSTALL=//p')"
+  NX_COMPAT="$(echo "$NX" | sed -n 's/^COMPAT=//p')"
+  SKIP_FSR=1
+  if [ -n "$NX_INSTALL" ] && [ "$(echo "$NX" | sed -n 's/^AC=//p')" = 0 ]; then
+    SKIP_GAME=0
+    log "Nexus (Game Pass): $NX_INSTALL"
+  else
+    log "Nexus (Game Pass): гра з античитом або ще не встановлена — файли гри не чіпаю"
+  fi
+fi
+[ "$SKIP_GAME" = 0 ] && [ -z "$NEXUS_ID" ] && [ -f "$DIR/gamecheck.py" ] && timeout 5 python3 "$DIR/gamecheck.py" "$APPID" "$@" >>"$LOG" 2>&1
 # --- нова гра: готовий профіль з бази AutoFPS (якщо є для цього пристрою)
-if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/profiles_db.py" ]; then
+if [ "$SKIP_GAME" = 0 ] && [ -z "$NEXUS_ID" ] && [ "$MODE" != "safe" ] && [ -f "$DIR/profiles_db.py" ]; then
   timeout 8 python3 "$DIR/profiles_db.py" fetch "$APPID" >>"$LOG" 2>&1 || true
 fi
 
@@ -93,6 +110,11 @@ export AUTOFPS_EXT_FG AUTOFPS_FG_TOOL
 # --- Battle.net буває лише в одному екземплярі: якщо він уже працює (запущений без MAKO), гра
 #     стартує з ним і не отримає шар MAKO — попереджаємо (плагін покаже тост)
 rm -f "$CACHE/launcher_warn.json" 2>/dev/null
+if [ -n "$NEXUS_ID" ] && pgrep -f 'xodus-nexus\.bin' >/dev/null 2>&1; then
+  # друга копія Nexus передає першій лише кілька змінних — MAKO, MangoHud і ліміт до гри не дійдуть
+  log "Nexus уже працює — MAKO / MangoHud / ліміт FPS не потраплять у гру (закрий Nexus)"
+  printf '{"t":%d,"appid":"%s","launcher":"nexus"}\n' "$(date +%s)" "$APPID" >"$CACHE/launcher_warn.json" 2>/dev/null
+fi
 if [ "$IS_LAUNCHER" = 1 ] && [ "$AUTOFPS_EXT_FG" = 1 ]; then
   for _p in $(pgrep -i -x 'battle\.net\.exe' 2>/dev/null); do   # ім'я процесу (Wine = ім'я exe), не командний рядок
     _env="$(tr '\0' '\n' <"/proc/$_p/environ" 2>/dev/null)"
@@ -109,25 +131,25 @@ fi
 rm -f "$CACHE/tuning_now" 2>/dev/null
 if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/autotune.py" ]; then
   # у безпечному режимі autotune лише повертає оригінальні налаштування гри (якщо ми їх міняли)
-  AUTOFPS_SAFE=$([ "$MODE" = "safe" ] && echo 1 || echo 0) \
+  AUTOFPS_SAFE=$([ "$MODE" = "safe" ] && echo 1 || echo 0) AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" \
     timeout 15 python3 "${J[@]}" "$DIR/autotune.py" "$APPID" "$@" >>"$LOG" 2>&1 \
     || log "autotune завершився з помилкою (ігнорую)"
 fi
 TUNING="$(cat "$CACHE/tuning_now" 2>/dev/null)"
 # --- роздільність, збережена в самій грі, під поточний екран (консоль 16:10 / телевізор 16:9)
 if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ]; then
-  timeout 10 python3 "${J[@]}" "$DIR/res_fix.py" "$APPID" "$@" >>"$LOG" 2>&1     || log "res_fix завершився з помилкою (ігнорую)"
+  AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout 10 python3 "${J[@]}" "$DIR/res_fix.py" "$APPID" "$@" >>"$LOG" 2>&1     || log "res_fix завершився з помилкою (ігнорую)"
 fi
 # --- Unreal Engine 5: твік Engine.ini (кеш шейдерів, рівніший кадр, дешевші важкі ефекти)
 if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/ue_tweaks.py" ]; then
   if [ "$MODE" != "safe" ]; then UE_CMD=apply; else UE_CMD=remove; fi
-  timeout 20 python3 "${J[@]}" "$DIR/ue_tweaks.py" "$UE_CMD" "$APPID" "$@" >>"$LOG" 2>&1 \
+  AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout 20 python3 "${J[@]}" "$DIR/ue_tweaks.py" "$UE_CMD" "$APPID" "$@" >>"$LOG" 2>&1 \
     || log "ue_tweaks завершився з помилкою (ігнорую)"
 fi
 # --- пропуск вступних заставок (перемикач у меню; у безпечному режимі — повернути як було)
 if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/intro.py" ]; then
   if [ "$MODE" != "safe" ]; then IN_CMD=apply; else IN_CMD=remove; fi
-  timeout 15 python3 "${J[@]}" "$DIR/intro.py" "$IN_CMD" "$APPID" "$@" >>"$LOG" 2>&1 || log "intro завершився з помилкою (ігнорую)"
+  AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout 15 python3 "${J[@]}" "$DIR/intro.py" "$IN_CMD" "$APPID" "$@" >>"$LOG" 2>&1 || log "intro завершився з помилкою (ігнорую)"
 fi
 
 # --- додаткові бібліотеки з теки гри для цієї гри (напр. міст FSR2→FSR4 як dinput8.dll):
@@ -141,7 +163,7 @@ fi
 # --- OptiScaler («DLSS» для AMD): перевірити файли в грі (після оновлення гри/OptiScaler
 #     перевстановлюється сам) і сказати Wine брати підмінну бібліотеку з теки гри
 OPTI_DLL=""; OPTI_FG=0; OPTI_METHOD=""
-if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/optiscaler.py" ]; then
+if [ "$SKIP_GAME" = 0 ] && [ "$SKIP_FSR" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/optiscaler.py" ]; then
   OPTI_OUT="$(timeout 120 python3 "${J[@]}" "$DIR/optiscaler.py" ensure "$APPID" "$@" 2>>"$LOG")"
   OPTI_DLL="$(echo "$OPTI_OUT" | sed -n 's/^DLL=//p')"
   OPTI_FG="$(echo "$OPTI_OUT" | sed -n 's/^FG=//p')"
@@ -166,7 +188,7 @@ if [ -n "$AUDIO_MS" ] && [ "$AUDIO_MS" != "0" ] && [ -z "${PULSE_LATENCY_MSEC:-}
   export PULSE_LATENCY_MSEC="$AUDIO_MS"
   log "звук: PULSE_LATENCY_MSEC=$AUDIO_MS (більший буфер — без тріску)"
 fi
-if [ "$SKIP_GAME" = 0 ] && [ "$MODE" = "safe" ] && [ -f "$DIR/hlx.py" ]; then
+if [ "$SKIP_GAME" = 0 ] && [ "$SKIP_FSR" = 0 ] && [ "$MODE" = "safe" ] && [ -f "$DIR/hlx.py" ]; then
   # безпечний режим: HLX FSR 4 / REFramework прибрати з теки гри (Proton вантажить їх і без override);
   # гра лишається «увімкненою» — повернеться, коли режим знову стане звичайним
   timeout 60 python3 "$DIR/hlx.py" suspend "$APPID" >>"$LOG" 2>&1 || log "hlx suspend: помилка (ігнорую)"
@@ -252,7 +274,7 @@ trap on_signal TERM INT HUP
 # стандартну реакцію (Steam зупиняє гру саме через SIGINT)
 DEFSIG=()
 env --default-signal=INT true >/dev/null 2>&1 && DEFSIG=(env --default-signal=INT,QUIT)
-if [ "$USE_MANGO" = 1 ]; then
+if [ "$USE_MANGO" = 1 ] && [ -z "$NEXUS_ID" ]; then
   "${DEFSIG[@]}" mangohud "$@" <&0 &
 else
   "${DEFSIG[@]}" "$@" <&0 &

@@ -1541,6 +1541,9 @@ def nearest_level(values, ladder):
 # ------------------------------------------------------------------ main
 
 def find_install(args):
+    own = os.environ.get("AUTOFPS_INSTALL")          # гра не з бібліотеки Steam (Nexus / Game Pass)
+    if own and os.path.isdir(own):
+        return own
     env = os.environ.get("STEAM_COMPAT_INSTALL_PATH")
     if env and os.path.isdir(env):
         return env
@@ -1552,6 +1555,9 @@ def find_install(args):
 
 
 def find_compat(appid):
+    own = os.environ.get("AUTOFPS_COMPAT")
+    if own:
+        return own
     env = os.environ.get("STEAM_COMPAT_DATA_PATH")
     if env:
         return env

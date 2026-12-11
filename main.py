@@ -34,6 +34,7 @@ import energy as EN  # noqa: E402
 import advisor as ADV  # noqa: E402
 import shortcuts as SC  # noqa: E402
 import idle as IDLE  # noqa: E402
+import nexus as NX  # noqa: E402
 
 C.set_home(decky.DECKY_USER_HOME)
 HOME = C.HOME
@@ -380,7 +381,7 @@ def first_run_settings(device):
 
 
 # журнали MangoHud лаунчерів (Battle.net і його вбудований браузер): FPS вікна лаунчера — не гри
-LAUNCHER_CSV = re.compile(r"(battle\.net|agent(\.exe)?_|blizzard|steamwebhelper|cefsharp)", re.I)
+LAUNCHER_CSV = re.compile(r"(battle\.net|agent(\.exe)?_|blizzard|steamwebhelper|cefsharp|xodus|nexus|electron)", re.I)
 
 
 class Plugin:
@@ -2902,7 +2903,11 @@ class Plugin:
                 warn_now = str(warn.get("appid")) == self.appid and int(warn.get("t", 0)) >= int(self.game_started) - 5
             except (TypeError, ValueError):
                 warn_now = False
-            if warn_now:
+            if warn_now and warn.get("launcher") == "nexus":
+                self._notify("AutoFPS: Nexus уже був відкритий",
+                             "Гра стартувала через відкритий Nexus — MAKO, ліміт FPS і заміри до неї не дійдуть. "
+                             "Закрий Nexus повністю й запускай гру з бібліотеки Steam")
+            elif warn_now:
                 self._notify("AutoFPS: Battle.net уже працював",
                              "Battle.net запущено раніше без MAKO — генерація кадрів не потрапить у гру. "
                              "Закрий Battle.net повністю (меню Battle.net → Вихід) і запусти ярлик знову")
@@ -3905,10 +3910,13 @@ class Plugin:
                         st["game"]["busy"] = "FSR 4 Lite ставиться у фоні (перевірений набір)"
                     if SC.is_shortcut(a) and not st["game"].get("enabled"):
                         bn = (SC.get(a) or {}).get("launcher") == "battlenet"
+                        nx = (SC.get(a) or {}).get("launcher") == "nexus"
                         st["game"].update(route=None, why=(
                             "Ігри Battle.net: FSR 4 Lite недоступний — WoW має лише FSR 1 (немає чого підмінити), "
                             "а Blizzard забороняє сторонні DLL (Warden, бан). Генерація кадрів MAKO працює"
-                            if bn else "Не-Steam ярлик: FSR 4 Lite тут поки не підтримується. MAKO FG працює"))
+                            if bn else "Xbox / Game Pass (Nexus): файли гри зашифровані — FSR 4 Lite поки не ставимо. "
+                            "MAKO FG, ліміт, живлення й графіка працюють" if nx
+                            else "Не-Steam ярлик: FSR 4 Lite тут поки не підтримується. MAKO FG працює"))
                 return st
             return H.status()
         try:
@@ -4370,6 +4378,36 @@ class Plugin:
         _save_json(self.PRESETS_DONE, done)
         decky.logger.info(f"набір MAKO {appid}: {'застосовано' if ok else 'пропущено'} — {note}")
         return True
+
+    # ---------------- Xbox / Game Pass (Nexus Launcher)
+
+    async def nexus_status(self, check=False):
+        def run():
+            st = NX.status()
+            if check:
+                try:
+                    st["latest"] = NX.latest()
+                except Exception as e:  # noqa: BLE001
+                    st["latest_error"] = str(e)[:200]
+            return st
+        try:
+            return await self._blocking(run)
+        except Exception as e:  # noqa: BLE001
+            return {"installed": False, "error": str(e)}
+
+    async def nexus_install(self):
+        try:
+            r = await self._blocking(NX.install, decky.logger.info)
+            return {"ok": True, **r}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
+    async def nexus_remove(self):
+        try:
+            await self._blocking(NX.remove, decky.logger.info)
+            return {"ok": True}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
 
     async def mako_profile_check(self, appid):
         try:

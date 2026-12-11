@@ -16,6 +16,7 @@ import autofps_common as C  # noqa: E402
 
 SHORTCUT_MIN = 0x80000000           # appid ярликів — верхня половина u32
 LAUNCHER_RE = re.compile(r"battle\.net|blizzard", re.I)
+NEXUS_RE = re.compile(r"xodus-nexus/shortcuts/launch-game\"?\s+\"?([a-f0-9]{16})\b")
 
 
 def is_shortcut(appid):
@@ -88,6 +89,9 @@ def shortcuts(root=None):
                       "start": str(e.get("startdir", "")).strip().strip('"'),
                       "opts": str(e.get("launchoptions", "")),
                       "launcher": "battlenet" if LAUNCHER_RE.search(exe + " " + name) else ""}
+            m = NEXUS_RE.search(out[a]["opts"])
+            if m:
+                out[a].update(launcher="nexus", nexus_id=m.group(1))
     return out
 
 
