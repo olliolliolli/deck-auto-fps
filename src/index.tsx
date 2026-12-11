@@ -177,9 +177,11 @@ async function applyMakoPreset(appid: number): Promise<void> {
   }
 }
 
-type NexusInfo = { installed: boolean; ours?: boolean; path: string; version?: string | null; configured?: boolean; games?: number; running?: boolean; error?: string; latest?: { version: string }; latest_error?: string };
+type NexusDrive = { id: string; label: string; root: string; free_gb: number | null; ok: boolean; fs?: string };
+type NexusInfo = { installed: boolean; ours?: boolean; path: string; install_root?: string; drives?: NexusDrive[]; version?: string | null; configured?: boolean; games?: number; running?: boolean; error?: string; latest?: { version: string }; latest_error?: string };
 const nexusStatus = callable<[check?: boolean], NexusInfo>("nexus_status");
 const nexusInstall = callable<[], { ok: boolean; version?: string; path?: string; error?: string }>("nexus_install");
+const nexusSetRoot = callable<[drive: string], { ok: boolean; root?: string; error?: string }>("nexus_set_root");
 const nexusRemove = callable<[], { ok: boolean; error?: string }>("nexus_remove");
 
 function NexusSection() {
@@ -236,6 +238,21 @@ function NexusSection() {
       )}
       {nx?.installed && (
         <>
+          {nx.configured && (nx.drives?.length ?? 0) > 1 && (
+            <>
+              <Label>Куди ставити нові ігри</Label>
+              <Pills
+                options={(nx.drives ?? []).filter((d) => d.ok).map((d) => ({ id: d.id, label: `${d.label}${d.free_gb != null ? ` · ${d.free_gb} ГБ` : ""}` }))}
+                value={(nx.drives ?? []).find((d) => nx.install_root && nx.install_root.startsWith(d.root))?.id ?? "internal"}
+                onPick={async (id) => {
+                  const r = await nexusSetRoot(id);
+                  toaster.toast({ title: "AutoFPS", body: r.ok ? `Нові ігри Nexus — у ${r.root}` : `Не вдалося: ${r.error}` });
+                  load();
+                }}
+              />
+              <Note>Nexus підставить це місце на сторінці гри («Install location») — там його ще можна змінити для окремої гри. Уже встановлені ігри не переносяться</Note>
+            </>
+          )}
           <PanelSectionRow>
             <ActionButton onClick={() => addToSteam()} description="Ярлик «Xbox (Nexus)» у бібліотеці Steam — з нього входиш у акаунт і ставиш ігри">
               Додати Nexus у Steam

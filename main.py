@@ -4402,6 +4402,13 @@ class Plugin:
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
 
+    async def nexus_set_root(self, drive_id):
+        try:
+            root = await self._blocking(NX.set_install_root, str(drive_id))
+            return {"ok": True, "root": root}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
     async def nexus_remove(self):
         try:
             await self._blocking(NX.remove, decky.logger.info)

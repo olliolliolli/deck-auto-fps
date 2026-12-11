@@ -102,3 +102,33 @@ class Install(unittest.TestCase):
         finally:
             NX.APP_DIR, NX.APP, NX.OWN, NX.latest, NX.running, O.http_get = orig
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class InstallRoot(unittest.TestCase):
+    def test_set_root(self):
+        tmp = tempfile.mkdtemp()
+        orig = (NX.STATE, NX.running, NX.drives)
+        NX.STATE = os.path.join(tmp, "state.json")
+        NX.running = lambda: False
+        sd = os.path.join(tmp, "sd")
+        NX.drives = lambda: [{"id": "internal", "label": "Внутрішня", "root": os.path.join(tmp, "int"), "free_gb": 30, "ok": True},
+                             {"id": "/run/media/deck/SDCard", "label": "SD-карта", "root": sd, "free_gb": 266, "ok": True},
+                             {"id": "/run/media/deck/FAT", "label": "FAT", "root": "x", "free_gb": 1, "ok": False, "fs": "exfat"}]
+        try:
+            with self.assertRaises(RuntimeError):
+                NX.set_install_root("internal")                       # Nexus ще не налаштований
+            with open(NX.STATE, "w") as f:
+                json.dump({"settings": {"market": "US", "installRoot": "/old"}, "games": []}, f)
+            self.assertEqual(NX.set_install_root("/run/media/deck/SDCard"), sd)
+            with open(NX.STATE) as f:
+                st = json.load(f)
+            self.assertEqual(st["settings"], {"market": "US", "installRoot": sd})   # решта налаштувань Nexus як була
+            self.assertTrue(os.path.isdir(sd))
+            with self.assertRaises(RuntimeError):
+                NX.set_install_root("/run/media/deck/FAT")
+            NX.running = lambda: True
+            with self.assertRaises(RuntimeError):
+                NX.set_install_root("internal")
+        finally:
+            NX.STATE, NX.running, NX.drives = orig
+            shutil.rmtree(tmp, ignore_errors=True)
