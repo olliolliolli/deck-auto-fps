@@ -590,7 +590,7 @@ function FButton({ style, ...rest }: any) {
 function ActionButton({ children, description, disabled, onClick, danger }: any) {
   const warn = !!danger;
   return (
-    <div style={{ width: "100%", margin: "6px 0" }}>
+    <div data-afps-block style={{ width: "100%", margin: "6px 0" }}>
       <FButton
         disabled={disabled}
         onClick={onClick}
@@ -2008,12 +2008,87 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
   );
 }
 
+// ------------------------------------------------------------------ прокрутка геймпадом
+
+/** Steam прокручує QAM лише до самого елемента у фокусі: опис / примітки під ним і низ вкладки
+ *  лишаються за краєм (треба «вгору-вниз»), а оновлення даних раз на секунду збиває прокрутку.
+ *  Тут — дотягування: при кожному переході фокусу показуємо елемент разом з текстом під ним,
+ *  на останньому — до самого низу, на першому — до верху. Працює для всіх вкладок. */
+const FOCUSABLE = "button, [tabindex]";
+
+function scrollParent(n: HTMLElement | null): HTMLElement | null {
+  for (let p = n?.parentElement; p; p = p.parentElement) {
+    const oy = getComputedStyle(p).overflowY;
+    if ((oy === "auto" || oy === "scroll") && p.scrollHeight > p.clientHeight + 2) return p;
+  }
+  return null;
+}
+
+/** Низ елемента разом із текстом (без кнопок), що йде одразу за ним. */
+function blockBottom(target: HTMLElement, root: HTMLElement): number {
+  let node: HTMLElement = (target.closest("[data-afps-block]") as HTMLElement) || target;
+  let bottom = node.getBoundingClientRect().bottom;
+  for (let up = 0; up < 4 && node !== root; up++) {
+    let sib = node.nextElementSibling as HTMLElement | null;
+    let n = 0;
+    while (sib && n < 3 && !sib.matches(FOCUSABLE) && !sib.querySelector(FOCUSABLE)) {
+      bottom = Math.max(bottom, sib.getBoundingClientRect().bottom);
+      sib = sib.nextElementSibling as HTMLElement | null;
+      n++;
+    }
+    if (n || sib) break;                      // за елементом є сусіди — далі не піднімаємось
+    node = node.parentElement as HTMLElement;
+    if (!node) break;
+  }
+  return bottom;
+}
+
+function useGamepadScroll(root: { current: HTMLDivElement | null }, ready: boolean) {
+  useEffect(() => {
+    const el = root.current;
+    if (!el) return;
+    const timers: number[] = [];
+    const adjust = (target: HTMLElement) => {
+      const sc = scrollParent(target);
+      if (!sc || !el.contains(target)) return;
+      const all = Array.from(el.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((x) => x.offsetParent !== null);
+      const is = (x?: HTMLElement) => !!x && (x === target || x.contains(target));
+      if (is(all[all.length - 1])) {
+        sc.scrollTo({ top: sc.scrollHeight, behavior: "smooth" });
+        return;
+      }
+      if (is(all[0])) {
+        sc.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
+      const c = sc.getBoundingClientRect();
+      const r = target.getBoundingClientRect();
+      const pad = 14;
+      const bottom = Math.min(blockBottom(target, el), r.top + c.height - 2 * pad);   // сам елемент — завжди видно
+      if (bottom > c.bottom - pad) sc.scrollBy({ top: bottom - c.bottom + pad, behavior: "smooth" });
+      else if (r.top < c.top + pad) sc.scrollBy({ top: r.top - c.top - pad, behavior: "smooth" });
+    };
+    const onFocus = (e: FocusEvent) => {
+      const t = e.target as HTMLElement;
+      timers.splice(0).forEach((x) => window.clearTimeout(x));
+      // після власної (плавної) прокрутки Steam — і ще раз, якщо її анімація нас перебила
+      timers.push(window.setTimeout(() => adjust(t), 90), window.setTimeout(() => adjust(t), 380));
+    };
+    el.addEventListener("focusin", onFocus);
+    return () => {
+      el.removeEventListener("focusin", onFocus);
+      timers.forEach((x) => window.clearTimeout(x));
+    };
+  }, [ready]);
+}
+
 // ------------------------------------------------------------------ панель
 
 function Content() {
   const [st, setSt] = useState<Status | null>(null);
   const [tab, setTabState] = useState(lastTab);
   const visible = useQuickAccessVisible();
+  const rootRef = useRef<HTMLDivElement>(null);
   const lastJson = useRef("");
   const setTab = (t: string) => {
     lastTab = t;
@@ -2049,6 +2124,7 @@ function Content() {
     };
   }, [visible]);
 
+  useGamepadScroll(rootRef, !!st);
   if (!st) {
     return (
       <PanelSection>
@@ -2063,7 +2139,7 @@ function Content() {
     setSt((cur) => (cur ? { ...cur, settings: { ...cur.settings, [key]: value } as Settings } : cur));
   };
   return (
-    <>
+    <div ref={rootRef} style={{ paddingBottom: "28px" }}>
       <PanelSection>
         <TabBar tab={tab} setTab={setTab} />
       </PanelSection>
@@ -2071,7 +2147,7 @@ function Content() {
       {tab === "fsr" && <FsrTab />}
       {tab === "mako" && <MakoTab />}
       {tab === "more" && <MoreTab st={st} update={update} />}
-    </>
+    </div>
   );
 }
 
