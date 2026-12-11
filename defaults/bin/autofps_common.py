@@ -39,6 +39,18 @@ def game_facts(appid):
     return _FACTS["db"].get(str(appid), {}) if appid else {}
 
 
+def game_preset(appid):
+    """Перевірений набір налаштувань гри (game_presets.json): graphics {engine, values}, mako {поля профілю}."""
+    if "presets" not in _FACTS:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "game_presets.json"),
+                      encoding="utf-8") as f:
+                _FACTS["presets"] = json.load(f)
+        except (OSError, ValueError):
+            _FACTS["presets"] = {}
+    return _FACTS["presets"].get(str(appid), {}) if appid else {}
+
+
 def lock_files(paths):
     """Зняти дозвіл на запис (гра не перезапише). Повертає список заблокованих."""
     out = []

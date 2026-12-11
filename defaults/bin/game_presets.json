@@ -1,0 +1,35 @@
+{
+ "2183900": {
+  "name": "Space Marine 2",
+  "source": "Legion Go S (Z1E), 45 FPS з MAKO ×2, FSR 4 Lite, перевірено 11.12.2026",
+  "graphics": {
+   "engine": "swarm",
+   "values": {
+    "render": "1",
+    "shadows": "0",
+    "ssr": "0",
+    "fog": "0",
+    "effects": "0",
+    "ssao": "1",
+    "details": "0",
+    "textures": "0",
+    "cpu.swarmQualityRef": "LOW",
+    "cpu.physicsQualityRef": "LOW",
+    "cpu.clothQualityRef": "LOW"
+   }
+  },
+  "mako": {
+   "frame_generation_provisioned": true,
+   "frame_generation_enabled": true,
+   "frame_generation_model": "mako-fg",
+   "mako_fg_mode": "performance",
+   "multiplier": 2,
+   "adaptive": false,
+   "base_fps_cap": 0,
+   "flow_scale": 0.8,
+   "performance_mode": true,
+   "gamescope_vrr_mode": "on",
+   "scaling_enabled": false
+  }
+ }
+}

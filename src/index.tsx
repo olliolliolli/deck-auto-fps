@@ -114,6 +114,42 @@ const adviceApply = callable<[appid: number, id: string], { ok: boolean; message
 const adviceDismiss = callable<[appid: number, id: string, days: number | null], boolean>("advice_dismiss");
 
 type Game = { appid: number; name: string; enabled: boolean; seen: number; opti: boolean; shortcut?: boolean; launcher?: string };
+const gamePreset = callable<[appid: number], { name: string; mako: Record<string, unknown>; done: boolean } | null>("game_preset");
+const gamePresetDone = callable<[appid: number, ok: boolean, note: string], boolean>("game_preset_done");
+
+/** Перевірений набір MAKO для гри (Space Marine 2): MAKO створює профіль гри лише поки вона йде —
+ *  тому під час гри (через хвилину) і лише якщо власного профілю гри в MAKO ще немає. */
+async function applyMakoPreset(appid: number): Promise<void> {
+  const p = await gamePreset(appid).catch(() => null);
+  if (!p || p.done) return;
+  for (let i = 0; i < 5; i++) {
+    try {
+      const pr = await makoCall<{ profile_details?: { profile_name: string; steam_app_id: string | number | null }[] }>("get_profiles");
+      if (pr.profile_details?.some((d) => String(d.steam_app_id) === String(appid))) {
+        await gamePresetDone(appid, false, "у MAKO вже є профіль цієї гри — не чіпаю");
+        return;
+      }
+      const r = await makoCall<{ success: boolean; profile_name?: string; error?: string }>("capture_game_profile", String(appid), p.name, "mako");
+      if (r?.success && r.profile_name) {
+        const cfg = await makoCall<{ separate_power_modes?: boolean }>("get_profile_config", r.profile_name, "");
+        for (const mode of cfg?.separate_power_modes ? ["handheld", "docked"] : [""]) {
+          await makoCall("update_profile_config_fields", r.profile_name, p.mako, mode);
+        }
+        await gamePresetDone(appid, true, r.profile_name);
+        toaster.toast({
+          title: "AutoFPS: MAKO",
+          body: `${p.name}: перевірені налаштування MAKO (генерація ×2, Performance, VRR). Профіль «${r.profile_name}» — змінити можна у вкладці MAKO`,
+        });
+        return;
+      }
+    } catch {
+      /* MAKO не відповів / гра ще вантажиться */
+    }
+    await new Promise((res) => window.setTimeout(res, 20000));
+    if (runningAppId() !== appid) return;
+  }
+}
+
 const makoProfileCheck = callable<[appid: number], { own: boolean; fg: boolean | null; name?: string | null; default_fg?: boolean | null }>("mako_profile_check");
 type HealthItem = { id: string; level: "ok" | "warn" | "error"; title: string; detail: string; fix: string | null };
 type DisplayState = {
@@ -1947,6 +1983,7 @@ export default definePlugin(() => {
 
   // Гра запущена без AutoFPS — підказуємо один раз за запуск
   const warned = new Set<number>();
+  const makoTried = new Set<number>();
   let seenSince: Record<number, number> = {};
   let lastRunning: number | null = null;
   const watch = window.setInterval(async () => {
@@ -1961,6 +1998,10 @@ export default definePlugin(() => {
       return;
     }
     seenSince[running] ??= Date.now();
+    if (!makoTried.has(running) && Date.now() - seenSince[running] >= 60000) {
+      makoTried.add(running);
+      applyMakoPreset(running).catch(() => undefined);
+    }
     if (warned.has(running) || Date.now() - seenSince[running] < 20000) return;
     try {
       const status = await getStatus();

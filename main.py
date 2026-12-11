@@ -1161,7 +1161,7 @@ class Plugin:
                     e["mem_drop"], e["mem_ok"] = old - 1, 0
         self._modify_tune(self.appid, upd)
         spk, spk_mem = getattr(r, "spikes", 0), getattr(r, "spikes_mem", 0)
-        if not hungry and not drop and spk_mem >= 5 and spk_mem >= spk * 0.3:
+        if not hungry and not drop and spk_mem >= 5 and spk_mem >= spk * 0.3 and getattr(self, "sess", None) is None:
             self._notify("AutoFPS: ривки через нестачу пам'яті",
                          f"{spk_mem} з {spk} ривків збіглися з підкачкою. Знизь у грі текстури на рівень — "
                          "так вони зникнуть (якщо повториться, AutoFPS зробить це сам)")
@@ -4186,6 +4186,25 @@ class Plugin:
             return {"error": str(e)}
 
     # ---------------- MAKO (лише версії й оновлення; налаштування — через API самого MAKO)
+
+    PRESETS_DONE = os.path.join(CFG_DIR, "presets_done.json")
+
+    async def game_preset(self, appid):
+        """Набір MAKO для гри, що йде зараз з MAKO, — фронтенд створить профіль через API MAKO
+        (профіль гри MAKO вміє створити лише поки гра запущена). Лише раз на гру."""
+        a = str(appid)
+        p = C.game_preset(a)
+        if not p.get("mako") or str(self.appid) != a or not self._mako_active():
+            return None
+        done = _load_json(self.PRESETS_DONE, {})
+        return {"name": p.get("name") or self._game_name(a), "mako": p["mako"], "done": bool(done.get(a))}
+
+    async def game_preset_done(self, appid, ok, note=""):
+        done = _load_json(self.PRESETS_DONE, {})
+        done[str(appid)] = {"ok": bool(ok), "note": str(note)[:200], "t": int(time.time())}
+        _save_json(self.PRESETS_DONE, done)
+        decky.logger.info(f"набір MAKO {appid}: {'застосовано' if ok else 'пропущено'} — {note}")
+        return True
 
     async def mako_profile_check(self, appid):
         try:

@@ -1689,12 +1689,26 @@ def run(appid, args, device=None, log=print):
         entry["original"] = adapter.read(cfg)
         if adapter.engine == "opti_ratio":
             entry["original"] = {"ratio": "1.50"}
+        # перший підбір гри з перевіреним набором — старт з нього (стеля), а не з налаштувань гри за
+        # замовчуванням; оригінал гравця зберігаємо для «Повернути оригінальні налаштування»
+        pre = (C.game_preset(appid).get("graphics") or {})
+        if pre.get("engine") == adapter.engine and os.environ.get("AUTOFPS_SAFE") != "1":
+            vals = {k: str(v) for k, v in (pre.get("values") or {}).items() if k in entry["original"]}
+            if vals:
+                try:
+                    adapter.write(cfg, dict(entry["original"], **vals))
+                    entry["pre_preset"] = entry["original"]
+                    entry["original"] = adapter.read(cfg)
+                    entry["preset"] = C.game_preset(appid).get("source", "")
+                    log(f"{appid}: перевірений набір графіки — {adapter.describe(entry['original'])}")
+                except Exception as e:  # noqa: BLE001
+                    log(f"набір графіки: {e!r}")
 
     if os.environ.get("AUTOFPS_SAFE") == "1":
         # безпечний режим (гра падала на старті): наші зміни графіки теж під підозрою —
         # повертаємо оригінал гри; підбір продовжиться, коли гру знову ввімкнуть у повний режим
         if entry.get("applied_values"):
-            adapter.restore(cfg, entry["original"])
+            adapter.restore(cfg, entry.get("pre_preset") or entry["original"])
             entry.pop("applied_values", None)
             entry["note"] = "Безпечний режим: повернуто оригінальні налаштування гри"
             log("безпечний режим — повернуто оригінальні налаштування")
@@ -1702,7 +1716,7 @@ def run(appid, args, device=None, log=print):
         C.save_json(C.TUNE_FILE, tune)
         return
     if entry.get("restore_pending"):
-        adapter.restore(cfg, entry["original"])
+        adapter.restore(cfg, entry.get("pre_preset") or entry["original"])
         entry.update(restore_pending=False, disabled=True,
                      note="Повернуто оригінальні налаштування гри")
         entry.pop("applied_values", None)
