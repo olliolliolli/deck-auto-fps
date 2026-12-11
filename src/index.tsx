@@ -2011,9 +2011,9 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
 // ------------------------------------------------------------------ прокрутка геймпадом
 
 /** Steam прокручує QAM лише до самого елемента у фокусі: опис / примітки під ним і низ вкладки
- *  лишаються за краєм (треба «вгору-вниз»), а оновлення даних раз на секунду збиває прокрутку.
- *  Тут — дотягування: при кожному переході фокусу показуємо елемент разом з текстом під ним,
- *  на останньому — до самого низу, на першому — до верху. Працює для всіх вкладок. */
+ *  лишаються за краєм (Steam додає лише 48 px scroll-padding), а оновлення даних змінює висоту.
+ *  Тут — дотягування: при переході фокусу геймпадом показуємо елемент разом з текстом під ним,
+ *  на останньому — до самого низу, на першому — до верху; при зміні висоти — тримаємо фокус у кадрі. */
 const FOCUSABLE = "button, [tabindex]";
 
 function scrollParent(n: HTMLElement | null): HTMLElement | null {
@@ -2047,37 +2047,57 @@ function useGamepadScroll(root: { current: HTMLDivElement | null }, ready: boole
   useEffect(() => {
     const el = root.current;
     if (!el) return;
-    const timers: number[] = [];
-    const adjust = (target: HTMLElement) => {
-      const sc = scrollParent(target);
-      if (!sc || !el.contains(target)) return;
+    let raf = 0;
+    let touch = false;                                      // дотик — не геймпад: прокрутку не чіпаємо
+    const lastFocusable = () => {
       const all = Array.from(el.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((x) => x.offsetParent !== null);
-      const is = (x?: HTMLElement) => !!x && (x === target || x.contains(target));
-      if (is(all[all.length - 1])) {
-        sc.scrollTo({ top: sc.scrollHeight, behavior: "smooth" });
-        return;
-      }
-      if (is(all[0])) {
-        sc.scrollTo({ top: 0, behavior: "smooth" });
-        return;
-      }
+      return { first: all[0], last: all[all.length - 1] };
+    };
+    const rel = (x: HTMLElement | undefined, t: HTMLElement) => !!x && (x === t || x.contains(t) || t.contains(x));
+    const adjust = (t: HTMLElement, smooth: boolean) => {
+      if (!t.isConnected || t.ownerDocument.activeElement !== t || !el.contains(t)) return;
+      const sc = scrollParent(t);
+      if (!sc) return;
+      const behavior: ScrollBehavior = smooth ? "smooth" : "auto";
+      const { first, last } = lastFocusable();
+      if (rel(last, t)) return sc.scrollTo({ top: sc.scrollHeight, behavior });
+      if (rel(first, t)) return sc.scrollTo({ top: 0, behavior });
       const c = sc.getBoundingClientRect();
-      const r = target.getBoundingClientRect();
+      const r = t.getBoundingClientRect();
+      if (!r.height) return;
       const pad = 14;
-      const bottom = Math.min(blockBottom(target, el), r.top + c.height - 2 * pad);   // сам елемент — завжди видно
-      if (bottom > c.bottom - pad) sc.scrollBy({ top: bottom - c.bottom + pad, behavior: "smooth" });
-      else if (r.top < c.top + pad) sc.scrollBy({ top: r.top - c.top - pad, behavior: "smooth" });
+      const bottom = Math.min(blockBottom(t, el), r.top + c.height - 2 * pad);   // сам елемент — завжди видно
+      let delta = 0;
+      if (bottom > c.bottom - pad) delta = bottom - c.bottom + pad;
+      else if (r.top < c.top + pad) delta = r.top - c.top - pad;
+      if (Math.abs(delta) > 1) sc.scrollTo({ top: sc.scrollTop + delta, behavior });
     };
     const onFocus = (e: FocusEvent) => {
+      if (touch) return;
       const t = e.target as HTMLElement;
-      timers.splice(0).forEach((x) => window.clearTimeout(x));
-      // після власної (плавної) прокрутки Steam — і ще раз, якщо її анімація нас перебила
-      timers.push(window.setTimeout(() => adjust(t), 90), window.setTimeout(() => adjust(t), 380));
+      cancelAnimationFrame(raf);
+      // одразу після власного scrollIntoView Steam — однією плавною анімацією до потрібної межі
+      raf = requestAnimationFrame(() => adjust(t, true));
     };
+    const onPointer = () => {
+      touch = true;
+      window.setTimeout(() => (touch = false), 400);
+    };
+    // вміст змінив висоту (оновлення статусу) — тримаємо в кадрі те, що у фокусі
+    const ro = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => {
+          const a = el.ownerDocument.activeElement as HTMLElement | null;
+          if (a && el.contains(a) && !touch) adjust(a, false);
+        })
+      : null;
+    ro?.observe(el);
     el.addEventListener("focusin", onFocus);
+    el.addEventListener("pointerdown", onPointer, true);
     return () => {
       el.removeEventListener("focusin", onFocus);
-      timers.forEach((x) => window.clearTimeout(x));
+      el.removeEventListener("pointerdown", onPointer, true);
+      ro?.disconnect();
+      cancelAnimationFrame(raf);
     };
   }, [ready]);
 }
