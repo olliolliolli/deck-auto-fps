@@ -11,6 +11,7 @@ import {
   SliderField,
   ToggleField,
   staticClasses,
+  findModuleExport,
   useQuickAccessVisible,
 } from "@decky/ui";
 import { addEventListener, callable, definePlugin, removeEventListener, toaster } from "@decky/api";
@@ -520,6 +521,79 @@ function EnergySection({ st }: { st: Status }) {
       ))}
       <Note>Порада щодо економії — у вкладці «Гра» після гри. Сам ліміт FPS вати майже не знижує: частоту тримає профіль живлення</Note>
     </PanelSection>
+  );
+}
+
+// ------------------------------------------------------------------ масштабування екрана (gamescope)
+
+/** Steam зберігає фільтр масштабування й різкість у налаштуваннях продуктивності (як у швидкому
+ *  меню Steam → Продуктивність). Діє, коли гра рендерить нижче за роздільність екрана. */
+function perfStore(): any {
+  try {
+    return (window as any).SystemPerfStore ?? findModuleExport((e: any) => e?.prototype?.SetSplitScalingScaler && e?.Get)?.Get?.();
+  } catch {
+    return null;
+  }
+}
+const pv = (o: any, k: string) => (typeof o?.[k] === "function" ? o[k]() : o?.[k]);
+
+function ScalingSection() {
+  const read = () => {
+    const p = perfStore();
+    const st = p?.msgState;
+    const per = pv(pv(st, "settings"), "per_app");
+    const lim = p?.msgLimits ?? pv(st, "limits");
+    if (!per || !lim) return null;
+    return {
+      filter: Number(pv(per, "split_scaling_filter") ?? 1),
+      fsr: Number(pv(per, "fsr_sharpness") ?? 2),
+      nis: Number(pv(per, "nis_sharpness") ?? 10),
+      fsrMin: Number(pv(lim, "fsr_sharpness_min") ?? 0),
+      fsrMax: Number(pv(lim, "fsr_sharpness_max") ?? 5),
+      nisMin: Number(pv(lim, "nis_sharpness_min") ?? 0),
+      nisMax: Number(pv(lim, "nis_sharpness_max") ?? 20),
+    };
+  };
+  const [sc, setSc] = useState(read);
+  if (!sc) return null;
+  const upd = (fill: (p: any) => void) => {
+    try {
+      const p = perfStore();
+      const req = p.CreateSettingsUpdateRequest();          // активний профіль — як робить меню Steam
+      fill(req.settings_delta().per_app(true));
+      SteamClient.System.Perf.UpdateSettings(req.serializeBase64String());
+      window.setTimeout(() => setSc(read()), 400);
+    } catch (e) {
+      toaster.toast({ title: "AutoFPS", body: `Steam не змінив масштабування: ${String(e)}` });
+    }
+  };
+  const sharp = sc.filter === 3 ? "fsr" : sc.filter === 4 ? "nis" : null;
+  return (
+    <>
+      <Label>Масштабування екрана</Label>
+      <Pills
+        options={[
+          { id: "1", label: "Лінійне" },
+          { id: "3", label: "FSR 1" },
+          { id: "4", label: "NIS" },
+        ]}
+        value={String(sc.filter)}
+        onPick={(v) => upd((x) => x.set_split_scaling_filter(Number(v)))}
+      />
+      {sharp && (
+        <PanelSectionRow>
+          <SliderField
+            label={`Різкість ${sharp === "fsr" ? "FSR" : "NIS"}: ${sharp === "fsr" ? sc.fsr : sc.nis}`}
+            value={sharp === "fsr" ? sc.fsr : sc.nis}
+            min={sharp === "fsr" ? sc.fsrMin : sc.nisMin}
+            max={sharp === "fsr" ? sc.fsrMax : sc.nisMax}
+            step={1}
+            onChange={(v: number) => upd((x) => (sharp === "fsr" ? x.set_fsr_sharpness(v) : x.set_nis_sharpness(v)))}
+          />
+        </PanelSectionRow>
+      )}
+      <Note>Коли гра рендерить нижче за екран (роздільність гри у «Ще» або в її меню) — чим добудовувати картинку. Для ігор без FSR 4. Те саме, що в меню Steam → Продуктивність</Note>
+    </>
   );
 }
 
@@ -1155,6 +1229,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           onChange={(v: boolean) => update("skip_intros", v)}
         />
       </PanelSectionRow>
+      {running && <ScalingSection />}
 
       {appid !== null && audio && (
         <>
