@@ -876,7 +876,8 @@ class Plugin:
         """Ліміт для обмежувача MangoHud (справжні кадри гри) або 0."""
         if not getattr(self, "mango_cap", False) or self.phase == "probe" or not self.base:
             return 0
-        if (getattr(self, "cur_info", None) or {}).get("ll"):
+        ll = int((getattr(self, "cur_info", None) or {}).get("ll") or 0)
+        if ll and ll == int(self.base):
             return 0                        # ліміт тримає OptiScaler на початку кадру — другий не потрібен
         if self._vrr():
             return int(self.device["max_hz"] // max(1, self.mult))
@@ -2953,8 +2954,11 @@ class Plugin:
             return
         if self.phase == "disabled":
             self.phase, self.phase_t = "warmup", now
-        if self._idle_tick(now):
-            return
+        try:
+            if self._idle_tick(now):
+                return
+        except Exception:  # noqa: BLE001
+            decky.logger.exception("бездіяльність")
 
         # Підбір за кнопкою: поки гравець у меню/заставці, нічого не міряємо й не обмежуємо
         # Кнопка потрібна лише там, де міряємо FPS гри: «Авто» або крок підбору графіки.

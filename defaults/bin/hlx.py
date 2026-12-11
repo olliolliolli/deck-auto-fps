@@ -810,7 +810,8 @@ def remove(appid, log=print, keep=False):
         return g
     if g.get("files"):
         _undo(appid, g.get("install", ""), g["files"], log)
-    g.update(files=[], enabled=bool(keep and g.get("enabled")), t=int(time.time()), pending=False)
+    g.update(files=[], enabled=bool(keep and g.get("enabled")), t=int(time.time()), pending=False, ll_active=0)
+    g.pop("ll_prev", None)                       # OptiScaler.ini прибрано — колишні значення вже ні до чого
     save_game(appid, g)
     log(f"HLX FSR 4 Lite прибрано з {g.get('name') or appid}, оригінальні файли повернуто")
     return g
@@ -909,6 +910,8 @@ def ensure(appid, log=print):
             log(f"HLX: обмежувач OptiScaler — {base} FPS на початку кадру" if base else
                 "HLX: обмежувач OptiScaler вимкнено (ліміт FPS не фіксований або вимкнено)")
         except Exception as e:  # noqa: BLE001
+            g["ll_active"] = 0
+            save_game(appid, g)
             log(f"HLX: обмежувач OptiScaler: {e!r}")
     return (",".join(stems) or None), "hlx-" + g.get("route", "")
 

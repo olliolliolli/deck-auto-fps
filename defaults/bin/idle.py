@@ -13,7 +13,7 @@ EVENT = struct.Struct("llHHi")              # timeval (2×long), type, code, val
 STICKS = {0, 1, 3, 4}                       # ABS_X/Y, ABS_RX/RY
 TRIGGERS = {2, 5}                           # ABS_Z/RZ
 HATS = {16, 17}                             # ABS_HAT0X/Y
-PAD_NAMES = ("steam virtual gamepad", "microsoft x-box 360 pad", "xbox", "gamepad", "steam deck", "legion")
+PAD_PREFIX = "microsoft x-box 360 pad"      # так Steam називає віртуальний геймпад гри (/devices/virtual)
 
 
 def _name(ev):
@@ -47,6 +47,8 @@ class InputIdle:
         self.last = time.time()
         self.scan_t = 0.0
         self.available = None
+        self.seen = False                       # віртуальний геймпад уже давав події в цій сесії
+        self.abs, self.keys = {}, set()         # що зараз утримується (ядро не повторює незмінні значення)
 
     def _scan(self, now):
         self.scan_t = now
@@ -55,7 +57,11 @@ class InputIdle:
             if ev in self.fds:
                 continue
             name = _name(ev).lower()
-            if not any(n in name for n in PAD_NAMES) or "keyboard" in name or "mouse" in name:
+            try:
+                virtual = "/devices/virtual/" in os.path.realpath(f"/sys/class/input/{ev}/device")
+            except OSError:
+                virtual = False
+            if not name.startswith(PAD_PREFIX) or not virtual:
                 continue
             try:
                 self.fds[ev] = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -76,6 +82,12 @@ class InputIdle:
                         break
                     for off in range(0, len(buf) - EVENT.size + 1, EVENT.size):
                         _s, _us, etype, code, value = EVENT.unpack_from(buf, off)
+                        if etype in (EV_KEY, EV_ABS):
+                            self.seen = True
+                        if etype == EV_KEY:
+                            (self.keys.add if value else self.keys.discard)((ev, code))
+                        elif etype == EV_ABS:
+                            self.abs[(ev, code)] = (code, value)
                         if active_event(etype, code, value):
                             self.last = now
                     if len(buf) < EVENT.size * 64:
@@ -88,10 +100,16 @@ class InputIdle:
                 except OSError:
                     pass
                 self.fds.pop(ev, None)
+        if self.keys or any(active_event(EV_ABS, c, v) for c, v in self.abs.values()):
+            self.last = now                      # затиснутий курок / стік / кнопка — гравець грає
+        if not self.seen:
+            self.last = now                      # геймпад мовчить з самого старту — грають тачем/мишею
         return now - self.last
 
     def touch(self, now=None):
         self.last = now or time.time()
+        self.seen = False
+        self.abs, self.keys = {}, set()
 
     def close(self):
         for fd in self.fds.values():

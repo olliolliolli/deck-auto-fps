@@ -146,20 +146,30 @@ def _write(path, lines, lock=True):
         C.lock_files([path])
 
 
-def remove_from(path, begin=BEGIN, end=END):
+def _locked(path):
+    try:
+        return not (os.stat(path).st_mode & 0o200)
+    except OSError:
+        return False
+
+
+def remove_from(path, begin=BEGIN, end=END, keep_lock=False):
+    """keep_lock — не змінювати «лише читання» (файл блокує твік UE5 / примусова графіка)."""
     if not path or not os.path.isfile(path):
         return False
+    was = _locked(path)
     with open(path, encoding="utf-8", errors="ignore", newline="") as f:
         lines = f.readlines()
     new = _strip_block(lines, begin, end)
     if new == lines:
-        C.unlock_files([path])
+        if not keep_lock:
+            C.unlock_files([path])
         return False
-    _write(path, new, lock=False)
+    _write(path, new, lock=keep_lock and was)
     return True
 
 
-def apply_to(path, tweaks=None, begin=BEGIN, end=END):
+def apply_to(path, tweaks=None, begin=BEGIN, end=END, lock=True):
     tweaks = TWEAKS if tweaks is None else tweaks
     lines = []
     if os.path.isfile(path):
@@ -173,7 +183,7 @@ def apply_to(path, tweaks=None, begin=BEGIN, end=END):
     add = [(k, v) for k, v in tweaks if k.lower() not in own]
     if not add:
         if os.path.isfile(path):
-            _write(path, lines)                  # наш старий блок міг бути — прибрано
+            _write(path, lines, lock=lock)       # наш старий блок міг бути — прибрано
         return 0
     block = [begin + nl] + [f"{k}={v}{nl}" for k, v in add] + [end + nl]
     sec = next((i for i, ln in enumerate(lines) if ln.strip().lower() == "[systemsettings]"), None)
@@ -184,7 +194,7 @@ def apply_to(path, tweaks=None, begin=BEGIN, end=END):
     else:
         lines[sec + 1:sec + 1] = block
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    _write(path, lines)
+    _write(path, lines, lock=lock)
     return len(add)
 
 
@@ -346,15 +356,15 @@ def run_clean(cmd, appid, args, log=print):
     import optiscaler as O
     ac = O.has_anticheat(install) or C.game_facts(appid).get("ac")
     if cmd != "apply" or not settings.get("clean_picture", False) or ac:
-        if remove_from(path, CLEAN_BEGIN, CLEAN_END):
+        if remove_from(path, CLEAN_BEGIN, CLEAN_END, keep_lock=True):
             log("чиста картинка: прибрано" + (f" (античит {ac})" if ac else ""))
         return
-    n = apply_to(path, CLEAN, CLEAN_BEGIN, CLEAN_END)
+    n = apply_to(path, CLEAN, CLEAN_BEGIN, CLEAN_END, lock=_locked(path))
     log(f"чиста картинка: {n} параметрів у {path}")
 
 
 def run(cmd, appid, args, log=print):
-    for fn in (run_ue, run_clean, run_unity):
+    for fn in (run_clean, run_ue, run_unity):    # спершу чиста картинка: блок UE5 не дублює її ключі
         try:
             fn(cmd, appid, args, log)
         except Exception as e:  # noqa: BLE001

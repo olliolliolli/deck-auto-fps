@@ -100,3 +100,18 @@ class IdleTick(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Held(unittest.TestCase):
+    def test_held_trigger_and_silent_pad(self):
+        i = IDLE.InputIdle()
+        i.scan_t = 1e18                                         # без сканування пристроїв
+        self.assertEqual(i.poll(100.0), 0.0)                    # геймпад ще мовчить — не судимо
+        i.seen = True
+        i.abs[("e", 5)] = (5, 255)                              # курок затиснуто, подій більше немає
+        i.last = 0.0
+        self.assertEqual(i.poll(100.0), 0.0)
+        i.abs[("e", 5)] = (5, 0)
+        self.assertEqual(i.poll(150.0), 50.0)                   # відпустив — рахуємо тишу
+        i.keys.add(("e", 304))
+        self.assertEqual(i.poll(200.0), 0.0)                    # кнопку тримають

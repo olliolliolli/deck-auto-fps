@@ -136,6 +136,8 @@ def remove(appid, log=print):
         p = os.path.join(e.get("install", ""), rel)
         if os.path.isfile(p + SUFFIX) and not os.path.exists(p):
             os.rename(p + SUFFIX, p)
+        elif os.path.isfile(p + SUFFIX):
+            os.remove(p + SUFFIX)                # оновлення гри вже повернуло свіжий оригінал
     if e.get("ini"):
         _ini_revert(e["ini"]["path"], e["ini"]["section"], e["ini"].get("prev"))
     C.save_json(STATE_FILE, st)

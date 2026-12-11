@@ -94,3 +94,22 @@ class Forecast(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CleanKeepsLock(unittest.TestCase):
+    def test_remove_keeps_readonly(self):
+        tmp = tempfile.mkdtemp()
+        ini = os.path.join(tmp, "Engine.ini")
+        try:
+            with open(ini, "w") as f:
+                f.write("[SystemSettings]\nr.X=1\n")
+            os.chmod(ini, 0o444)                                    # заблоковано твіком UE5
+            U.remove_from(ini, U.CLEAN_BEGIN, U.CLEAN_END, keep_lock=True)
+            self.assertTrue(U._locked(ini))
+            U.apply_to(ini, U.CLEAN, U.CLEAN_BEGIN, U.CLEAN_END, lock=U._locked(ini))
+            self.assertTrue(U._locked(ini))
+            U.remove_from(ini, U.CLEAN_BEGIN, U.CLEAN_END, keep_lock=True)
+            self.assertTrue(U._locked(ini))
+        finally:
+            os.chmod(ini, 0o644)
+            shutil.rmtree(tmp, ignore_errors=True)

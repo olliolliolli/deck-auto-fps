@@ -556,6 +556,7 @@ function ScalingSection() {
       fsrMax: Number(pv(lim, "fsr_sharpness_max") ?? 5),
       nisMin: Number(pv(lim, "nis_sharpness_min") ?? 0),
       nisMax: Number(pv(lim, "nis_sharpness_max") ?? 20),
+      avail: ((pv(lim, "split_scaling_filters_available") as number[] | undefined) ?? [1, 3]).map(Number),
     };
   };
   const [sc, setSc] = useState(read);
@@ -576,11 +577,9 @@ function ScalingSection() {
     <>
       <Label>Масштабування екрана</Label>
       <Pills
-        options={[
-          { id: "1", label: "Лінійне" },
-          { id: "3", label: "FSR 1" },
-          { id: "4", label: "NIS" },
-        ]}
+        options={[1, 2, 3, 4]
+          .filter((f) => sc.avail.includes(f))
+          .map((f) => ({ id: String(f), label: ({ 1: "Лінійне", 2: "Піксельне", 3: "FSR 1", 4: "NIS" } as Record<number, string>)[f] }))}
         value={String(sc.filter)}
         onPick={(v) => upd((x) => x.set_split_scaling_filter(Number(v)))}
       />
@@ -1518,6 +1517,20 @@ const FG_MODES = [
 
 // ------------------------------------------------------------------ MAKO: усі налаштування профілю
 
+/** Текстове поле: редагується локально, у MAKO пишеться після редагування (не на кожну літеру). */
+function MakoText({ label, description, value, onCommit }: { label: string; description: string; value: string; onCommit: (v: string) => void }) {
+  const [v, setV] = useState(value);
+  useEffect(() => setV(value), [value]);
+  const commit = () => {
+    if (v.trim() !== value.trim()) onCommit(v.trim());
+  };
+  return (
+    <PanelSectionRow>
+      <TextField label={label} description={description} value={v} onChange={(e: any) => setV(e?.target?.value ?? "")} onBlur={commit} />
+    </PanelSectionRow>
+  );
+}
+
 const MAKO_GROUPS = [
   { id: "fg", label: "Генерація" },
   { id: "scale", label: "Масштаб" },
@@ -1579,6 +1592,7 @@ function MakoSettings({
       </PanelSectionRow>
     );
   };
+  const TX = (key: string, label: string, description: string) => <MakoText key={`${profile}:${key}`} label={label} description={description} value={String(cfg[key] ?? "")} onCommit={(v) => set({ [key]: v })} />;
   const P = (label: string, options: { id: string; label: string }[], value: string, onPick: (v: string) => void, small = true) => (
     <>
       <div style={{ ...C.dim, margin: "8px 0 4px" }}>{label}</div>
@@ -1623,10 +1637,9 @@ function MakoSettings({
       )}
       {resp.separate_power_modes &&
         P("Редагую", [
-          { id: "handheld", label: "Консоль" },
-          { id: "docked", label: "Док" },
-          { id: "shared", label: "Спільні" },
-        ], editMode || mode, (v) => setEditMode(v), false)}
+          { id: "handheld", label: "Консоль (батарея)" },
+          { id: "docked", label: "Док (зарядка)" },
+        ], editMode || (mode === "docked" ? "docked" : "handheld"), (v) => setEditMode(v), false)}
       <div style={{ height: "6px" }} />
       <Pills small options={MAKO_GROUPS.slice(0, 4).map((g) => ({ id: g.id, label: g.label }))} value={group} onPick={setGroup} />
       <div style={{ height: "6px" }} />
@@ -1830,15 +1843,9 @@ function MakoSettings({
           {layer === "mangohud" && T("mangohud_count_real_frames", "MangoHud: лише справжні кадри" + R)}
           {T("disable_mako", "Не завантажувати MAKO" + R, "Діагностика: наступний запуск гри без MAKO")}
           <Label>Ручні перевизначення</Label>
-          <PanelSectionRow>
-            <TextField label={"GPU" + R} description="Назва, vendor:device або PCI — порожньо: авто" value={String(cfg.gpu ?? "")} onChange={(e: any) => slide({ gpu: e?.target?.value ?? "" })} />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <TextField label={"Lossless.dll" + R} description="Шлях до Lossless.dll — порожньо: автопошук" value={String(cfg.dll ?? "")} onChange={(e: any) => slide({ dll: e?.target?.value ?? "" })} />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <TextField label="Процеси гри" description="Імена процесів через кому (MAKO заповнює сам)" value={String(cfg.active_in ?? "")} onChange={(e: any) => slide({ active_in: e?.target?.value ?? "" })} />
-          </PanelSectionRow>
+          {TX("gpu", "GPU" + R, "Назва, vendor:device або PCI — порожньо: авто")}
+          {TX("dll", "Lossless.dll" + R, "Шлях до Lossless.dll — порожньо: автопошук")}
+          {TX("active_in", "Процеси гри", "Імена процесів через кому (MAKO заповнює сам)")}
         </>
       )}
       <Note>
@@ -1891,7 +1898,10 @@ function MakoTab() {
   const cfg = resp?.config;
   const slideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => { if (slideTimer.current) clearTimeout(slideTimer.current); }, []);
+  useEffect(() => () => {
+    if (slideTimer.current) clearTimeout(slideTimer.current);
+    if (reloadTimer.current) clearTimeout(reloadTimer.current);
+  }, []);
   const pendingSlide = useRef<MakoCfg>({});
   const slide = (changes: MakoCfg) => {
     if (resp) setResp({ ...resp, config: { ...resp.config, ...changes } });
