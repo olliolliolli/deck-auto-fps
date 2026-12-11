@@ -3618,23 +3618,34 @@ class Plugin:
         if not (C.game_preset(appid).get("hlx") or {}).get("auto"):
             return
         done = _load_json(self.PRESETS_DONE, {})
-        if f"{appid}:hlx" in done or H.load_game(appid).get("enabled"):
+        # будь-яка історія HLX у цій грі (увімкнено, вимкнено, прибрано після падіння) — не втручаємось
+        if f"{appid}:hlx" in done or H.load_game(appid) or getattr(self, "_hlx_bg", None) == appid:
             return
+        self._hlx_bg = appid
 
         def job():
             a, inst, name = self._game_info(appid)
-            if not inst or str(self.appid) == a:
-                return                           # гру не знайдено / вона саме йде — наступного разу
             try:
-                H.install(a, inst, name, decky.logger.info, risk=True)
-                done = _load_json(self.PRESETS_DONE, {})
-                done[f"{a}:hlx"] = {"ok": True, "t": int(time.time())}
-                _save_json(self.PRESETS_DONE, done)
+                if not inst:
+                    return
+                if not H.installed_version():
+                    H.download(decky.logger.info)          # ~300 МБ — поза замком
+                with H.LOCK:
+                    d2 = _load_json(self.PRESETS_DONE, {})
+                    if f"{a}:hlx" in d2 or H.load_game(a) or str(self.appid) == a:
+                        return                             # передумав / гра вже йде — наступного разу
+                    H.install(a, inst, name, decky.logger.info, risk=True, offline=True)
+                    d2[f"{a}:hlx"] = {"ok": True, "t": int(time.time())}
+                    _save_json(self.PRESETS_DONE, d2)
                 self._notify("AutoFPS: FSR 4 Lite увімкнено",
                              f"{name or a}: перевірений набір — FSR 4 Lite через OptiScaler, у грі апскейлер DLSS "
                              "(AutoFPS поставить його сам). Вимкнути — вкладка FSR 4")
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"набір FSR 4 {a}: {e!r}")
+                self._notify("AutoFPS: FSR 4 Lite не встановився",
+                             f"{name or a}: {str(e)[:160]}. Можна ввімкнути вручну у вкладці FSR 4")
+            finally:
+                self._hlx_bg = None
         loop = getattr(self, "loop", None)
         if loop:
             loop.run_in_executor(None, job)
@@ -3832,6 +3843,8 @@ class Plugin:
                 st = H.status(a, inst, name)
                 if st["game"] is not None:
                     st["game"]["old_opti"] = bool(O.load_game(a).get("enabled"))
+                    if getattr(self, "_hlx_bg", None) == a and not st["game"].get("enabled"):
+                        st["game"]["busy"] = "FSR 4 Lite ставиться у фоні (перевірений набір)"
                     if SC.is_shortcut(a) and not st["game"].get("enabled"):
                         bn = (SC.get(a) or {}).get("launcher") == "battlenet"
                         st["game"].update(route=None, why=(
@@ -3869,9 +3882,9 @@ class Plugin:
             _save_json(self.PRESETS_DONE, done)
 
     async def hlx_disable(self, appid):
-        self._preset_hlx_off(appid)
         if str(self.appid) == str(appid):
             return {"ok": False, "error": "гра зараз запущена — закрий її й вимкни ще раз"}
+        self._preset_hlx_off(appid)
         try:
             await self._blocking(H.remove, str(appid), decky.logger.info)
             return {"ok": True}

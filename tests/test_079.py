@@ -34,13 +34,15 @@ class PresetHlx(unittest.TestCase):
         self.p.PRESETS_DONE = os.path.join(self.tmp, "done.json")
         self.p.appid, self.p.events = None, []
         self.calls = []
-        self.orig = (main.H.install, main.H.load_game)
-        main.H.install = lambda a, inst, name, log, risk=False: self.calls.append((a, risk)) or {}
-        main.H.load_game = lambda a: {}
+        self.orig = (main.H.install, main.H.load_game, main.H.installed_version)
+        self.games = {}
+        main.H.install = lambda a, inst, name, log, risk=False, offline=False: self.calls.append((a, risk)) or {}
+        main.H.load_game = lambda a: self.games.get(a, {})
+        main.H.installed_version = lambda: "3.4.1"
         self.p._game_info = lambda a: (a, "/games/sm2", "Space Marine 2")
 
     def tearDown(self):
-        main.H.install, main.H.load_game = self.orig
+        main.H.install, main.H.load_game, main.H.installed_version = self.orig
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_once_with_risk(self):
@@ -62,14 +64,29 @@ class PresetHlx(unittest.TestCase):
         self.assertNotIn("2183900:hlx", C.load_json(self.p.PRESETS_DONE, {}))   # наступного разу спробує
 
 
+    def test_not_after_auto_cleanup(self):
+        self.games["2183900"] = {"enabled": False, "error": "античит не пустив гру"}   # історія HLX є
+        self.p._preset_hlx("2183900")
+        self.assertEqual(self.calls, [])
+
+    def test_failure_notifies(self):
+        main.H.install = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("steam оновлює гру"))
+        self.p._preset_hlx("2183900")
+        self.assertIn("не встановився", self.p.events[-1]["title"])
+        self.assertIsNone(self.p._hlx_bg)
+
+
 class PresetAA(unittest.TestCase):
     def test_dlss_in_preset(self):
         self.assertEqual(C.game_preset("2183900")["graphics"]["values"]["aa"], "2")
         self.assertIn("aa", AT.SwarmAdapter.preset_keys())
         a = AT.SwarmAdapter("", "", {})
         self.assertEqual(a._uid("aa", "2"), "DLSS")
+        a.hlx_on = lambda: True
         lad = a.ladder({"aa": "2", "shadows": "2", "render": "3"})
         self.assertTrue(all(s["aa"] == "2" for s in lad))               # апскейлер не змінюється
+        a.hlx_on = lambda: False
+        self.assertTrue(all("aa" not in s for s in a.ladder({"aa": "2", "shadows": "2"})))   # без FSR 4 — не чіпаємо
 
 
 if __name__ == "__main__":

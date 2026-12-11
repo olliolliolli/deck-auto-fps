@@ -1271,10 +1271,20 @@ class SwarmAdapter:
         except Exception:  # noqa: BLE001
             return False
 
+    def hlx_on(self):
+        try:
+            import hlx as H
+            g = H.load_game(str(self.appid))
+            return bool(g.get("enabled") and g.get("route") == "scaler")
+        except Exception:  # noqa: BLE001
+            return False
+
     def ladder(self, original, lowres=None):
         cur = {k: v for k, v in original.items()}
         if self._ratio_locked():
             cur.pop("render", None)
+        if not self.hlx_on():
+            cur.pop("aa", None)                 # DLSS має сенс лише через OptiScaler + FSR 4 Lite
         steps = [dict(cur)]
         if getattr(self, "bound", None) == "cpu":
             nxt = dict(cur)
@@ -1703,6 +1713,8 @@ def run(appid, args, device=None, log=print):
         if pre.get("engine") == adapter.engine and os.environ.get("AUTOFPS_SAFE") != "1":
             known = set(getattr(adapter, "preset_keys", lambda: set())()) | set(entry["original"])
             vals = {k: str(v) for k, v in (pre.get("values") or {}).items() if k in known}
+            if not getattr(adapter, "hlx_on", lambda: True)():
+                vals.pop("aa", None)            # DLSS — лише коли вже стоїть FSR 4 Lite (додасться пізніше)
             if vals:
                 try:
                     before = {k: entry["original"].get(k) for k in set(entry["original"]) | set(vals)}
@@ -1713,6 +1725,13 @@ def run(appid, args, device=None, log=print):
                     log(f"{appid}: перевірений набір графіки — {adapter.describe(entry['original'])}")
                 except Exception as e:  # noqa: BLE001
                     log(f"набір графіки: {e!r}")
+
+    pre = (C.game_preset(appid).get("graphics") or {})
+    pv = pre.get("values") or {}
+    if pre.get("engine") == adapter.engine and "aa" in pv and "aa" not in entry["original"] \
+            and getattr(adapter, "hlx_on", lambda: False)():
+        entry.setdefault("pre_preset", {})["aa"] = None
+        entry["original"]["aa"] = str(pv["aa"])
 
     if os.environ.get("AUTOFPS_SAFE") == "1":
         # безпечний режим (гра падала на старті): наші зміни графіки теж під підозрою —
