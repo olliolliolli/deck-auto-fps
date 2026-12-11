@@ -40,6 +40,7 @@ type Settings = {
   autotune: boolean;
   lavd_ab?: boolean;
   no_deck_mode?: boolean;
+  clean_picture?: boolean;
   stable_mode?: boolean;
   boost_ab?: boolean;
   vrr_eco?: boolean;
@@ -86,6 +87,7 @@ type Status = {
   graphics_target?: number;
   battery?: { watts: number; wh: number; discharging: boolean; minutes: number | null; charge_w?: number } | null;
   energy?: Energy | null;
+  forecast?: { w: number; min_now: number | null; min_full: number | null; n: number } | null;
   render?: string;
 };
 
@@ -289,6 +291,13 @@ function Note({ children }: { children: any }) {
 
 function Label({ children }: { children: any }) {
   return <div style={C.label}>{children}</div>;
+}
+
+/** 100 → «1 год 40 хв» */
+function hm(min: number): string {
+  const h = Math.floor(min / 60);
+  const m = Math.round(min % 60);
+  return h ? `${h} год ${m} хв` : `${m} хв`;
 }
 
 function hhmm(t: number): string {
@@ -522,6 +531,7 @@ function ProfileCard({ st }: { st: Status }) {
     st.mult > 1 ? `FG ×${st.mult}` : "",
     watts ? `${Math.round(watts)} Вт` : "",
     st.render ?? "",
+    !running && st.forecast?.min_now ? `🔋 ≈${hm(st.forecast.min_now)}` : "",
   ].filter(Boolean);
   const title = running ? (PHASE[st.phase] ?? st.phase) : "готово до гри";
   return (
@@ -1127,6 +1137,14 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             .join(" · ")}
         </Note>
       )}
+      <PanelSectionRow>
+        <ToggleField
+          label="Чиста картинка"
+          description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпаються. З наступного запуску гри"
+          checked={!!s.clean_picture}
+          onChange={(v: boolean) => update("clean_picture", v)}
+        />
+      </PanelSectionRow>
 
       {appid !== null && audio && (
         <>

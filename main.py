@@ -116,6 +116,7 @@ DEFAULT_SETTINGS = {
     "fps_counts_generated": False,  # MangoHud бачить лише справжні кадри гри (перевірено на Legion: 42 у MangoHud = 84 на екрані з Lossless ×2)
     "autotune": True,          # автопідбір графіки гри (Unreal/Unity)
     "ue5_tweak": True,         # твік Engine.ini для ігор на Unreal Engine 5
+    "clean_picture": False,    # Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки
     "unity_tweak": True,       # твік boot.config для ігор на Unity
     "quality_target": "auto",  # базовий FPS, під який підбирається графіка
     "respect_manual_graphics": False,
@@ -3220,6 +3221,7 @@ class Plugin:
                               "clock": self.gpu_cur, "min": self.gc.min, "max": self.gc.max,
                               "error": self.gc.error}},
             "battery": self._battery_info(),
+            "forecast": self._forecast(prof_app) if prof_app and prof_app != str(self.appid or "") else None,
             "energy": self._energy_now(),
             "render": self._render_size(appid),
             "game_update": getattr(self, "game_update", None),
@@ -4007,6 +4009,41 @@ class Plugin:
                     if self.energy_last is not None:
                         self.energy_last["mako"] = round(share, 3)
             self._run_io(job)
+
+    def _forecast(self, appid):
+        """Скільки протримається батарея в цій грі — за минулими сесіями від батареї (Вт системи)."""
+        try:
+            path = self.SESSIONS_FILE
+            mt = os.path.getmtime(path) if os.path.isfile(path) else 0
+            cache = getattr(self, "_fc_cache", None)
+            if not cache or cache[0] != mt:
+                per = {}
+                with open(path, encoding="utf-8") as f:
+                    for ln in f:
+                        try:
+                            r = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if r.get("bat_s", 0) < 600:
+                            continue
+                        _k, row = ADV.main_prof(r)
+                        if row and row.get("sys"):
+                            per.setdefault(str(r.get("appid")), []).append(float(row["sys"]))
+                cache = self._fc_cache = (mt, per)
+            ws = cache[1].get(str(appid), [])[-5:]
+            if not ws:
+                tw = [v for d in ((self.games.get(str(appid)) or {}).get("tdp_w") or {}).values()
+                      for v in (d or {}).values() if v]
+                ws = tw[-5:]
+            if not ws:
+                return None
+            w = sorted(ws)[len(ws) // 2]
+            _pw, wh, _dis = P.battery_power()
+            full = EN.battery_full_wh()
+            return {"w": round(w, 1), "min_now": int(wh / w * 60) if wh else None,
+                    "min_full": int(full / w * 60) if full else None, "n": len(ws)}
+        except Exception:  # noqa: BLE001
+            return None
 
     def _energy_now(self):
         e = getattr(self, "energy_last", None)
