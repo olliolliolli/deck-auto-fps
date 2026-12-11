@@ -2329,7 +2329,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         <PanelSectionRow>
           <ToggleField
             label="Менше FPS, коли не граєш"
-            description="Пауза, меню Steam, ролик чи відійшов — 45 с без геймпада: 30 FPS (менше Вт і тепла). Перший рух — ліміт одразу назад"
+            description="Пауза, меню Steam, ролик чи відійшов — 10 с без геймпада: 30 FPS (менше Вт і тепла). Перший рух — ліміт одразу назад"
             checked={s.idle_fps ?? true}
             onChange={(v: boolean) => update("idle_fps", v)}
           />

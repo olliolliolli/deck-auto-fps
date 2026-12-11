@@ -119,7 +119,7 @@ DEFAULT_SETTINGS = {
     "ue5_tweak": True,         # твік Engine.ini для ігор на Unreal Engine 5
     "clean_picture": False,    # Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки
     "skip_intros": False,      # пропуск вступних заставок (відомі ігри + загальний спосіб Unreal)
-    "idle_fps": True,          # немає вводу з геймпада 45 с (пауза, меню Steam, ролик) — 30 FPS до першого руху
+    "idle_fps": True,          # немає вводу з геймпада 10 с (пауза, меню Steam, ролик) — 30 FPS до першого руху
     "unity_tweak": True,       # твік boot.config для ігор на Unity
     "quality_target": "auto",  # базовий FPS, під який підбирається графіка
     "respect_manual_graphics": False,
@@ -688,13 +688,14 @@ class Plugin:
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"emit failed: {e}")
 
-    IDLE_S = 45
+    IDLE_S = 10
     IDLE_FPS = 30
 
     def _idle_tick(self, now):
         """Гравець не грає (немає вводу з геймпада IDLE_S с) — тимчасово 30 FPS, без замірів.
         Перший рух — ліміт назад одразу. Повертає True, поки триває бездіяльність."""
-        if not self.settings.get("idle_fps", True) or self.phase in ("probe", "waiting"):
+        # під час заміру графіки — без паузи: короткі вікна гри зіпсували б замір
+        if not self.settings.get("idle_fps", True) or self.phase in ("probe", "waiting") or self.tuning:
             return self._idle_end(now)
         if getattr(self, "idle_in", None) is None:
             self.idle_in = IDLE.InputIdle()
@@ -722,9 +723,7 @@ class Plugin:
         if getattr(self, "idle", False):
             self.idle = False
             self.idle_back_t = now
-            write_mango_limit(self._mango_cap_value())
-            self.applied_key = None
-            self._apply()
+            write_mango_limit(self._mango_cap_value())     # атоми пауза не чіпала — лише MangoHud
             decky.logger.info(f"гравець повернувся після {int(now - getattr(self, 'idle_t', now))} с — ліміт як був")
         return False
 
@@ -2752,7 +2751,7 @@ class Plugin:
         секунди після старту, меню без обмеження FPS (вище ліміту), завантаження (GPU не
         завантажений і FPS у рази нижчий за звичний)."""
         w = [x for x in self.samples if now - x[0] <= span]
-        if self._just_resumed(now):
+        if self._just_resumed(now) or now - getattr(self, "idle_back_t", 0) < 5:
             return False, 0.0, None
         if now - self.game_started < self.SETTLE_S or len(w) < 10:
             return False, None, None
@@ -3003,8 +3002,11 @@ class Plugin:
                             + (" (почну сам через 3 хв)" if self.tuning or self.settings.get("stable_mode") else ""))
             return
 
+        idle_tail = now - getattr(self, "idle_back_t", 0) < 3
         for fps, gpu in self.reader.read(self.game_started):
             self.frames_ok += fps >= 15
+            if idle_tail:
+                continue                       # кадри ще з паузи (30 FPS) — не в заміри
             if self._counts_generated():
                 fps = fps / max(2, self.mult)  # MangoHud бачить і згенеровані кадри
             self.samples.append((now, fps, gpu))

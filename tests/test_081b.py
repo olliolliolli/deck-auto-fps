@@ -55,6 +55,7 @@ class IdleTick(unittest.TestCase):
         p = main.Plugin.__new__(main.Plugin)
         p.settings = {"idle_fps": True}
         p.phase, p.base, p.mult, p.game_started = "locked", 45, 2, 0.0
+        p.tuning = False
         p.reader = types.SimpleNamespace(read=lambda s: [(45.0, 90.0)], hw=[])
         p.samples, p.tdp_samples, p.gpu_samples = [1], [1], [1]
         p.mango_cap = True
@@ -72,16 +73,24 @@ class IdleTick(unittest.TestCase):
 
     def test_idle_and_back(self):
         p = self.p
-        p.idle_in.quiet = 10
+        p.idle_in.quiet = 5
         self.assertFalse(p._idle_tick(1000))                      # ще мало тиші
-        p.idle_in.quiet = 60
+        p.idle_in.quiet = 11
         self.assertTrue(p._idle_tick(1000))
         self.assertEqual(self.writes, [30])
         self.assertEqual(p.samples, [])                           # заміри паузи — геть
         p.idle_in.quiet = 0.5                                     # гравець ворухнувся
         self.assertFalse(p._idle_tick(1010))
         self.assertEqual(self.writes[-1], 45)                     # ліміт як був
-        self.assertEqual(p.applied, [1])
+        self.assertEqual(p.applied, [])                           # атоми gamescope не чіпаємо (ліміт гравця лишається)
+        self.assertEqual(p.idle_back_t, 1010)
+
+    def test_not_while_tuning(self):
+        p = self.p
+        p.idle_in.quiet = 60
+        p.tuning = True
+        self.assertFalse(p._idle_tick(1000))
+        self.assertEqual(self.writes, [])
 
     def test_not_when_low_base_or_start_or_off(self):
         p = self.p
