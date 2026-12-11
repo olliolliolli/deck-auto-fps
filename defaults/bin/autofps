@@ -146,6 +146,7 @@ if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/optiscaler.py" ];
   OPTI_DLL="$(echo "$OPTI_OUT" | sed -n 's/^DLL=//p')"
   OPTI_FG="$(echo "$OPTI_OUT" | sed -n 's/^FG=//p')"
   OPTI_METHOD="$(echo "$OPTI_OUT" | sed -n 's/^METHOD=//p')"
+  OPTI_LL="$(echo "$OPTI_OUT" | sed -n 's/^LL=//p' | tr -cd '0-9')"
   # додаткові змінні (напр. FSR_WATERMARK=1 — напис AMD про модель FSR 4); лише безпечні імена
   while IFS= read -r kv; do
     case "$kv" in
@@ -231,8 +232,8 @@ EXT_FG="$AUTOFPS_EXT_FG"
 WANT=0; FG_WANT=0; USE_LSFG=0
 log "mangohud=$USE_MANGO, генерація кадрів MAKO: $EXT_FG"
 
-printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"lsfg":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_fg":%d,"opti_method":"%s","ext_fg":%d,"fg_tool":"%s"}\n' \
-  "$APPID" "$$" "$(date +%s)" "$MODE" "$USE_MANGO" "$USE_LSFG" "$WANT" "$FG_WANT" "$OPTI_DLL" "${OPTI_FG:-0}" "$OPTI_METHOD" "$EXT_FG" "$AUTOFPS_FG_TOOL" >"$CACHE/current.json"
+printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"lsfg":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_fg":%d,"opti_method":"%s","ext_fg":%d,"fg_tool":"%s","ll":%d}\n' \
+  "$APPID" "$$" "$(date +%s)" "$MODE" "$USE_MANGO" "$USE_LSFG" "$WANT" "$FG_WANT" "$OPTI_DLL" "${OPTI_FG:-0}" "$OPTI_METHOD" "$EXT_FG" "$AUTOFPS_FG_TOOL" "${OPTI_LL:-0}" >"$CACHE/current.json"
 
 # --- Cyberpunk 2077: без лаунчера CD Projekt (REDlauncher чекає кнопки «Грати», а з OptiScaler
 #     у грі запуск через нього нестабільний) — гра стартує одразу

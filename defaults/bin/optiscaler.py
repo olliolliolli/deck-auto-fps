@@ -1926,6 +1926,7 @@ def main():
                 print(f"DLL={stem or ''}")
                 print("FG=0")
                 print(f"METHOD={method if (stem or method) else ''}")
+                print(f"LL={hlx.load_game(sys.argv[2]).get('ll_active') or 0}")
                 return
         except Exception as e:  # noqa: BLE001
             print(f"HLX error: {e!r}", file=sys.stderr)

@@ -876,6 +876,8 @@ class Plugin:
         """Ліміт для обмежувача MangoHud (справжні кадри гри) або 0."""
         if not getattr(self, "mango_cap", False) or self.phase == "probe" or not self.base:
             return 0
+        if (getattr(self, "cur_info", None) or {}).get("ll"):
+            return 0                        # ліміт тримає OptiScaler на початку кадру — другий не потрібен
         if self._vrr():
             return int(self.device["max_hz"] // max(1, self.mult))
         return int(self.base)
@@ -3938,6 +3940,15 @@ class Plugin:
         try:
             await self._blocking(H.remove, str(appid), decky.logger.info)
             return {"ok": True}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
+    async def hlx_set_ll(self, appid, on):
+        if str(self.appid) == str(appid):
+            return {"ok": False, "error": "гра зараз запущена — закрий її й зміни ще раз"}
+        try:
+            g = await self._blocking(H.set_ll, str(appid), bool(on))
+            return {"ok": True, "ll": bool(g.get("ll_limit")), "base": H.ll_base(str(appid))}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
 

@@ -195,6 +195,8 @@ type HlxGame = {
   helixsr: boolean;
   anticheat: string;
   ac_risk?: string;
+  ll?: boolean;
+  ll_base?: number | null;
   preset_auto?: boolean;
   engine: string;
   capcom: boolean;
@@ -234,6 +236,7 @@ const hlxStatus = callable<[appid?: number | null], HlxStatus>("hlx_status");
 const hlxEnable = callable<[appid: number, risk?: boolean], { ok: boolean; error?: string; route?: string; ref?: boolean; version?: string }>("hlx_enable");
 const hlxDisable = callable<[appid: number], { ok: boolean; error?: string }>("hlx_disable");
 const hlxUpdate = callable<[], { ok: boolean; error?: string; version?: string }>("hlx_update");
+const hlxSetLl = callable<[appid: number, on: boolean], { ok: boolean; error?: string; ll?: boolean; base?: number | null }>("hlx_set_ll");
 const hlxSetRatio = callable<[appid: number, ratio: number], { ok: boolean; error?: string; ratio?: number }>("hlx_set_ratio");
 const optiDisable = callable<[appid: number], { ok: boolean; error?: string }>("opti_disable");
 const makoStatus = callable<[force?: boolean], MakoInfo>("mako_status");
@@ -1441,6 +1444,25 @@ function FsrTab() {
               onChange={async (v: boolean) => {
                 const r = await hlxSetRatio(appid, v ? 2.0 : 0);
                 toaster.toast({ title: "AutoFPS", body: r.ok ? (v ? "Рендер 50 % — з наступного запуску" : "Рендер як вибрала гра") : `Не вдалося: ${r.error}` });
+                load();
+              }}
+            />
+          </PanelSectionRow>
+        )}
+        {appid !== null && g && g.enabled && g.route === "scaler" && (
+          <PanelSectionRow>
+            <ToggleField
+              label="Менша затримка (обмежувач OptiScaler)"
+              description={
+                "Експеримент: ліміт кадрів тримає OptiScaler на початку кадру (як NVIDIA Reflex), а не MangoHud у кінці — керування відгукується швидше. " +
+                (g.ll_base ? `Ліміт цього запуску: ${g.ll_base} FPS гри. ` : "Потрібен фіксований ліміт FPS (не «Авто» / VRR). ") +
+                "Діє з наступного запуску; якщо гра без Reflex — без виграшу, вимкни"
+              }
+              checked={!!g.ll}
+              disabled={!!busy}
+              onChange={async (v: boolean) => {
+                const r = await hlxSetLl(appid, v);
+                toaster.toast({ title: "AutoFPS", body: r.ok ? (v ? `Обмежувач OptiScaler — з наступного запуску${r.base ? ` (${r.base} FPS)` : " (постав фіксований ліміт FPS)"}` : "Обмежувач OptiScaler вимкнено") : `Не вдалося: ${r.error}` });
                 load();
               }}
             />
