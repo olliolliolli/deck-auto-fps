@@ -190,8 +190,11 @@ def set_install_root(drive_id):
         st = json.load(f)
     st.setdefault("settings", {})["installRoot"] = d["root"]
     tmp = STATE + ".autofps.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)     # як у Nexus — лише для власника
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, STATE)
     return d["root"]
 

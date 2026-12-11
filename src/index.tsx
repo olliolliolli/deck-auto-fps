@@ -243,8 +243,12 @@ function NexusSection() {
               <Label>Куди ставити нові ігри</Label>
               <Pills
                 options={(nx.drives ?? []).filter((d) => d.ok).map((d) => ({ id: d.id, label: `${d.label}${d.free_gb != null ? ` · ${d.free_gb} ГБ` : ""}` }))}
-                value={(nx.drives ?? []).find((d) => nx.install_root && nx.install_root.startsWith(d.root))?.id ?? "internal"}
+                value={(nx.drives ?? []).find((d) => nx.install_root && (nx.install_root + "/").startsWith(d.root + "/"))?.id ?? ""}
                 onPick={async (id) => {
+                  if (nx.running) {
+                    toaster.toast({ title: "AutoFPS", body: "Спершу закрий Nexus — інакше він перезапише свої налаштування" });
+                    return;
+                  }
                   const r = await nexusSetRoot(id);
                   toaster.toast({ title: "AutoFPS", body: r.ok ? `Нові ігри Nexus — у ${r.root}` : `Не вдалося: ${r.error}` });
                   load();
