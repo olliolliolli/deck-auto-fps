@@ -51,7 +51,8 @@ export function addWrapper(options: string, lsfgLauncher = ""): string {
 }
 
 export function removeWrapper(options: string): string {
-  const t = options.replace(WRAPPER_RE, "").replace(/\s+/g, " ").trim();
+  // «%command% <аргументи>» без нашої обгортки — те саме, що «<аргументи>» (так ярлики й були, напр. Nexus)
+  const t = options.replace(WRAPPER_RE, "").replace(/\s+/g, " ").trim().replace(/^%command%\s+/, "");
   return t === CMD ? "" : t;
 }
 

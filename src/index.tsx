@@ -177,6 +177,95 @@ async function applyMakoPreset(appid: number): Promise<void> {
   }
 }
 
+type NexusInfo = { installed: boolean; ours?: boolean; path: string; version?: string | null; configured?: boolean; games?: number; running?: boolean; error?: string; latest?: { version: string }; latest_error?: string };
+const nexusStatus = callable<[check?: boolean], NexusInfo>("nexus_status");
+const nexusInstall = callable<[], { ok: boolean; version?: string; path?: string; error?: string }>("nexus_install");
+const nexusRemove = callable<[], { ok: boolean; error?: string }>("nexus_remove");
+
+function NexusSection() {
+  const [nx, setNx] = useState<NexusInfo | null>(null);
+  const [busy, setBusy] = useState("");
+  const load = (check = false) => nexusStatus(check).then(setNx).catch(() => setNx(null));
+  useEffect(() => {
+    load();
+  }, []);
+  const addToSteam = async (path?: string) => {
+    const exe = path || nx?.path;
+    if (!exe) return;
+    if ((await listGames()).some((g) => g.shortcut && g.name === "Xbox (Nexus)")) {
+      toaster.toast({ title: "AutoFPS", body: "«Xbox (Nexus)» уже є в бібліотеці Steam" });
+      return;
+    }
+    try {
+      const id = await Promise.resolve(SteamClient.Apps.AddShortcut("Xbox (Nexus)", exe, exe.replace(/\/[^/]+$/, ""), ""));
+      if (id) SteamClient.Apps.SetShortcutName?.(id, "Xbox (Nexus)");
+      toaster.toast({ title: "AutoFPS", body: "Nexus додано в бібліотеку Steam («Xbox (Nexus)»)" });
+    } catch (e) {
+      toaster.toast({ title: "AutoFPS", body: `Steam не додав ярлик: ${String(e)}` });
+    }
+  };
+  return (
+    <PanelSection title="Xbox / Game Pass">
+      <div style={C.card}>
+        <div style={{ fontSize: "13px", fontWeight: 600 }}>
+          {nx?.installed ? `Nexus Launcher${nx.version ? " " + nx.version : ""}` : "Nexus Launcher не встановлено"}
+        </div>
+        <div style={C.dim}>
+          {nx?.installed
+            ? `${nx.games ? `Ігор: ${nx.games}. ` : ""}Ігри Nexus додає в Steam сам — увімкни їм AutoFPS + MAKO кнопкою «⚡» у вкладці «Гра»`
+            : "Неофіційний клієнт Xbox / PC Game Pass для Linux (справжні ігри, не стрімінг). Потрібен акаунт Microsoft"}
+        </div>
+      </div>
+      {!nx?.installed && (
+        <PanelSectionRow>
+          <ActionButton
+            disabled={!!busy}
+            description="AutoFPS завантажить AppImage з GitHub (перевірить контрольні суми), без root. Неофіційний клієнт — на власний ризик для акаунта Microsoft"
+            onClick={async () => {
+              setBusy("Завантажую Nexus (~130 МБ)…");
+              const r = await nexusInstall();
+              toaster.toast({ title: "AutoFPS", body: r.ok ? `Nexus ${r.version} встановлено` : `Не вдалося: ${r.error}` });
+              setBusy("");
+              await load();
+              if (r.ok) addToSteam(r.path);
+            }}
+          >
+            {busy || "Встановити Nexus (Xbox / Game Pass)"}
+          </ActionButton>
+        </PanelSectionRow>
+      )}
+      {nx?.installed && (
+        <>
+          <PanelSectionRow>
+            <ActionButton onClick={() => addToSteam()} description="Ярлик «Xbox (Nexus)» у бібліотеці Steam — з нього входиш у акаунт і ставиш ігри">
+              Додати Nexus у Steam
+            </ActionButton>
+          </PanelSectionRow>
+          <Note>
+            Перший вхід в акаунт Microsoft і встановлення рантайму — у режимі робочого столу (там же розблокуй гаманець KDE). Ігри став на SD-карту.
+            Запускай гру з бібліотеки Steam, коли Nexus закритий, — інакше MAKO й ліміт FPS до неї не дійдуть. Перед видаленням гри в Nexus вимкни для неї AutoFPS.
+            FSR 4 Lite для ігор Game Pass поки не ставиться
+          </Note>
+          <PanelSectionRow>
+            <ActionButton
+              danger
+              disabled={!!busy || nx.running || !nx.ours}
+              description={nx.ours ? "Прибирає лише програму — ігри, сейви й акаунт лишаються, але ярлики ігор не запускатимуться, доки не встановиш Nexus знову" : "Nexus ставив не AutoFPS — прибери його так само, як ставив"}
+              onClick={async () => {
+                const r = await nexusRemove();
+                toaster.toast({ title: "AutoFPS", body: r.ok ? "Nexus прибрано" : `Не вдалося: ${r.error}` });
+                load();
+              }}
+            >
+              Прибрати Nexus
+            </ActionButton>
+          </PanelSectionRow>
+        </>
+      )}
+    </PanelSection>
+  );
+}
+
 const makoProfileCheck = callable<[appid: number], { own: boolean; fg: boolean | null; name?: string | null; default_fg?: boolean | null }>("mako_profile_check");
 type HealthItem = { id: string; level: "ok" | "warn" | "error"; title: string; detail: string; fix: string | null };
 type DisplayState = {
@@ -2413,6 +2502,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         </PanelSectionRow>
       </PanelSection>
       <EnergySection st={st} />
+      <NexusSection />
       <UpdatesSection />
       <SoundSection />
       {st.events.length > 0 && (
