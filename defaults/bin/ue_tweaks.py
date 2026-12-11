@@ -118,14 +118,14 @@ def engine_ini(install, compat):
     return os.path.join(os.path.dirname(gus), "Engine.ini") if gus else None
 
 
-def _strip_block(lines):
+def _strip_block(lines, begin=BEGIN, end=END):
     out, skip = [], False
     for ln in lines:
         s = ln.strip()
-        if s == BEGIN:
+        if s == begin:
             skip = True
             continue
-        if skip and s == END:
+        if skip and s == end:
             skip = False
             continue
         if not skip:
@@ -146,34 +146,46 @@ def _write(path, lines, lock=True):
         C.lock_files([path])
 
 
-def remove_from(path):
+def _locked(path):
+    try:
+        return not (os.stat(path).st_mode & 0o200)
+    except OSError:
+        return False
+
+
+def remove_from(path, begin=BEGIN, end=END, keep_lock=False):
+    """keep_lock — не змінювати «лише читання» (файл блокує твік UE5 / примусова графіка)."""
     if not path or not os.path.isfile(path):
         return False
+    was = _locked(path)
     with open(path, encoding="utf-8", errors="ignore", newline="") as f:
         lines = f.readlines()
-    new = _strip_block(lines)
+    new = _strip_block(lines, begin, end)
     if new == lines:
-        C.unlock_files([path])
+        if not keep_lock:
+            C.unlock_files([path])
         return False
-    _write(path, new, lock=False)
+    _write(path, new, lock=keep_lock and was)
     return True
 
 
-def apply_to(path):
+def apply_to(path, tweaks=None, begin=BEGIN, end=END, lock=True):
+    tweaks = TWEAKS if tweaks is None else tweaks
     lines = []
     if os.path.isfile(path):
         with open(path, encoding="utf-8", errors="ignore", newline="") as f:
             lines = f.readlines()
     nl = "\r\n" if any(ln.endswith("\r\n") for ln in lines) else "\n"
-    lines = _strip_block(lines)
+    lines = _strip_block(lines, begin, end)
     if lines and not lines[-1].endswith(("\n", "\r")):
         lines[-1] += nl
     own = {ln.split("=", 1)[0].strip().lower() for ln in lines if "=" in ln and not ln.lstrip().startswith(";")}
-    add = [(k, v) for k, v in TWEAKS if k.lower() not in own]
+    add = [(k, v) for k, v in tweaks if k.lower() not in own]
     if not add:
-        C.lock_files([path])
+        if os.path.isfile(path):
+            _write(path, lines, lock=lock)       # наш старий блок міг бути — прибрано
         return 0
-    block = [BEGIN + nl] + [f"{k}={v}{nl}" for k, v in add] + [END + nl]
+    block = [begin + nl] + [f"{k}={v}{nl}" for k, v in add] + [end + nl]
     sec = next((i for i, ln in enumerate(lines) if ln.strip().lower() == "[systemsettings]"), None)
     if sec is None:
         if lines and lines[-1].strip():
@@ -182,7 +194,7 @@ def apply_to(path):
     else:
         lines[sec + 1:sec + 1] = block
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    _write(path, lines)
+    _write(path, lines, lock=lock)
     return len(add)
 
 
@@ -316,8 +328,43 @@ def run_unity(cmd, appid, args, log=print):
     log(f"Unity твік: boot.config готовий ({total} змін)")
 
 
+# ------------------------------------------------------------------ «Чиста картинка» (Unreal 4/5)
+
+CLEAN_BEGIN = "; >>> AutoFPS clean picture (remove this block or turn it off in AutoFPS) >>>"
+CLEAN_END = "; <<< AutoFPS clean picture <<<"
+CLEAN = [
+    ("r.MotionBlurQuality", "0"),              # розмиття руху
+    ("r.DefaultFeature.MotionBlur", "0"),
+    ("r.SceneColorFringeQuality", "0"),        # хроматична аберація
+    ("r.Tonemapper.GrainQuantization", "0"),   # зернистість
+    ("r.FilmGrain", "0"),
+    ("r.Tonemapper.Quality", "0"),             # віньєтка (і залишки зерна)
+]
+
+
+def run_clean(cmd, appid, args, log=print):
+    """Без розмиття руху, зерна, хроматичної аберації й віньєтки — окремий блок в Engine.ini.
+    Ігри з античитом не чіпаємо (зміна Engine.ini там може вважатись модифікацією)."""
+    settings = C.settings_for(str(appid))
+    install = T.find_install(args)
+    if not install or not T.UnrealAdapter.detect(install):
+        return
+    compat = T.find_compat(str(appid))
+    path = engine_ini(install, compat)
+    if not path:
+        return
+    import optiscaler as O
+    ac = O.has_anticheat(install) or C.game_facts(appid).get("ac")
+    if cmd != "apply" or not settings.get("clean_picture", False) or ac:
+        if remove_from(path, CLEAN_BEGIN, CLEAN_END, keep_lock=True):
+            log("чиста картинка: прибрано" + (f" (античит {ac})" if ac else ""))
+        return
+    n = apply_to(path, CLEAN, CLEAN_BEGIN, CLEAN_END, lock=_locked(path))
+    log(f"чиста картинка: {n} параметрів у {path}")
+
+
 def run(cmd, appid, args, log=print):
-    for fn in (run_ue, run_unity):
+    for fn in (run_clean, run_ue, run_unity):    # спершу чиста картинка: блок UE5 не дублює її ключі
         try:
             fn(cmd, appid, args, log)
         except Exception as e:  # noqa: BLE001

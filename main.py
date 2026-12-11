@@ -33,6 +33,7 @@ import mako as M  # noqa: E402
 import energy as EN  # noqa: E402
 import advisor as ADV  # noqa: E402
 import shortcuts as SC  # noqa: E402
+import idle as IDLE  # noqa: E402
 
 C.set_home(decky.DECKY_USER_HOME)
 HOME = C.HOME
@@ -116,6 +117,9 @@ DEFAULT_SETTINGS = {
     "fps_counts_generated": False,  # MangoHud бачить лише справжні кадри гри (перевірено на Legion: 42 у MangoHud = 84 на екрані з Lossless ×2)
     "autotune": True,          # автопідбір графіки гри (Unreal/Unity)
     "ue5_tweak": True,         # твік Engine.ini для ігор на Unreal Engine 5
+    "clean_picture": False,    # Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки
+    "skip_intros": False,      # пропуск вступних заставок (відомі ігри + загальний спосіб Unreal)
+    "idle_fps": True,          # немає вводу з геймпада 45 с (пауза, меню Steam, ролик) — 30 FPS до першого руху
     "unity_tweak": True,       # твік boot.config для ігор на Unity
     "quality_target": "auto",  # базовий FPS, під який підбирається графіка
     "respect_manual_graphics": False,
@@ -597,6 +601,9 @@ class Plugin:
         self.sess_win = []
         self.sess = None          # радник: зразки споживання цієї сесії
         self.frames_ok = 0        # скільки зразків FPS ≥15 — гра справді показувала картинку
+        self.idle = False         # гравець не грає — тимчасово 30 FPS
+        if getattr(self, "idle_in", None) is not None:
+            self.idle_in.touch()
         self.adv_t = self.adv_mako_t = self.adv_pd_t = 0.0
         self.energy_last = None
         self.sched_variant = None
@@ -680,6 +687,46 @@ class Plugin:
                 loop.call_soon_threadsafe(lambda: loop.create_task(emit("autofps_toast", title, body)))
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"emit failed: {e}")
+
+    IDLE_S = 45
+    IDLE_FPS = 30
+
+    def _idle_tick(self, now):
+        """Гравець не грає (немає вводу з геймпада IDLE_S с) — тимчасово 30 FPS, без замірів.
+        Перший рух — ліміт назад одразу. Повертає True, поки триває бездіяльність."""
+        if not self.settings.get("idle_fps", True) or self.phase in ("probe", "waiting"):
+            return self._idle_end(now)
+        if getattr(self, "idle_in", None) is None:
+            self.idle_in = IDLE.InputIdle()
+        quiet = self.idle_in.poll(now)
+        if not self.idle_in.available:
+            return False                         # геймпад недоступний (права) — функція вимкнена
+        base = int(self.base or 0)
+        cap = self.IDLE_FPS if base > self.IDLE_FPS else 0
+        if not getattr(self, "idle", False):
+            if quiet < self.IDLE_S or not cap or now - self.game_started < 120:
+                return False
+            self.idle, self.idle_t = True, now
+            write_mango_limit(cap)
+            decky.logger.info(f"гравець не грає {int(quiet)} с — {cap} FPS до першого руху")
+        for _ in self.reader.read(self.game_started):
+            pass                                 # кадри паузи не міряємо
+        self.reader.hw = []
+        self.samples, self.tdp_samples, self.gpu_samples = [], [], []
+        if quiet < 2:
+            return self._idle_end(now)
+        self.message = f"Пауза: {cap or self.IDLE_FPS} FPS, поки не граєш — повернеться від першого руху"
+        return True
+
+    def _idle_end(self, now):
+        if getattr(self, "idle", False):
+            self.idle = False
+            self.idle_back_t = now
+            write_mango_limit(self._mango_cap_value())
+            self.applied_key = None
+            self._apply()
+            decky.logger.info(f"гравець повернувся після {int(now - getattr(self, 'idle_t', now))} с — ліміт як був")
+        return False
 
     def _hlx_risk_check(self):
         """FSR 4 «на свій ризик» у грі з античитом, а гра так і не показала картинку (EAC відкинув
@@ -829,6 +876,9 @@ class Plugin:
         """Ліміт для обмежувача MangoHud (справжні кадри гри) або 0."""
         if not getattr(self, "mango_cap", False) or self.phase == "probe" or not self.base:
             return 0
+        ll = int((getattr(self, "cur_info", None) or {}).get("ll") or 0)
+        if ll and ll == int(self.base):
+            return 0                        # ліміт тримає OptiScaler на початку кадру — другий не потрібен
         if self._vrr():
             return int(self.device["max_hz"] // max(1, self.mult))
         return int(self.base)
@@ -2904,6 +2954,11 @@ class Plugin:
             return
         if self.phase == "disabled":
             self.phase, self.phase_t = "warmup", now
+        try:
+            if self._idle_tick(now):
+                return
+        except Exception:  # noqa: BLE001
+            decky.logger.exception("бездіяльність")
 
         # Підбір за кнопкою: поки гравець у меню/заставці, нічого не міряємо й не обмежуємо
         # Кнопка потрібна лише там, де міряємо FPS гри: «Авто» або крок підбору графіки.
@@ -3220,6 +3275,7 @@ class Plugin:
                               "clock": self.gpu_cur, "min": self.gc.min, "max": self.gc.max,
                               "error": self.gc.error}},
             "battery": self._battery_info(),
+            "forecast": self._forecast(prof_app) if prof_app and prof_app != str(self.appid or "") else None,
             "energy": self._energy_now(),
             "render": self._render_size(appid),
             "game_update": getattr(self, "game_update", None),
@@ -3891,6 +3947,15 @@ class Plugin:
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
 
+    async def hlx_set_ll(self, appid, on):
+        if str(self.appid) == str(appid):
+            return {"ok": False, "error": "гра зараз запущена — закрий її й зміни ще раз"}
+        try:
+            g = await self._blocking(H.set_ll, str(appid), bool(on))
+            return {"ok": True, "ll": bool(g.get("ll_limit")), "base": H.ll_base(str(appid))}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
     async def hlx_set_ratio(self, appid, ratio):
         if str(self.appid) == str(appid):
             return {"ok": False, "error": "гра зараз запущена — закрий її й зміни ще раз"}
@@ -4007,6 +4072,41 @@ class Plugin:
                     if self.energy_last is not None:
                         self.energy_last["mako"] = round(share, 3)
             self._run_io(job)
+
+    def _forecast(self, appid):
+        """Скільки протримається батарея в цій грі — за минулими сесіями від батареї (Вт системи)."""
+        try:
+            path = self.SESSIONS_FILE
+            mt = os.path.getmtime(path) if os.path.isfile(path) else 0
+            cache = getattr(self, "_fc_cache", None)
+            if not cache or cache[0] != mt:
+                per = {}
+                with open(path, encoding="utf-8") as f:
+                    for ln in f:
+                        try:
+                            r = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if r.get("bat_s", 0) < 600:
+                            continue
+                        _k, row = ADV.main_prof(r)
+                        if row and row.get("sys"):
+                            per.setdefault(str(r.get("appid")), []).append(float(row["sys"]))
+                cache = self._fc_cache = (mt, per)
+            ws = cache[1].get(str(appid), [])[-5:]
+            if not ws:
+                tw = [v for d in ((self.games.get(str(appid)) or {}).get("tdp_w") or {}).values()
+                      for v in (d or {}).values() if v]
+                ws = tw[-5:]
+            if not ws:
+                return None
+            w = sorted(ws)[len(ws) // 2]
+            _pw, wh, _dis = P.battery_power()
+            full = EN.battery_full_wh()
+            return {"w": round(w, 1), "min_now": int(wh / w * 60) if wh else None,
+                    "min_full": int(full / w * 60) if full else None, "n": len(ws)}
+        except Exception:  # noqa: BLE001
+            return None
 
     def _energy_now(self):
         e = getattr(self, "energy_last", None)

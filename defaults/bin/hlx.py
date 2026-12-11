@@ -679,6 +679,74 @@ def _apply_ratio(g, ratio):
             f["new"] = O.sha256(ini)
 
 
+# Обмежувач кадрів OptiScaler (HelixSR Scaler / OptiScaler v10): спить на початку кадру (маркер
+# Reflex SIMULATION_START) — менша затримка, ніж ліміт у present (MangoHud / gamescope).
+LL_KEYS = {"Framerate.FramerateLimit": None, "fakenvapi.ForceReflex": "2", "fakenvapi.LowLatencyOutput": "7"}
+
+
+def _ini_get(path, key):
+    """Значення ключа OptiScaler.ini (будь-яка секція) або None."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                s = ln.strip()
+                if "=" in s and not s.startswith((";", "#")) and s.split("=", 1)[0].strip() == key:
+                    return s.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return None
+
+
+def ll_base(appid, ac=None):
+    """Ліміт справжніх кадрів цього запуску — лише фіксований ліміт AutoFPS (від батареї / зарядки)."""
+    s = C.settings_for(str(appid))
+    if ac is None:
+        try:
+            import power as P
+            ac = P.on_ac()
+        except Exception:  # noqa: BLE001
+            ac = False
+    mode = str(s.get("ac_mode" if ac else "bat_mode", "same"))
+    if mode == "same":
+        mode = str(s.get("mode", ""))
+    return int(mode) if mode.isdigit() and 15 <= int(mode) <= 240 else None
+
+
+def _apply_ll(g, base):
+    """base — записати обмежувач; None — повернути, як було до нас."""
+    ini = os.path.join(g.get("dir", ""), "OptiScaler.ini")
+    if not os.path.isfile(ini):
+        return
+    if base:
+        if not g.get("ll_prev"):
+            g["ll_prev"] = {k: _ini_get(ini, k.split(".", 1)[1]) or "auto" for k in LL_KEYS}
+        vals = {k: (f"{float(base):.1f}" if v is None else v) for k, v in LL_KEYS.items()}
+    else:
+        prev = g.pop("ll_prev", None)
+        if not prev:
+            return
+        vals = {k: ("0.0" if k == "Framerate.FramerateLimit" and v == "auto" else v) for k, v in prev.items()}
+    O.ini_set(ini, vals)
+    rel = os.path.relpath(ini, g["install"])
+    for f in g.get("files", []):
+        if f["rel"] == rel:
+            f["new"] = O.sha256(ini)
+
+
+def set_ll(appid, on):
+    """Перемикач «Менша затримка» — застосовується при наступному запуску (ліміт саме того запуску)."""
+    with LOCK:
+        g = load_game(str(appid))
+        if not g.get("enabled") or g.get("route") != "scaler":
+            raise RuntimeError("обмежувач OptiScaler — лише для FSR 4 через OptiScaler")
+        g["ll_limit"] = bool(on)
+        if not on:
+            _apply_ll(g, None)
+            g["ll_active"] = 0
+        save_game(str(appid), g)
+        return g
+
+
 def set_ratio(appid, ratio):
     with LOCK:
         g = load_game(str(appid))
@@ -742,7 +810,8 @@ def remove(appid, log=print, keep=False):
         return g
     if g.get("files"):
         _undo(appid, g.get("install", ""), g["files"], log)
-    g.update(files=[], enabled=bool(keep and g.get("enabled")), t=int(time.time()), pending=False)
+    g.update(files=[], enabled=bool(keep and g.get("enabled")), t=int(time.time()), pending=False, ll_active=0)
+    g.pop("ll_prev", None)                       # OptiScaler.ini прибрано — колишні значення вже ні до чого
     save_game(appid, g)
     log(f"HLX FSR 4 Lite прибрано з {g.get('name') or appid}, оригінальні файли повернуто")
     return g
@@ -832,6 +901,18 @@ def ensure(appid, log=print):
         stems.append(os.path.splitext(g.get("proxy") or "dxgi.dll")[0])
     if g.get("ref"):
         stems.append("dinput8")
+    if g.get("route") == "scaler" and (g.get("ll_limit") or g.get("ll_prev")):
+        base = ll_base(appid) if g.get("ll_limit") else None
+        try:
+            _apply_ll(g, base)
+            g["ll_active"] = base or 0
+            save_game(appid, g)
+            log(f"HLX: обмежувач OptiScaler — {base} FPS на початку кадру" if base else
+                "HLX: обмежувач OptiScaler вимкнено (ліміт FPS не фіксований або вимкнено)")
+        except Exception as e:  # noqa: BLE001
+            g["ll_active"] = 0
+            save_game(appid, g)
+            log(f"HLX: обмежувач OptiScaler: {e!r}")
     return (",".join(stems) or None), "hlx-" + g.get("route", "")
 
 
@@ -875,6 +956,7 @@ def status(appid=None, install_path="", name=""):
                        "why": a["why"], "helixsr": a["helixsr"], "anticheat": a["anticheat"],
                        "engine": a["engine"], "verdict": verdict(appid),
                        "ratio": g.get("ratio", 0), "ac_risk": g.get("ac_risk", ""),
+                       "ll": bool(g.get("ll_limit")), "ll_base": ll_base(appid),
                        "preset_auto": bool((C.game_preset(appid).get("hlx") or {}).get("auto")),
                        "capcom": str(appid) in REF_GAMES, "busy": steam_busy(appid, g.get("install") or install_path)
                        if (g.get("install") or install_path) else ""}
