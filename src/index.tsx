@@ -11,6 +11,7 @@ import {
   SliderField,
   ToggleField,
   staticClasses,
+  TextField,
   findModuleExport,
   useQuickAccessVisible,
 } from "@decky/ui";
@@ -1515,6 +1516,338 @@ const FG_MODES = [
   { data: "extra-performance", short: "Макс.", label: "Макс. продуктивність — найлегша модель" },
 ];
 
+// ------------------------------------------------------------------ MAKO: усі налаштування профілю
+
+const MAKO_GROUPS = [
+  { id: "fg", label: "Генерація" },
+  { id: "scale", label: "Масштаб" },
+  { id: "perf", label: "Швидкодія" },
+  { id: "view", label: "Оверлей" },
+  { id: "compat", label: "Сумісність" },
+  { id: "shaders", label: "Шейдери" },
+  { id: "more", label: "Інше" },
+];
+const VKB_EFFECTS: [string, string][] = [
+  ["hdr_look", "HDR-вигляд"], ["clarity", "Чіткість"], ["levels_plus", "Рівні"], ["vibrance", "Насиченість"],
+  ["colourfulness", "Барвистість"], ["curves", "Криві"], ["deband", "Без смуг"], ["technicolor2", "Technicolor 2"],
+  ["dpx", "DPX"], ["bleach_bypass", "Bleach"], ["noir", "Нуар"], ["technicolor", "Technicolor"],
+  ["monochrome", "Ч/Б"], ["sepia", "Сепія"], ["film_grain", "Зерно"], ["vignette", "Віньєтка"],
+  ["cartoon", "Мультяшний"], ["nostalgia", "Ностальгія"], ["chromatic_aberration", "Аберація"], ["crop_stretch", "Обрізка"],
+];
+const R = " ↻";                                            // діє після перезапуску гри
+let makoGroup = "fg";
+
+function MakoSettings({
+  cfg, resp, profile, profLabel, editMode, setEditMode, set, slide, reload,
+}: {
+  cfg: MakoCfg; resp: MakoProfileResp; profile: string; profLabel: string; editMode: string;
+  setEditMode: (m: string) => void; set: (c: MakoCfg) => Promise<void>; slide: (c: MakoCfg) => void; reload: () => void;
+}) {
+  const [group, setGroupState] = useState(makoGroup);
+  const setGroup = (g: string) => {
+    makoGroup = g;
+    setGroupState(g);
+  };
+  const T = (key: string, label: string, description?: string, o: { invert?: boolean; patch?: (v: boolean) => MakoCfg; disabled?: boolean } = {}) => (
+    <PanelSectionRow>
+      <ToggleField
+        label={label}
+        description={description}
+        checked={o.invert ? !cfg[key] : !!cfg[key]}
+        disabled={o.disabled}
+        onChange={(v: boolean) => set(o.patch ? o.patch(v) : { [key]: o.invert ? !v : v })}
+      />
+    </PanelSectionRow>
+  );
+  const S = (key: string, label: string, min: number, max: number, step: number, o: { fmt?: (v: number) => string; disabled?: boolean; round?: number; patch?: (v: number) => MakoCfg; description?: string } = {}) => {
+    const v = Number(cfg[key] ?? min);
+    return (
+      <PanelSectionRow>
+        <SliderField
+          label={`${label}: ${o.fmt ? o.fmt(v) : v}`}
+          description={o.description}
+          value={v}
+          min={min}
+          max={max}
+          step={step}
+          disabled={o.disabled}
+          onChange={(x: number) => {
+            const val = o.round !== undefined ? Number(x.toFixed(o.round)) : x;
+            slide(o.patch ? o.patch(val) : { [key]: val });
+          }}
+        />
+      </PanelSectionRow>
+    );
+  };
+  const P = (label: string, options: { id: string; label: string }[], value: string, onPick: (v: string) => void, small = true) => (
+    <>
+      <div style={{ ...C.dim, margin: "8px 0 4px" }}>{label}</div>
+      <Pills small={small} options={options} value={value} onPick={onPick} />
+    </>
+  );
+  const prov = cfg.frame_generation_provisioned !== false;
+  const mako = cfg.frame_generation_model === "mako-fg";
+  const ultra = !!cfg.ultra_performance;
+  const fractional = !!cfg.adaptive && cfg.adaptive_auto_base_fps_cap === false;
+  const multPills = (key: string) => [
+    { id: "0", label: "Пауза" }, { id: "2", label: "×2" }, { id: "3", label: "×3" }, { id: "4", label: "×4" }, { id: "5", label: "×5" },
+  ].map((o) => ({ ...o, key }));
+  const layer = String(cfg.external_vulkan_layer ?? "");
+  const effects = String(cfg.vkbasalt_shader ?? "none") === "none" ? [] : String(cfg.vkbasalt_shader).split(":").filter(Boolean);
+  const toggleEffect = (id: string) => {
+    const next = effects.includes(id) ? effects.filter((e) => e !== id) : [...effects, id];
+    set({ vkbasalt_shader: next.length ? next.join(":") : "none" });
+  };
+  const mode = resp.power_mode ?? "shared";
+
+  return (
+    <PanelSection title={`Налаштування MAKO · ${profLabel}`}>
+      {(
+        <PanelSectionRow>
+          <ToggleField
+            label="Окремо: консоль і док"
+            description="Свої налаштування від батареї й від зарядки — MAKO перемикає сам"
+            checked={!!resp.separate_power_modes}
+            onChange={async (v: boolean) => {
+              try {
+                const r = await makoCall<{ success: boolean; error?: string }>("set_profile_power_modes", profile, v);
+                if (!r?.success) throw new Error(r?.error ?? "");
+              } catch (e) {
+                toaster.toast({ title: "MAKO", body: `Не вдалося: ${String(e)}` });
+              }
+              setEditMode("");
+              reload();
+            }}
+          />
+        </PanelSectionRow>
+      )}
+      {resp.separate_power_modes &&
+        P("Редагую", [
+          { id: "handheld", label: "Консоль" },
+          { id: "docked", label: "Док" },
+          { id: "shared", label: "Спільні" },
+        ], editMode || mode, (v) => setEditMode(v), false)}
+      <div style={{ height: "6px" }} />
+      <Pills small options={MAKO_GROUPS.slice(0, 4).map((g) => ({ id: g.id, label: g.label }))} value={group} onPick={setGroup} />
+      <div style={{ height: "6px" }} />
+      <Pills small options={MAKO_GROUPS.slice(4).map((g) => ({ id: g.id, label: g.label }))} value={group} onPick={setGroup} />
+
+      {group === "fg" && (
+        <>
+          {T("frame_generation_provisioned", "Генерація кадрів" + R, "Завантажувати генерацію при запуску гри. Вимкни, якщо потрібні лише масштабування чи шейдери")}
+          {prov && (
+            <>
+              {P("Модель", [
+                { id: "mako", label: "MAKO FG" },
+                ...(ultra ? [] : [{ id: "lsq", label: "LSFG якість" }]),
+                { id: "lsp", label: "LSFG швидко" },
+              ], mako ? "mako" : cfg.performance_mode ? "lsp" : "lsq", (v) =>
+                set(v === "mako" ? { frame_generation_model: "mako-fg" } : { frame_generation_model: "lossless-scaling", performance_mode: v === "lsp" }))}
+              {mako &&
+                P("Режим MAKO FG", FG_MODES.filter((m) => !ultra || !["quality", "balanced"].includes(m.data)).map((m) => ({ id: m.data, label: m.short })),
+                  String(cfg.mako_fg_mode ?? ""), (v) => set({ mako_fg_mode: v }))}
+              {T("adaptive", "Адаптивна генерація", "Генерує стільки кадрів, скільки треба до цільового FPS")}
+              {cfg.adaptive ? (
+                <>
+                  {T("adaptive_auto_base_fps_cap", "Дробовий адаптивний", "Ліміт справжніх кадрів — частка від цілі (вимкнено — «стабільна база»: старт з половини цілі)", {
+                    invert: true,
+                    patch: (v) => (v ? { adaptive: true, adaptive_auto_base_fps_cap: false, dynamic_cadence_recovery: false } : { adaptive_auto_base_fps_cap: true, dynamic_cadence_recovery: false }),
+                  })}
+                  {fractional &&
+                    P("Пріоритет справжніх кадрів", [
+                      { id: "auto", label: "Авто" }, { id: "low", label: "Низ." }, { id: "medium", label: "Сер." }, { id: "high", label: "Вис." }, { id: "very-high", label: "Макс." },
+                    ], String(cfg.adaptive_fractional_real_frame_priority ?? "auto"), (v) => set({ adaptive_fractional_real_frame_priority: v, dynamic_cadence_recovery: false }))}
+                  {T("adaptive_target_refresh_rate", "Ціль = частота екрана")}
+                  {S("target_fps", "Ціль", 30, 240, 1, { fmt: (v) => `${v} FPS`, disabled: !!cfg.adaptive_target_refresh_rate })}
+                  {P("Макс. множник", multPills("adaptive_max_multiplier"), cfg.frame_generation_enabled === false ? "0" : String(cfg.adaptive_max_multiplier ?? 3), (v) =>
+                    set(v === "0" ? { frame_generation_enabled: false } : { frame_generation_enabled: true, adaptive_max_multiplier: Number(v) }))}
+                </>
+              ) : (
+                P("Множник", multPills("multiplier"), cfg.frame_generation_enabled === false ? "0" : String(cfg.multiplier ?? 2), (v) =>
+                  set(v === "0" ? { frame_generation_enabled: false } : { frame_generation_enabled: true, multiplier: Number(v) }))
+              )}
+              {T("adaptive_stable_cadence", "Рівний ритм кадрів")}
+              {P("VRR у грі", [
+                { id: "follow-steam", label: "Як у Steam" }, { id: "on", label: "Увімк." }, { id: "off", label: "Вимк." },
+              ], String(cfg.gamescope_vrr_mode ?? "follow-steam"), (v) => set({ gamescope_vrr_mode: v }), false)}
+              <Note>AutoFPS сам тримає ліміт справжніх кадрів гри — «Ліміт справжніх кадрів» у вкладці «Інше» лиши вимкненим</Note>
+            </>
+          )}
+        </>
+      )}
+
+      {group === "scale" && (
+        <>
+          {T("scaling_enabled", "Масштабування MAKO (експеримент)" + R, "MAKO добудовує картинку з нижчої роздільності")}
+          {cfg.scaling_enabled && (
+            <>
+              {P("Метод", [
+                { id: "native", label: "Без" }, { id: "mako", label: "MAKO" }, { id: "ls1", label: "LS1" }, { id: "ls1-performance", label: "LS1 швидко" },
+              ], ultra ? "mako" : String(cfg.scaling_method ?? "mako"), (v) => (ultra ? undefined : set({ scaling_method: v })))}
+              {ultra && <Note>Ультра-швидкодія: метод — MAKO</Note>}
+              {T("scaling_supersampling", "Суперсемплінг", "Дозволити вище за ліміт виводу gamescope (якість)")}
+              {S("scaling_factor", "Коефіцієнт", 1, 2, 0.1, { round: 1, fmt: (v) => `×${v.toFixed(1)}` })}
+              {(ultra ? "mako" : cfg.scaling_method) !== "native" && S("scaling_sharpness", "Різкість", 0, 1, 0.01, { round: 2, fmt: (v) => v.toFixed(2) })}
+            </>
+          )}
+        </>
+      )}
+
+      {group === "perf" && (
+        <>
+          {T("anti_lag", "Anti-Lag (експеримент)" + R, "Менша затримка вводу в DXVK / VKD3D")}
+          {T("disable_steam_overlay", "Вимкнути оверлей Steam" + R)}
+          {T("ultra_performance", "Ультра-швидкодія" + R, "Найменше навантаження: легша модель і нижча роздільність руху", {
+            patch: (v) => ({ ultra_performance: v, flow_scale: v ? (mako ? 0.6 : 0.7) : 0.8, performance_mode: v }),
+          })}
+          {S("flow_scale", "Роздільність руху (flow scale)", 0.25, 1, 0.05, { round: 2, fmt: (v) => v.toFixed(2), disabled: ultra, description: "Менше — швидше, але більше артефактів" })}
+          {P("Запас GPU", [
+            { id: "0", label: "Вимк." }, { id: "5", label: "5 %" }, { id: "10", label: "10 %" }, { id: "15", label: "15 %" }, { id: "20", label: "20 %" },
+          ], String(cfg.gpu_headroom_percent ?? 0), (v) => set(v === "0" ? { gpu_headroom_percent: 0 } : { gpu_headroom_percent: Number(v), dynamic_cadence_recovery: false }))}
+          {T("allow_fp16", "FP16" + R, "Швидша точність обчислень (для всіх профілів). Вимкни, якщо є артефакти")}
+        </>
+      )}
+
+      {group === "view" && (
+        <>
+          {T("overlay", "Оверлей MAKO", "FPS і метрики генерації поверх гри")}
+          {cfg.overlay && (
+            <>
+              {P("Вигляд", [{ id: "rectangle", label: "Блок" }, { id: "bar", label: "Смуга" }, { id: "fps-only", label: "Лише FPS" }],
+                String(cfg.overlay_style ?? "rectangle"), (v) => set({ overlay_style: v }), false)}
+              {cfg.overlay_style === "bar"
+                ? P("Край", [{ id: "top", label: "Зверху" }, { id: "bottom", label: "Знизу" }], String(cfg.overlay_bar_position ?? "top"), (v) => set({ overlay_bar_position: v }), false)
+                : (
+                  <>
+                    <div style={{ ...C.dim, margin: "8px 0 4px" }}>Місце</div>
+                    <Select
+                      title="Місце оверлею"
+                      options={[
+                        ["top-left", "Вгорі ліворуч"], ["top-center", "Вгорі по центру"], ["top-right", "Вгорі праворуч"], ["center", "По центру"],
+                        ["bottom-left", "Внизу ліворуч"], ["bottom-center", "Внизу по центру"], ["bottom-right", "Внизу праворуч"],
+                      ].map(([data, label]) => ({ data, label }))}
+                      value={String(cfg.overlay_position ?? "top-left")}
+                      placeholder="Вгорі ліворуч"
+                      onPick={(v) => set({ overlay_position: v })}
+                    />
+                  </>
+                )}
+              {P("Розмір", [{ id: "small", label: "Малий" }, { id: "medium", label: "Середній" }, { id: "large", label: "Великий" }],
+                String(cfg.overlay_size ?? "medium"), (v) => set({ overlay_size: v }), false)}
+              {S("overlay_opacity", "Непрозорість", 10, 100, 5, { fmt: (v) => `${v} %` })}
+            </>
+          )}
+        </>
+      )}
+
+      {group === "compat" && (
+        <>
+          {T("disable_hdr_exposure", "HDR (експеримент)" + R, "Для зовнішніх HDR-екранів", { invert: true })}
+          {cfg.disable_hdr_exposure === false &&
+            P("Якість HDR", [{ id: "quality", label: "Якість" }, { id: "balanced", label: "Баланс" }, { id: "performance", label: "Швидко" }],
+              String(cfg.hdr_quality ?? "performance"), (v) => set({ hdr_quality: v }), false)}
+          {T("dynamic_cadence_recovery", "Відновлення ритму", "Для ігор, що самі перемикають свій FPS. Вимикає дробовий режим, ліміт справжніх кадрів і запас GPU", {
+            patch: (v) => (v ? { dynamic_cadence_recovery: true, adaptive_auto_base_fps_cap: false, adaptive_fractional_real_frame_priority: "auto", base_fps_cap: 0, gpu_headroom_percent: 0 } : { dynamic_cadence_recovery: false }),
+          })}
+          {cfg.dynamic_cadence_recovery &&
+            P("Інтервал перевірки", ["0.25", "0.5", "1", "2", "3"].map((x) => ({ id: x, label: `${x} с` })),
+              String(Number(cfg.dynamic_cadence_probe_interval_seconds ?? 2)), (v) => set({ dynamic_cadence_probe_interval_seconds: Number(v) }))}
+          {T("gamescope_wsi_compatibility", "Шар Gamescope WSI" + R)}
+          {T("swapchain_image_count_compatibility", "Мінімум буферів гри" + R, "Зберегти кількість swapchain-зображень, яку просить гра")}
+          {T("mailbox_presentation_compatibility", "Показ через MAILBOX" + R, "Замість FIFO — для ігор з ривками показу")}
+          {T("disable_steamdeck_mode", "Вимкнути режим Steam Deck" + R, "AutoFPS має такий самий перемикач у «Ще» — досить одного")}
+          {T("enable_zink", "Zink для OpenGL-ігор" + R)}
+          {cfg.enable_zink && T("zink_gamescope_composition", "Композиція Gamescope для Zink" + R)}
+          {T("force_alsa_audio", "Звук через ALSA" + R, "Для ігор з проблемним звуком")}
+        </>
+      )}
+
+      {group === "shaders" && (
+        <>
+          {(
+            <PanelSectionRow>
+              <ToggleField
+                label={"Шейдери vkBasalt" + R}
+                description="Ефекти поверх гри (різкість, кольори, згладжування). Вимикає MangoHud від MAKO"
+                checked={layer === "vkbasalt"}
+                onChange={(v: boolean) => set({ external_vulkan_layer: v ? "vkbasalt" : "" })}
+              />
+            </PanelSectionRow>
+          )}
+          {layer === "vkbasalt" && (
+            <>
+              <div style={{ ...C.dim, margin: "8px 0 4px" }}>Ефекти (порядок — як вмикаєш){effects.length ? `: ${effects.length}` : ""}</div>
+              <Focusable style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                {VKB_EFFECTS.map(([id, label]) => {
+                  const i = effects.indexOf(id);
+                  return (
+                    <FButton
+                      key={id}
+                      onClick={() => toggleEffect(id)}
+                      style={{
+                        flex: "1 1 30%", minWidth: 0, padding: "6px 2px", borderRadius: "10px", fontSize: "12px", fontWeight: 700,
+                        background: i >= 0 ? C.accent : C.pill, color: i >= 0 ? "#fff" : "#dfe6ef",
+                      }}
+                    >
+                      {i >= 0 ? `${i + 1}. ` : ""}{label}
+                    </FButton>
+                  );
+                })}
+              </Focusable>
+              {effects.filter((e) => e.startsWith("custom/")).length > 0 && <Note>Власні: {effects.filter((e) => e.startsWith("custom/")).join(", ")}</Note>}
+              {P("Різкість", [{ id: "none", label: "Немає" }, { id: "cas", label: "CAS" }, { id: "dls", label: "DLS" }],
+                String(cfg.vkbasalt_sharpening ?? "cas"), (v) => set({ vkbasalt_sharpening: v }), false)}
+              {cfg.vkbasalt_sharpening !== "none" && S("vkbasalt_sharpness", "Сила різкості", 0, 1, 0.01, { round: 2, fmt: (v) => v.toFixed(2) })}
+              {cfg.vkbasalt_sharpening === "dls" && S("vkbasalt_dls_denoise", "Шумозаглушення DLS", 0, 1, 0.01, { round: 2, fmt: (v) => v.toFixed(2) })}
+              {P("Згладжування", [{ id: "none", label: "Немає" }, { id: "fxaa", label: "FXAA" }, { id: "smaa", label: "SMAA" }],
+                String(cfg.vkbasalt_antialiasing ?? "none"), (v) => set({ vkbasalt_antialiasing: v }), false)}
+              <Note>Тонкі параметри окремих ефектів і власні шейдери — у плагіні MAKO («Customize shaders»)</Note>
+            </>
+          )}
+        </>
+      )}
+
+      {group === "more" && (
+        <>
+          {S("base_fps_cap", "Ліміт справжніх кадрів", 0, 120, 1, {
+            fmt: (v) => (v ? `${v} FPS` : "вимк."),
+            disabled: cfg.frame_generation_enabled === false || (cfg.adaptive && cfg.adaptive_auto_base_fps_cap !== false) || fractional,
+            patch: (v) => ({ base_fps_cap: v, adaptive_fractional_real_frame_priority: "auto", dynamic_cadence_recovery: false }),
+            description: "З AutoFPS лиши вимкненим — ліміт тримає AutoFPS",
+          })}
+          {T("frame_generation_refresh_threshold", "Пауза генерації на низькій частоті", "Не генерувати, коли частота екрана нижча за поріг", {
+            patch: (v) => ({ frame_generation_refresh_threshold: v ? 60 : 0 }),
+          })}
+          {Number(cfg.frame_generation_refresh_threshold ?? 0) > 0 && S("frame_generation_refresh_threshold", "Поріг", 30, 240, 1, { fmt: (v) => `${v} Гц` })}
+          <PanelSectionRow>
+            <ToggleField
+              label={"MangoHud від MAKO" + R}
+              description="Видимий оверлей MangoHud через MAKO (AutoFPS і так вантажить невидимий для замірів). Вимикає шейдери vkBasalt"
+              checked={layer === "mangohud"}
+              onChange={(v: boolean) => set({ external_vulkan_layer: v ? "mangohud" : "" })}
+            />
+          </PanelSectionRow>
+          {layer === "mangohud" && T("mangohud_count_real_frames", "MangoHud: лише справжні кадри" + R)}
+          {T("disable_mako", "Не завантажувати MAKO" + R, "Діагностика: наступний запуск гри без MAKO")}
+          <Label>Ручні перевизначення</Label>
+          <PanelSectionRow>
+            <TextField label={"GPU" + R} description="Назва, vendor:device або PCI — порожньо: авто" value={String(cfg.gpu ?? "")} onChange={(e: any) => slide({ gpu: e?.target?.value ?? "" })} />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <TextField label={"Lossless.dll" + R} description="Шлях до Lossless.dll — порожньо: автопошук" value={String(cfg.dll ?? "")} onChange={(e: any) => slide({ dll: e?.target?.value ?? "" })} />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <TextField label="Процеси гри" description="Імена процесів через кому (MAKO заповнює сам)" value={String(cfg.active_in ?? "")} onChange={(e: any) => slide({ active_in: e?.target?.value ?? "" })} />
+          </PanelSectionRow>
+        </>
+      )}
+      <Note>
+        {R.trim()} — діє після перезапуску гри.{resp.separate_power_modes ? ` Зараз редагуєш: ${mode === "docked" ? "док (від зарядки)" : mode === "handheld" ? "консоль (від батареї)" : "спільні"}.` : ""}
+      </Note>
+    </PanelSection>
+  );
+}
+
 function MakoTab() {
   const appid = useSelected();
   const [info, setInfo] = useState<MakoInfo | null>(null);
@@ -1525,6 +1858,7 @@ function MakoTab() {
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState("");
   const [opts, reloadOpts] = useLaunchOptions(appid);
+  const [editMode, setEditMode] = useState("");          // "" — поточне живлення; shared / handheld / docked
 
   const cfgSeq = useRef(0);
   const loadCfg = async () => {
@@ -1533,7 +1867,7 @@ function MakoTab() {
       const pr = await makoCall<{ current_profile: string; profile_details: { profile_name: string; display_name: string; steam_app_id: string | number | null }[] }>("get_profiles");
       const own = pr.profile_details?.find((p) => appid !== null && String(p.steam_app_id) === String(appid));
       const name = own?.profile_name ?? pr.profile_details?.find((p) => p.profile_name === "mako")?.profile_name ?? pr.current_profile;
-      const cfgResp = await makoCall<MakoProfileResp>("get_profile_config", name, "");
+      const cfgResp = await makoCall<MakoProfileResp>("get_profile_config", name, editMode);
       const inst = await makoCall<MakoInstall>("check_mako_installed");
       if (n !== cfgSeq.current) return;          // уже вибрано іншу гру
       setProfile(name);
@@ -1552,10 +1886,11 @@ function MakoTab() {
   }, []);
   useEffect(() => {
     loadCfg();
-  }, [appid]);
+  }, [appid, editMode]);
 
   const cfg = resp?.config;
   const slideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (slideTimer.current) clearTimeout(slideTimer.current); }, []);
   const pendingSlide = useRef<MakoCfg>({});
   const slide = (changes: MakoCfg) => {
@@ -1572,8 +1907,12 @@ function MakoTab() {
     if (!resp) return;
     setResp({ ...resp, config: { ...resp.config, ...changes } });
     try {
-      const r = await makoCall<{ success: boolean; error?: string }>("update_profile_config_fields", profile, changes, resp.separate_power_modes ? resp.power_mode ?? "" : "");
+      // режим живлення — завжди явно: інакше MAKO пише у варіант поточного живлення
+      const mode = resp.separate_power_modes ? resp.power_mode || "handheld" : "shared";
+      const r = await makoCall<{ success: boolean; error?: string }>("update_profile_config_fields", profile, changes, mode);
       if (!r.success) throw new Error(r.error ?? "");
+      if (reloadTimer.current) clearTimeout(reloadTimer.current);
+      reloadTimer.current = setTimeout(loadCfg, 600);    // MAKO може сам виправити пов'язані поля
     } catch (e) {
       toaster.toast({ title: "MAKO", body: `Не збережено: ${e instanceof Error ? e.message : String(e)}` });
       loadCfg();
@@ -1678,66 +2017,7 @@ function MakoTab() {
         )}
       </PanelSection>
 
-      {cfg && (
-        <PanelSection title={`Налаштування · ${profLabel}${resp?.separate_power_modes ? (resp.power_mode === "docked" ? " · від зарядки" : " · від батареї") : ""}`}>
-          <PanelSectionRow>
-            <ToggleField label="Генерація кадрів" checked={!!cfg.frame_generation_enabled} onChange={(v: boolean) => set({ frame_generation_enabled: v })} />
-          </PanelSectionRow>
-          {cfg.frame_generation_model !== "mako-fg" && (
-            <PanelSectionRow>
-              <ActionButton description="Зараз у MAKO вибрано модель Lossless Scaling — AutoFPS працює лише з MAKO FG" onClick={() => set({ frame_generation_model: "mako-fg" })}>
-                Перейти на MAKO FG
-              </ActionButton>
-            </PanelSectionRow>
-          )}
-          <Label>Режим MAKO FG</Label>
-          <Pills small options={FG_MODES.map((m) => ({ id: m.data, label: m.short }))} value={String(cfg.mako_fg_mode ?? "")} onPick={(v) => set({ mako_fg_mode: v })} />
-          {FG_MODES.some((m) => m.data === cfg.mako_fg_mode) && <Note>{FG_MODES.find((m) => m.data === cfg.mako_fg_mode)?.label}</Note>}
-          <PanelSectionRow>
-            <ToggleField label="Адаптивний множник" description="Генерує стільки кадрів, скільки треба до цілі" checked={!!cfg.adaptive} onChange={(v: boolean) => set({ adaptive: v })} />
-          </PanelSectionRow>
-          {cfg.adaptive ? (
-            <PanelSectionRow>
-              <SliderField label={`Ціль: ${cfg.target_fps} FPS`} value={cfg.target_fps} min={30} max={120} step={5} onChange={(v: number) => slide({ target_fps: v })} />
-            </PanelSectionRow>
-          ) : (
-            <PanelSectionRow>
-              <SliderField label={`Множник: ×${cfg.multiplier}`} value={cfg.multiplier} min={2} max={4} step={1} notchCount={3} notchTicksVisible onChange={(v: number) => slide({ multiplier: v })} />
-            </PanelSectionRow>
-          )}
-          <PanelSectionRow>
-            <SliderField
-              label={`Flow scale: ${Number(cfg.flow_scale).toFixed(2)}`}
-              description="Менше — швидше, але більше артефактів"
-              value={cfg.flow_scale}
-              min={0.25}
-              max={1}
-              step={0.05}
-              onChange={(v: number) => slide({ flow_scale: Math.round(v * 100) / 100 })}
-            />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ToggleField label="Режим продуктивності" description="Легша модель генерації" checked={!!cfg.performance_mode} onChange={(v: boolean) => set({ performance_mode: v })} />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ToggleField label="Оверлей MAKO" checked={!!cfg.overlay} onChange={(v: boolean) => set({ overlay: v })} />
-          </PanelSectionRow>
-          <Label>VRR у грах з MAKO</Label>
-          <Pills
-            options={[
-              { id: "follow-steam", label: "Як у Steam" },
-              { id: "on", label: "Увімк." },
-              { id: "off", label: "Вимк." },
-            ]}
-            value={String(cfg.gamescope_vrr_mode ?? "follow-steam")}
-            onPick={(v) => set({ gamescope_vrr_mode: v })}
-          />
-          <Note>
-            VRR: кожен кадр показується одразу, без очікування 120 Гц — рівніше і ще мінус ~4–8 мс. Якщо VRR у Steam вимкнений, «Увімк.»
-            вмикає його лише в іграх з MAKO. AutoFPS тримає ліміт справжніх кадрів гри (тому «base FPS cap» у MAKO лиши 0).
-          </Note>
-        </PanelSection>
-      )}
+      {cfg && <MakoSettings cfg={cfg} resp={resp!} profile={profile} profLabel={profLabel} editMode={editMode} setEditMode={setEditMode} set={set} slide={slide} reload={loadCfg} />}
       {err && !notInstalled && <Note>{err}</Note>}
     </>
   );
