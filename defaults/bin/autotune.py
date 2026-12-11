@@ -1313,6 +1313,10 @@ class SwarmAdapter:
             steps.append(dict(cur))
         return steps
 
+    @staticmethod
+    def preset_keys():
+        return set(SWARM_KEYS) | {"cpu." + r for r in SWARM_CPU_REFS}
+
     def _uid(self, k, v):
         scale = SWARM_KEYS[k][1]
         return scale[int(v)] if str(v).isdigit() and int(v) < len(scale) else str(v).upper()
@@ -1323,10 +1327,13 @@ class SwarmAdapter:
         data = self._load(cfg)
         video = data.setdefault("PlatformUserSettings", {}).setdefault("Video", {})
         for k, v in values.items():
-            if k.startswith("cpu."):
-                video[k[4:]] = {"json_version": 1, "uid": str(v)}
-            elif k in SWARM_KEYS:
-                video[SWARM_KEYS[k][0]] = {"json_version": 1, "uid": self._uid(k, v)}
+            ref = k[4:] if k.startswith("cpu.") else SWARM_KEYS[k][0] if k in SWARM_KEYS else None
+            if not ref:
+                continue
+            if v is None:
+                video[ref] = None                       # відкат до «за замовчуванням гри»
+            else:
+                video[ref] = {"json_version": 1, "uid": str(v) if k.startswith("cpu.") else self._uid(k, v)}
         tmp = cfg + ".autofps.tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(data, indent=3, ensure_ascii=False))
@@ -1689,12 +1696,28 @@ def run(appid, args, device=None, log=print):
         entry["original"] = adapter.read(cfg)
         if adapter.engine == "opti_ratio":
             entry["original"] = {"ratio": "1.50"}
+        # перший підбір гри з перевіреним набором — старт з нього (стеля), а не з налаштувань гри за
+        # замовчуванням; оригінал гравця зберігаємо для «Повернути оригінальні налаштування»
+        pre = (C.game_preset(appid).get("graphics") or {})
+        if pre.get("engine") == adapter.engine and os.environ.get("AUTOFPS_SAFE") != "1":
+            known = set(getattr(adapter, "preset_keys", lambda: set())()) | set(entry["original"])
+            vals = {k: str(v) for k, v in (pre.get("values") or {}).items() if k in known}
+            if vals:
+                try:
+                    before = {k: entry["original"].get(k) for k in set(entry["original"]) | set(vals)}
+                    adapter.write(cfg, dict(entry["original"], **vals))
+                    entry["pre_preset"] = before
+                    entry["original"] = adapter.read(cfg)
+                    entry["preset"] = C.game_preset(appid).get("source", "")
+                    log(f"{appid}: перевірений набір графіки — {adapter.describe(entry['original'])}")
+                except Exception as e:  # noqa: BLE001
+                    log(f"набір графіки: {e!r}")
 
     if os.environ.get("AUTOFPS_SAFE") == "1":
         # безпечний режим (гра падала на старті): наші зміни графіки теж під підозрою —
         # повертаємо оригінал гри; підбір продовжиться, коли гру знову ввімкнуть у повний режим
         if entry.get("applied_values"):
-            adapter.restore(cfg, entry["original"])
+            adapter.restore(cfg, entry.get("pre_preset") or entry["original"])
             entry.pop("applied_values", None)
             entry["note"] = "Безпечний режим: повернуто оригінальні налаштування гри"
             log("безпечний режим — повернуто оригінальні налаштування")
@@ -1702,7 +1725,7 @@ def run(appid, args, device=None, log=print):
         C.save_json(C.TUNE_FILE, tune)
         return
     if entry.get("restore_pending"):
-        adapter.restore(cfg, entry["original"])
+        adapter.restore(cfg, entry.get("pre_preset") or entry["original"])
         entry.update(restore_pending=False, disabled=True,
                      note="Повернуто оригінальні налаштування гри")
         entry.pop("applied_values", None)
@@ -1862,7 +1885,7 @@ def run(appid, args, device=None, log=print):
         entry["write_failures"] = int(entry.get("write_failures", 0)) + 1
         log(f"{appid}: записані налаштування не збереглися у файлі (раз {entry['write_failures']})")
         if entry["write_failures"] >= 2:
-            adapter.restore(cfg, entry["original"])
+            adapter.restore(cfg, entry.get("pre_preset") or entry["original"])
             entry.update(disabled=True, reason="write_failed",
                          note="Не вдається записати налаштування графіки в цю гру — повернуто "
                               "оригінал, підбір графіки вимкнено (FPS підбирається як і раніше)")
