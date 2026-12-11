@@ -15,7 +15,8 @@
     "textures": "0",
     "cpu.swarmQualityRef": "LOW",
     "cpu.physicsQualityRef": "LOW",
-    "cpu.clothQualityRef": "LOW"
+    "cpu.clothQualityRef": "LOW",
+    "aa": "2"
    }
   },
   "mako": {
@@ -45,6 +46,9 @@
     "gamescope_vrr_mode": "on",
     "scaling_enabled": false
    }
+  },
+  "hlx": {
+   "auto": true
   }
  }
 }

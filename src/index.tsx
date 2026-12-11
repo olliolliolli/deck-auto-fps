@@ -189,6 +189,7 @@ type HlxGame = {
   helixsr: boolean;
   anticheat: string;
   ac_risk?: string;
+  preset_auto?: boolean;
   engine: string;
   capcom: boolean;
   busy?: string;
@@ -889,12 +890,12 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
   };
 
   // одна кнопка: AutoFPS + MAKO (обидва лаунчери) + FSR 4 Lite
-  const [combo, setCombo] = useState<{ fsr: boolean; fsrOk: boolean; why: string; ac?: boolean } | null>(null);
+  const [combo, setCombo] = useState<{ fsr: boolean; fsrOk: boolean; why: string; ac?: boolean; auto?: boolean } | null>(null);
   useEffect(() => {
     setCombo(null);
     if (appid === null) return;
     hlxStatus(appid)
-      .then((h) => setCombo({ fsr: !!h.game?.enabled, fsrOk: !!(h.game && h.game.route && !h.game.anticheat), why: h.game?.why ?? "", ac: !!h.game?.anticheat }))
+      .then((h) => setCombo({ fsr: !!h.game?.enabled, fsrOk: !!(h.game && h.game.route && !h.game.anticheat), why: h.game?.why ?? "", ac: !!h.game?.anticheat, auto: !!h.game?.preset_auto }))
       .catch(() => setCombo(null));
   }, [appid]);
   const makoOn = !!opts && /mako-(?:run|launch)/.test(opts);
@@ -940,7 +941,9 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         title: "AutoFPS: увімкнено",
         body: (done.length ? done.join(" + ") : "Нічого не змінено") +
           (combo && !combo.fsrOk && appid < 0x80000000
-            ? combo.ac
+            ? combo.auto && !combo.fsr
+              ? " + FSR 4 Lite (перевірений набір — ставиться у фоні, у грі буде DLSS)"
+              : combo.ac
               ? ". FSR 4 тут — лише у вкладці FSR 4, на свій ризик (у грі античит)"
               : `. FSR 4 у цій грі недоступний: ${combo.why}`
             : "") + ". Діє з наступного запуску",
