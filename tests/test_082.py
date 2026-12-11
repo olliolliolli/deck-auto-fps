@@ -150,3 +150,19 @@ class VulkanGuard(unittest.TestCase):
             self.assertFalse(hlx.vulkan_only(tmp))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class VulkanFacts(unittest.TestCase):
+    def test_pcgw_dx12_wins(self):
+        import hlx
+        tmp = tempfile.mkdtemp()
+        orig = hlx.C.game_facts
+        try:
+            open(os.path.join(tmp, "Foo_Vulkan.dll"), "w").close()
+            hlx.C.game_facts = lambda a: {"dx": ["11", "12"], "vk": True}
+            self.assertFalse(hlx.vulkan_only(tmp, "77"))                # PCGW: є DX12
+            hlx.C.game_facts = lambda a: {}
+            self.assertTrue(hlx.vulkan_only(tmp, "77"))
+        finally:
+            hlx.C.game_facts = orig
+            shutil.rmtree(tmp, ignore_errors=True)

@@ -3896,14 +3896,20 @@ class Plugin:
         a = str(appid)
         info = self._installed_games().get(a) or {}
         g = H.load_game(a)
-        inst = g.get("install") or info.get("install", "")
+        inst = g.get("install") if os.path.isdir(g.get("install") or "") else info.get("install", "")
         if not inst and SC.is_shortcut(a):
-            sc = SC.get(a) or {}
-            if sc.get("nexus_id"):              # гра Xbox / Game Pass (Nexus): тека — з його налаштувань
-                m = re.search(r'"?(/[^"]*xodus-nexus/shortcuts/launch-game)', sc.get("opts", ""))
-                ng = NX.game(sc["nexus_id"], m.group(1) if m else None) or {}
+            ng = self._nexus_game(a)
+            if ng is not None:
                 inst = ng.get("install", "")
         return a, inst, info.get("name") or g.get("name", "")
+
+    def _nexus_game(self, a):
+        """Гра Xbox / Game Pass (Nexus) для ярлика: запис Nexus, {} — ще не готова (докачується), None — не Nexus."""
+        sc = SC.get(a) or {}
+        if not sc.get("nexus_id"):
+            return None
+        m = re.search(r'"?(/[^"]*xodus-nexus/shortcuts/launch-game)', sc.get("opts", ""))
+        return NX.game(sc["nexus_id"], m.group(1) if m else None) or {}
 
     async def hlx_status(self, appid=None):
         def run():
@@ -3915,7 +3921,13 @@ class Plugin:
                     st["game"]["old_opti"] = bool(O.load_game(a).get("enabled"))
                     if getattr(self, "_hlx_bg", None) == a and not st["game"].get("enabled"):
                         st["game"]["busy"] = "FSR 4 Lite ставиться у фоні (перевірений набір)"
-                    if SC.is_shortcut(a) and not st["game"].get("enabled") and not inst:
+                    ng = self._nexus_game(a) if SC.is_shortcut(a) else None
+                    if ng is not None and not st["game"].get("enabled"):
+                        if not ng:
+                            st["game"].update(route=None, busy="Nexus ще встановлює або оновлює гру")
+                        elif ng.get("anticheat"):
+                            st["game"].update(route=None, anticheat="Nexus", why="у грі античит (за даними Nexus) — FSR 4 Lite не ставимо")
+                    elif SC.is_shortcut(a) and not st["game"].get("enabled") and not inst:
                         bn = (SC.get(a) or {}).get("launcher") == "battlenet"
                         nx = (SC.get(a) or {}).get("launcher") == "nexus"
                         st["game"].update(route=None, why=(
@@ -3939,6 +3951,11 @@ class Plugin:
                 raise RuntimeError("гру не знайдено серед встановлених")
             if str(self.appid) == a:
                 raise RuntimeError("гра зараз запущена — закрий її й увімкни ще раз")
+            ng = self._nexus_game(a) if SC.is_shortcut(a) else None
+            if ng is not None and not ng:
+                raise RuntimeError("Nexus ще встановлює або оновлює гру — спробуй, коли закінчить")
+            if ng and ng.get("anticheat"):
+                raise RuntimeError("у грі античит (за даними Nexus) — FSR 4 Lite не ставимо")
             return H.install(a, inst, name, decky.logger.info, risk=bool(risk))
         try:
             g = await self._blocking(run)

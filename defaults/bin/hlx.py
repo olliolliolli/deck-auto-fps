@@ -281,7 +281,9 @@ DX12_MARKERS = ("amd_fidelityfx_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "
 def vulkan_only(install, appid=""):
     """Гра на Vulkan без DX12: FSR 4 Lite (HLX) — лише для DX12. Факти PCGW, інакше файли гри."""
     f = C.game_facts(appid) if appid else {}
-    if f.get("vk") and f.get("dx") and not any("12" in str(x) for x in (f.get("dx") or [])):
+    if any("12" in str(x) for x in (f.get("dx") or [])):
+        return False                             # PCGW: гра має DX12 — не Vulkan-only
+    if f.get("vk") and f.get("dx"):
         return True
     vk = dx = False
     for _r, low in _scan(install, depth=4):
@@ -876,8 +878,8 @@ def _relocate(appid, g, log=print):
     inst = g.get("install", "")
     if inst and os.path.isdir(inst):
         return g
-    new = find_install(appid)
-    if not new:
+    new = os.environ.get("AUTOFPS_INSTALL") or find_install(appid)     # гра Nexus — тека з його налаштувань
+    if not new or not os.path.isdir(new):
         return g
     rel = os.path.relpath(g.get("dir") or inst, inst) if inst else "."
     g.update(install=new, dir=os.path.normpath(os.path.join(new, rel)))
