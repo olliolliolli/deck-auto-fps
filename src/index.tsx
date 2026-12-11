@@ -41,6 +41,7 @@ type Settings = {
   lavd_ab?: boolean;
   no_deck_mode?: boolean;
   clean_picture?: boolean;
+  idle_fps?: boolean;
   stable_mode?: boolean;
   boost_ab?: boolean;
   vrr_eco?: boolean;
@@ -1927,6 +1928,14 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             description="Від батареї з лімітом «VRR»: тихіший профіль, поки гра має запас FPS (у 1,3 раза вище цілі). Без цього у VRR живлення не знижується"
             checked={!!s.vrr_eco}
             onChange={(v: boolean) => update("vrr_eco", v)}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label="Менше FPS, коли не граєш"
+            description="Пауза, меню Steam, ролик чи відійшов — 45 с без геймпада: 30 FPS (менше Вт і тепла). Перший рух — ліміт одразу назад"
+            checked={s.idle_fps ?? true}
+            onChange={(v: boolean) => update("idle_fps", v)}
           />
         </PanelSectionRow>
         <PanelSectionRow>

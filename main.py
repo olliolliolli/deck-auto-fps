@@ -33,6 +33,7 @@ import mako as M  # noqa: E402
 import energy as EN  # noqa: E402
 import advisor as ADV  # noqa: E402
 import shortcuts as SC  # noqa: E402
+import idle as IDLE  # noqa: E402
 
 C.set_home(decky.DECKY_USER_HOME)
 HOME = C.HOME
@@ -117,6 +118,7 @@ DEFAULT_SETTINGS = {
     "autotune": True,          # автопідбір графіки гри (Unreal/Unity)
     "ue5_tweak": True,         # твік Engine.ini для ігор на Unreal Engine 5
     "clean_picture": False,    # Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки
+    "idle_fps": True,          # немає вводу з геймпада 45 с (пауза, меню Steam, ролик) — 30 FPS до першого руху
     "unity_tweak": True,       # твік boot.config для ігор на Unity
     "quality_target": "auto",  # базовий FPS, під який підбирається графіка
     "respect_manual_graphics": False,
@@ -598,6 +600,9 @@ class Plugin:
         self.sess_win = []
         self.sess = None          # радник: зразки споживання цієї сесії
         self.frames_ok = 0        # скільки зразків FPS ≥15 — гра справді показувала картинку
+        self.idle = False         # гравець не грає — тимчасово 30 FPS
+        if getattr(self, "idle_in", None) is not None:
+            self.idle_in.touch()
         self.adv_t = self.adv_mako_t = self.adv_pd_t = 0.0
         self.energy_last = None
         self.sched_variant = None
@@ -681,6 +686,46 @@ class Plugin:
                 loop.call_soon_threadsafe(lambda: loop.create_task(emit("autofps_toast", title, body)))
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"emit failed: {e}")
+
+    IDLE_S = 45
+    IDLE_FPS = 30
+
+    def _idle_tick(self, now):
+        """Гравець не грає (немає вводу з геймпада IDLE_S с) — тимчасово 30 FPS, без замірів.
+        Перший рух — ліміт назад одразу. Повертає True, поки триває бездіяльність."""
+        if not self.settings.get("idle_fps", True) or self.phase in ("probe", "waiting"):
+            return self._idle_end(now)
+        if getattr(self, "idle_in", None) is None:
+            self.idle_in = IDLE.InputIdle()
+        quiet = self.idle_in.poll(now)
+        if not self.idle_in.available:
+            return False                         # геймпад недоступний (права) — функція вимкнена
+        base = int(self.base or 0)
+        cap = self.IDLE_FPS if base > self.IDLE_FPS else 0
+        if not getattr(self, "idle", False):
+            if quiet < self.IDLE_S or not cap or now - self.game_started < 120:
+                return False
+            self.idle, self.idle_t = True, now
+            write_mango_limit(cap)
+            decky.logger.info(f"гравець не грає {int(quiet)} с — {cap} FPS до першого руху")
+        for _ in self.reader.read(self.game_started):
+            pass                                 # кадри паузи не міряємо
+        self.reader.hw = []
+        self.samples, self.tdp_samples, self.gpu_samples = [], [], []
+        if quiet < 2:
+            return self._idle_end(now)
+        self.message = f"Пауза: {cap or self.IDLE_FPS} FPS, поки не граєш — повернеться від першого руху"
+        return True
+
+    def _idle_end(self, now):
+        if getattr(self, "idle", False):
+            self.idle = False
+            self.idle_back_t = now
+            write_mango_limit(self._mango_cap_value())
+            self.applied_key = None
+            self._apply()
+            decky.logger.info(f"гравець повернувся після {int(now - getattr(self, 'idle_t', now))} с — ліміт як був")
+        return False
 
     def _hlx_risk_check(self):
         """FSR 4 «на свій ризик» у грі з античитом, а гра так і не показала картинку (EAC відкинув
@@ -2905,6 +2950,8 @@ class Plugin:
             return
         if self.phase == "disabled":
             self.phase, self.phase_t = "warmup", now
+        if self._idle_tick(now):
+            return
 
         # Підбір за кнопкою: поки гравець у меню/заставці, нічого не міряємо й не обмежуємо
         # Кнопка потрібна лише там, де міряємо FPS гри: «Авто» або крок підбору графіки.
