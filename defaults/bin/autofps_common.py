@@ -51,6 +51,35 @@ def game_preset(appid):
     return _FACTS["presets"].get(str(appid), {}) if appid else {}
 
 
+def start_cap(appid, ext_fg):
+    """Ліміт MangoHud (справжні кадри гри) на цей запуск — той, який виставить плагін. 0 — без нього.
+    MangoHud перечитує файл при кожній зміні й перезапускає журнал — посеред гри це валило ігри."""
+    if not ext_fg:
+        return 0                                   # без MAKO ліміт тримає gamescope
+    s = settings_for(str(appid))
+    try:
+        import power as P
+        ac = P.on_ac()
+    except Exception:  # noqa: BLE001
+        ac = False
+    mode = str(s.get("ac_mode" if ac else "bat_mode", "same"))
+    if mode == "same":
+        mode = str(s.get("mode", ""))
+    if s.get("stable_mode") and mode == "vrr":
+        mode = "auto"
+    if mode.isdigit():
+        return int(mode)
+    saved = (load_json(GAMES_FILE, {}).get(str(appid)) or {})
+    if mode == "vrr":
+        try:
+            import mako as M
+            mult = max(1, M.multiplier(ac, str(appid)))
+        except Exception:  # noqa: BLE001
+            mult = 2
+        return int(detect_device().get("max_hz", 120)) // mult
+    return int(saved.get("base") or 0)
+
+
 def lock_files(paths):
     """Зняти дозвіл на запис (гра не перезапише). Повертає список заблокованих."""
     out = []
@@ -315,3 +344,13 @@ def quality_target(settings, device):
         if mult < 2 and lo:
             return max(base, int(lo))
     return base
+
+
+if __name__ == "__main__":
+    import sys
+    # обгортка: autofps_common.py start_cap <appid> <ext_fg 0|1>
+    if len(sys.argv) >= 4 and sys.argv[1] == "start_cap":
+        try:
+            print(start_cap(sys.argv[2], sys.argv[3] == "1"))
+        except Exception:  # noqa: BLE001
+            print(0)

@@ -1818,7 +1818,7 @@ def run(appid, args, device=None, log=print):
         if entry.get("history"):
             entry["level"] = predict_level(entry["history"], target, int(entry.get("steps") or 12),
                                            int(entry.get("level", 0)))
-            entry["level"] = max(int(entry["level"]), int(entry.get("user_level") or 0))
+            entry["level"] = max(int(entry["level"]), int(entry.get("user_level") or 0), int(entry.get("eco_min") or 0))
         entry["target"] = target
 
     scale = lowres_scale(device) if getattr(adapter, "lowres_supported", True) \
@@ -1855,7 +1855,7 @@ def run(appid, args, device=None, log=print):
         entry.pop("last", None)
         entry.pop("start_from_user", None)
     entry["start_scaled"] = True
-    level, note = decide(entry, target, len(ladder), entry.get("user_level") or 0)
+    level, note = decide(entry, target, len(ladder), max(int(entry.get("user_level") or 0), int(entry.get("eco_min") or 0)))
     if adapter.engine == "opti_ratio" and "процесор" in (note or ""):
         note = ("FPS не залежить від роздільності рендеру — гра впирається в процесор (орди). "
                 "Допоможе нижча дальність і ефекти в меню гри")

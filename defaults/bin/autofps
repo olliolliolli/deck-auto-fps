@@ -240,7 +240,12 @@ if [ "$MODE" != "safe" ]; then
     fi
     # read_cfg + власний файл: у ньому лише fps_limit, який плагін змінює посеред гри
     #   (MangoHud стежить за файлом); fps_limit=0 — без обмеження
-    printf 'fps_limit=0\n' >"$CACHE/mangohud_limit.conf" 2>/dev/null
+    #   Значення — одразу ліміт цього запуску: зміна файлу посеред гри змушує MangoHud перечитати
+    #   налаштування й перезапустити журнал, і на цьому гра падала (Stellar Blade, Indiana Jones)
+    START_CAP="$(timeout 5 python3 "$DIR/autofps_common.py" start_cap "$APPID" "${AUTOFPS_EXT_FG:-0}" 2>/dev/null | tr -cd '0-9')"
+    [ "${OPTI_LL:-0}" != 0 ] && [ "${OPTI_LL:-0}" = "${START_CAP:-0}" ] && START_CAP=0   # ліміт тримає OptiScaler
+    printf 'fps_limit=%03d\n' "$((10#${START_CAP:-0}))" >"$CACHE/mangohud_limit.conf" 2>/dev/null
+    log "ліміт MangoHud на старт: ${START_CAP:-0}"
     export MANGOHUD_CONFIGFILE="$CACHE/mangohud_limit.conf"
     export MANGOHUD_CONFIG="read_cfg,autostart_log=1,log_interval=250,log_duration=0,output_folder=$CACHE/logs,alpha=0.0,background_alpha=0.0"
   else
