@@ -52,7 +52,9 @@ REF_GAMES = {"3764200", "2246340", "3357650", "2638890", "2054970"}
 PROXY = {"1174180": "winmm.dll"}          # RDR2: dxgi.dll не вантажиться
 # ігри, де «direct» дає звичайний AMD FSR 3.1, а не HLX (перевірено: Control 03.12 — «requested: AMD's original»)
 PREFER_SCALER = {"3669870"}
-VK_INI = {"Upscalers.VulkanUpscaler": "ffx_12"}     # FSR 4 через міст Vulkan→DX12 (vkd3d-proton)
+# FSR 4 через міст Vulkan→DX12 (vkd3d-proton); LatencyFlex (за замовчуванням з Reflex-входом) на APU,
+# що впирається в ліміт живлення, ще й тримає чергу GPU короткою — без нього більше FPS
+VK_INI = {"Upscalers.VulkanUpscaler": "ffx_12", "fakenvapi.ForceReflex": "1"}
 
 
 def scaler_has_vk(pkg):

@@ -169,6 +169,43 @@ def fix_feral(path, scr, appid=None, res_file=None, log=print):
     return changed
 
 
+IDTECH_KV = re.compile(r'^(\s*)(r_(?:render|window)(?:Width|Height))\s+"?(\d+)"?\s*$')
+
+
+def fix_idtech(path, log=print):
+    """id Tech (Indiana Jones, Doom): r_renderWidth/Height — вихід апскейлера гри. Менший за вікно —
+    картинку масштабує ще й gamescope (подвійне масштабування, мило й зайва робота). Вирівнюємо з вікном;
+    чіткість і FPS тоді регулює апскейлер (FSR 4 / XeSS), а не друга розтяжка."""
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+    except OSError:
+        return 0
+    vals = {}
+    for ln in lines:
+        m = IDTECH_KV.match(ln)
+        if m:
+            vals[m.group(2)] = int(m.group(3))
+    ww, wh = vals.get("r_windowWidth"), vals.get("r_windowHeight")
+    rw, rh = vals.get("r_renderWidth"), vals.get("r_renderHeight")
+    if not (ww and wh and rw and rh) or (rw, rh) == (ww, wh):
+        return 0
+    want = {"r_renderWidth": ww, "r_renderHeight": wh}
+    out = []
+    for ln in lines:
+        m = IDTECH_KV.match(ln)
+        if m and m.group(2) in want:
+            nl = "\r\n" if ln.endswith("\r\n") else "\n"
+            ln = f'{m.group(1)}{m.group(2)} "{want[m.group(2)]}"{nl}'
+        out.append(ln)
+    tmp = path + ".autofps.tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.writelines(out)
+    os.replace(tmp, path)
+    log(f"роздільність id Tech: вихід {rw}×{rh} → {ww}×{wh} (без подвійного масштабування)")
+    return 1
+
+
 def run(appid, args, drm=None, compat=None, log=print, restore=False):
     """restore=True — після виходу з гри: роздільність у грі назад під екран консолі (16:10)."""
     if C.load_json(C.SETTINGS_FILE, {}).get("dock_auto", True) is False:
@@ -187,6 +224,9 @@ def run(appid, args, drm=None, compat=None, log=print, restore=False):
         for ini in glob.glob(os.path.join(user, "AppData", "Local", "*", "Saved", "Config", "*",
                                           "GameUserSettings.ini")):
             n += fix_ini(ini, scr, appid, res_file, log)
+        if not restore:
+            for cfg in glob.glob(os.path.join(user, "Saved Games", "*", "*", "base", "*Config.local")):
+                n += fix_idtech(cfg, log)
     install = os.environ.get("AUTOFPS_INSTALL") or None
     for a in ([] if install else args):
         m = re.search(r"(.*/steamapps/common/[^/]+)", a)
