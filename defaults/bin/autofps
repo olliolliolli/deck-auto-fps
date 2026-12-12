@@ -101,6 +101,23 @@ fi
 #     (MAKO_* є і з вимкненим рендерером)
 AUTOFPS_EXT_FG=0
 AUTOFPS_FG_TOOL=""
+# PoE2 на власному Vulkan-рендерері закривається з шаром MAKO на першому кадрі (перевірено 12.12.2026:
+# без MAKO — працює, на DirectX 12 через vkd3d — працює з MAKO). Вимикаємо шар лише для Vulkan.
+if [ "$APPID" = 2694490 ] && [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ]; then
+  _poe_ini="${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/Steam/steamapps/compatdata/$APPID}/pfx/drive_c/users/steamuser/Documents/My Games/Path of Exile 2/poe2_production_Config.ini"
+  _poe_r="$(sed -n 's/^[[:space:]]*renderer_type[[:space:]]*=//p' "$_poe_ini" 2>/dev/null | tr -d '\r[:space:]' | head -1)"
+  case "$_poe_r" in
+    DirectX12|DirectX11) ;;
+    *)
+      _l=":${VK_INSTANCE_LAYERS:-}:"
+      while [[ "$_l" == *":VK_LAYER_MAKO_render:"* ]]; do _l="${_l/:VK_LAYER_MAKO_render:/:}"; done
+      _l="${_l#:}"; _l="${_l%:}"
+      if [ -n "$_l" ]; then export VK_INSTANCE_LAYERS="$_l"; else unset VK_INSTANCE_LAYERS; fi
+      unset ENABLE_MAKO; export DISABLE_MAKO=1
+      log "MAKO вимкнено: PoE2 на Vulkan (${_poe_r:-типово}) закривається з MAKO. Генерація кадрів — у режимі DirectX 12 (налаштування гри → Graphics → Renderer)"
+      _POE_WARN=1 ;;
+  esac
+fi
 if [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ]; then AUTOFPS_EXT_FG=1; AUTOFPS_FG_TOOL=mako; fi
 if [ -n "$LSFGVK_PROFILE$LSFGVK_CONFIG$LSFG_PROCESS" ] || [ "$ENABLE_LSFG" = "1" ]; then
   log "увага: у грі шар Lossless (Decky LSFG-VK) — AutoFPS його не підтримує й генерацію не враховує"
@@ -110,6 +127,7 @@ export AUTOFPS_EXT_FG AUTOFPS_FG_TOOL
 # --- Battle.net буває лише в одному екземплярі: якщо він уже працює (запущений без MAKO), гра
 #     стартує з ним і не отримає шар MAKO — попереджаємо (плагін покаже тост)
 rm -f "$CACHE/launcher_warn.json" 2>/dev/null
+[ "${_POE_WARN:-0}" = 1 ] && printf '{"t":%d,"appid":"%s","launcher":"poe2_vulkan"}\n' "$(date +%s)" "$APPID" >"$CACHE/launcher_warn.json" 2>/dev/null
 if [ -n "$NEXUS_ID" ] && pgrep -f 'xodus-nexus\.bin' >/dev/null 2>&1; then
   # друга копія Nexus передає першій лише кілька змінних — MAKO, MangoHud і ліміт до гри не дійдуть
   log "Nexus уже працює — MAKO / MangoHud / ліміт FPS не потраплять у гру (закрий Nexus)"
@@ -316,7 +334,7 @@ FAST_FILE="$CFG/fast_$APPID"
 if [ "$DUR" -ge "$FAST_EXIT" ] || [ "$IS_LAUNCHER" = 1 ]; then
   rm -f "$FAST_FILE" 2>/dev/null
 else
-  FAST_N="$(tr -cd '0-9' <"$FAST_FILE" 2>/dev/null | head -c 3)"
+  FAST_N="$( { tr -cd '0-9' <"$FAST_FILE"; } 2>/dev/null | head -c 3)"
   FAST_N=$(( 10#${FAST_N:-0} + 1 ))
   echo "$FAST_N" >"$FAST_FILE"
   log "швидке закриття №$FAST_N поспіль"

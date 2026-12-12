@@ -1564,7 +1564,15 @@ def find_compat(appid):
     return os.path.join(C.HOME, ".local/share/Steam/steamapps/compatdata", appid)
 
 
-def _why_not_found(appid, compat, install=None):
+def _windows_game(compat, args=()):
+    """Гра через Proton: префікс уже є або в команді запуску є proton / .exe (на першому запуску
+    Proton створює pfx уже після старту обгортки)."""
+    if os.path.isdir(os.path.join(compat, "pfx")):
+        return True
+    return any(os.path.basename(str(a)) == "proton" or str(a).lower().endswith(".exe") for a in args or ())
+
+
+def _why_not_found(appid, compat, install=None, args=()):
     """Зрозуміла причина, чому файл графіки не знайдено, і що зробити користувачу."""
     if _encrypted_settings(compat):
         return ("settings_encrypted", "Гра шифрує свій файл графіки — змінити його не можна. Підбираю FPS, "
@@ -1581,7 +1589,17 @@ def _why_not_found(appid, compat, install=None):
                     "натисни «Зібрати діагностику» і надішли розробнику")
     except Exception:  # noqa: BLE001
         pass
-    if not os.path.isdir(os.path.join(compat, "pfx")):
+    try:
+        import generic_settings as G
+        if _windows_game(compat, args) and any(str(p).startswith("pfx:") for p in G.db_paths(appid)):
+            if not (os.path.isdir(os.path.join(compat, "pfx")) and G._db_files(compat, install, appid)):
+                return ("settings_not_created", "Гра ще не створила файл налаштувань (перший запуск) — "
+                        "з наступного запуску AutoFPS підбере графіку")
+            return ("settings_unreadable", "Файл налаштувань гри є, але формат невідомий — "
+                    "натисни «Зібрати діагностику» і надішли розробнику")
+    except Exception:  # noqa: BLE001
+        pass
+    if not _windows_game(compat, args):
         return ("native_unsupported", "Нативна Linux-версія гри: її файл налаштувань графіки ще не "
                 "підтримується (або гра ще не зберегла налаштування). Натисни «Повідомити про "
                 "проблему» — додам; поки працює підбір FPS")
@@ -1664,7 +1682,7 @@ def run(appid, args, device=None, log=print):
                 entry.pop(k, None)
         entry["engine"] = "unknown"
         entry["checked_at"] = int(time.time())
-        reason, note = _why_not_found(appid, compat, install)
+        reason, note = _why_not_found(appid, compat, install, args)
         entry["reason"], entry["note"] = reason, note
         log(f"графіка: {reason} — {note}")
         C.save_json(C.TUNE_FILE, tune)

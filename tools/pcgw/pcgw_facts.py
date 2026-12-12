@@ -8,6 +8,9 @@ NO = {"", "false", "unknown", "none", "n/a", "no"}
 NOT_AC = {"steam", "vmprotect", "crackproof", "starforce mmog", "denuvo", "denuvo anti-tamper"}
 
 
+# Онлайн-ігри GGG: клієнтського античиту немає, але правила забороняють змінювати клієнт
+MANUAL = {"2694490": {"ac": "GGG, лише онлайн"}, "238960": {"ac": "GGG, лише онлайн"}}
+
 def main():
     db = {}
     with open(SRC, encoding="utf-8") as f:
@@ -40,6 +43,8 @@ def main():
             if rec:
                 for a in r["appids"]:
                     db.setdefault(a, {}).update(rec)
+    for a, rec in MANUAL.items():                 # те, чого немає в PCGamingWiki
+        db.setdefault(a, {}).update(rec)
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(db, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     print(len(db), "ігор")

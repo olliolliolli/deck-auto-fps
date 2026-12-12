@@ -2994,7 +2994,17 @@ class Plugin:
                 warn_now = str(warn.get("appid")) == self.appid and int(warn.get("t", 0)) >= int(self.game_started) - 5
             except (TypeError, ValueError):
                 warn_now = False
-            if warn_now and warn.get("launcher") == "nexus":
+            try:
+                hg = H.load_game(self.appid)
+                if not hg.get("enabled") and int(hg.get("ac_off_t", 0)) >= int(self.game_started) - 120:
+                    self._notify("AutoFPS: FSR 4 Lite вимкнено", f"{hg.get('name') or self.appid}: {hg.get('error')}")
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"hlx ac notice: {e!r}")
+            if warn_now and warn.get("launcher") == "poe2_vulkan":
+                self._notify("AutoFPS: MAKO вимкнено в PoE2",
+                             "На Vulkan гра закривається з MAKO. Для генерації кадрів: Options → Graphics → "
+                             "Renderer → DirectX 12, потім перезапусти гру")
+            elif warn_now and warn.get("launcher") == "nexus":
                 self._notify("AutoFPS: Nexus уже був відкритий",
                              "Гра стартувала через відкритий Nexus — MAKO, ліміт FPS і заміри до неї не дійдуть. "
                              "Закрий Nexus повністю й запускай гру з бібліотеки Steam")
