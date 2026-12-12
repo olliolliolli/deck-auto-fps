@@ -1,0 +1,81 @@
+"""0.85: PoE2 — без хибного «нативна Linux-версія», MAKO лише на DX12, FSR 4 Lite лише з явної згоди."""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "defaults", "bin"))
+import autofps_common as C  # noqa: E402
+import autotune as A  # noqa: E402
+
+WRAPPER = os.path.join(ROOT, "defaults", "bin", "autofps")
+PROTON_ARGS = ["/x/steam-launch-wrapper", "--", "/home/deck/.local/share/Steam/compatibilitytools.d/P/proton",
+               "waitforexitandrun", "/home/deck/.local/share/Steam/steamapps/common/Path of Exile 2/PathOfExileSteam.exe"]
+
+
+class WhyNotFound(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_first_run_proton_is_not_native(self):
+        compat = os.path.join(self.tmp, "compatdata", "2694490")      # pfx ще немає
+        r = A._why_not_found("2694490", compat, None, PROTON_ARGS)
+        self.assertEqual(r[0], "settings_not_created")
+
+    def test_first_run_proton_unknown_game(self):
+        compat = os.path.join(self.tmp, "compatdata", "123")
+        self.assertEqual(A._why_not_found("123", compat, None, PROTON_ARGS)[0], "unsupported")
+
+    def test_real_native_game(self):
+        compat = os.path.join(self.tmp, "compatdata", "5")
+        r = A._why_not_found("5", compat, None, ["/home/deck/.local/share/Steam/steamapps/common/G/game.x86_64"])
+        self.assertEqual(r[0], "native_unsupported")
+
+
+class GggRisk(unittest.TestCase):
+    def test_poe_marked_as_online_risk(self):
+        for a in ("2694490", "238960"):
+            self.assertIn("GGG", C.game_facts(a).get("ac", ""))
+
+
+def _guard_script():
+    with open(WRAPPER, encoding="utf-8") as f:
+        s = f.read()
+    m = re.search(r"(# PoE2 на власному Vulkan-рендерері.*?\nfi\n)", s, re.S)
+    return m.group(1)
+
+
+@unittest.skipUnless(shutil.which("bash") and sys.platform != "win32", "потрібен bash")
+class MakoGuard(unittest.TestCase):
+    def run_guard(self, renderer):
+        tmp = tempfile.mkdtemp()
+        if renderer is not None:
+            d = os.path.join(tmp, "pfx", "drive_c", "users", "steamuser", "Documents", "My Games", "Path of Exile 2")
+            os.makedirs(d)
+            with open(os.path.join(d, "poe2_production_Config.ini"), "w") as f:
+                f.write(f"﻿[DISPLAY]\r\nrenderer_type={renderer}\r\n")
+        script = ("log() { echo \"LOG $*\"; }\nAPPID=2694490\n" + _guard_script() +
+                  'echo "E=${ENABLE_MAKO:-} D=${DISABLE_MAKO:-} L=${VK_INSTANCE_LAYERS:-}"\n')
+        env = dict(os.environ, ENABLE_MAKO="1", STEAM_COMPAT_DATA_PATH=tmp,
+                   VK_INSTANCE_LAYERS="VK_LAYER_MAKO_render:VK_LAYER_MANGOHUD_overlay_x86_64")
+        env.pop("DISABLE_MAKO", None)
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True).stdout
+
+    def test_vulkan_disables_mako(self):
+        out = self.run_guard("Vulkan")
+        self.assertIn("E= D=1 L=VK_LAYER_MANGOHUD_overlay_x86_64", out)
+
+    def test_no_config_disables_mako(self):
+        self.assertIn("D=1", self.run_guard(None))
+
+    def test_dx12_keeps_mako(self):
+        out = self.run_guard("DirectX12")
+        self.assertIn("E=1 D= L=VK_LAYER_MAKO_render", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
