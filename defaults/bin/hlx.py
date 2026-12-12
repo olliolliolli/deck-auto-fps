@@ -934,7 +934,8 @@ def ensure(appid, log=print):
     elif ac:
         remove(appid, log)
         g = load_game(appid)
-        g.update(enabled=False, error=f"у грі античит ({ac}) — FSR 4 вимкнено")
+        g.update(enabled=False, ac_off_t=int(time.time()),
+                 error=f"{ac}: FSR 4 Lite вимкнено. Увімкнути — вкладка FSR 4 → «на свій ризик»")
         save_game(appid, g)
         return None, ""
     cur = installed_version()

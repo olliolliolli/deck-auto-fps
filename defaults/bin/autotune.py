@@ -1592,8 +1592,11 @@ def _why_not_found(appid, compat, install=None, args=()):
     try:
         import generic_settings as G
         if _windows_game(compat, args) and any(str(p).startswith("pfx:") for p in G.db_paths(appid)):
-            return ("settings_not_created", "Гра ще не створила файл налаштувань (перший запуск) — "
-                    "з наступного запуску AutoFPS підбере графіку")
+            if not (os.path.isdir(os.path.join(compat, "pfx")) and G._db_files(compat, install, appid)):
+                return ("settings_not_created", "Гра ще не створила файл налаштувань (перший запуск) — "
+                        "з наступного запуску AutoFPS підбере графіку")
+            return ("settings_unreadable", "Файл налаштувань гри є, але формат невідомий — "
+                    "натисни «Зібрати діагностику» і надішли розробнику")
     except Exception:  # noqa: BLE001
         pass
     if not _windows_game(compat, args):
