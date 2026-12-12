@@ -67,6 +67,7 @@ type Tune = {
 };
 
 type Status = {
+  ue5_crashed?: boolean;
   fg_launchers?: { mako?: string };
   device: { id: string; label: string; tiers: number[]; max_hz: number; quality_target: number; res: [number, number]; vrr?: boolean };
   settings: Settings;
@@ -335,7 +336,8 @@ const getStatus = callable<[appid?: number | null], Status>("get_status");
 const setSetting = callable<[key: string, value: unknown], boolean>("set_setting");
 const makoCapSaved = callable<[rec: { profile: string; mode: string; orig: number; ours: number }], boolean>("mako_cap_saved");
 const makoCapResult = callable<[ok: boolean, err: string], boolean>("mako_cap_result");
-const makoCapPending = callable<[], { profile: string; mode: string; orig: number; ours: number } | null>("mako_cap_pending");
+const makoCapPending = callable<[], { recs?: Record<string, { profile: string; mode: string; orig: number; ours: number }> } | null>("mako_cap_pending");
+const makoCapResend = callable<[], boolean>("mako_cap_resend");
 const makoCapCleared = callable<[], boolean>("mako_cap_cleared");
 const reprobe = callable<[], boolean>("reprobe");
 const startTuning = callable<[], boolean>("start_tuning");
@@ -1344,7 +1346,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         <ToggleField
           label="UE5 твік"
           description="Ігри на Unreal Engine 5: кеш шейдерів, рівніший кадр, дешевші важкі ефекти (Engine.ini). Якщо гра впаде з ним, AutoFPS сам вимкне твік для неї. З наступного запуску гри"
-          checked={s.ue5_tweak !== false}
+          checked={s.ue5_tweak !== false && !st.ue5_crashed}
           onChange={(v: boolean) => update("ue5_tweak", v)}
         />
       </PanelSectionRow>
@@ -2730,45 +2732,70 @@ export default definePlugin(() => {
   const onToast = (title: string, body: string) => toaster.toast({ title, body });
   addEventListener<[string, string]>("autofps_toast", onToast);
 
-  // Ліміт справжніх кадрів через обмежувач MAKO (base_fps_cap) — діє посеред гри, без MangoHud
+  // Ліміт справжніх кадрів через обмежувач MAKO (base_fps_cap) — діє посеред гри, без MangoHud.
+  // Запис і повернення виконуються по черзі (повернення не обжене запис).
   type CapRec = { profile: string; mode: string; orig: number; ours: number };
+  let capChain: Promise<unknown> = Promise.resolve();
+  const serial = (fn: () => Promise<unknown>) => {
+    capChain = capChain.then(fn, fn);
+  };
   const capFields = async (appid: string, ac: boolean) => {
-    const pr = await makoCall<{ current_profile?: string; profile_details?: { profile_name: string; steam_app_id: string | number | null }[] }>("get_profiles");
-    const profile = pr?.profile_details?.find((d) => String(d.steam_app_id) === appid)?.profile_name ?? pr?.current_profile ?? "mako";
-    const cfg = await makoCall<{ separate_power_modes?: boolean; config?: Record<string, unknown> }>("get_profile_config", profile, ac ? "docked" : "handheld");
-    const mode = cfg?.separate_power_modes ? (ac ? "docked" : "handheld") : "shared";
+    let profile = "";
+    try {
+      // профіль, який рендерер MAKO справді застосував до гри (може відрізнятися від прив'язки за appid)
+      const rt = await makoCall<{ contexts?: { requested?: { name?: string } }[] }>("get_runtime_status", "", appid);
+      profile = rt?.contexts?.[0]?.requested?.name ?? "";
+    } catch {
+      /* старіший MAKO — запасний спосіб нижче */
+    }
+    if (!profile) {
+      const pr = await makoCall<{ current_profile?: string; profile_details?: { profile_name: string; steam_app_id: string | number | null }[] }>("get_profiles");
+      profile = pr?.profile_details?.find((d) => String(d.steam_app_id) === appid)?.profile_name ?? pr?.current_profile ?? "mako";
+    }
+    const probe = await makoCall<{ separate_power_modes?: boolean }>("get_profile_config", profile, "shared");
+    const mode = probe?.separate_power_modes ? (ac ? "docked" : "handheld") : "shared";
+    const cfg = await makoCall<{ config?: Record<string, unknown> }>("get_profile_config", profile, mode);
     return { profile, mode, cfg: cfg?.config ?? {} };
   };
-  const onMakoCap = async (ev: { appid: string; cap: number; ac: boolean }) => {
-    try {
-      const { profile, mode, cfg } = await capFields(ev.appid, ev.ac);
-      if (cfg.adaptive || cfg.dynamic_cadence_recovery) {
-        await makoCapResult(false, "adaptive");
-        return;
+  const onMakoCap = (ev: { appid: string; cap: number; ac: boolean }) =>
+    serial(async () => {
+      try {
+        const { profile, mode, cfg } = await capFields(ev.appid, ev.ac);
+        if (cfg.adaptive || cfg.dynamic_cadence_recovery) {
+          await makoCapResult(false, "adaptive");
+          return;
+        }
+        await makoCapSaved({ profile, mode, orig: Number(cfg.base_fps_cap ?? 0), ours: ev.cap });
+        const u = await makoCall<{ success?: boolean; error?: string; config?: Record<string, unknown> }>(
+          "update_profile_config_fields", profile, { base_fps_cap: ev.cap }, mode);
+        const okVal = u?.config ? Number(u.config.base_fps_cap ?? -1) === ev.cap : true;   // MAKO може мовчки обнулити
+        await makoCapResult(u?.success !== false && okVal, u?.error ?? (okVal ? "" : "MAKO обнулив ліміт"));
+      } catch (e) {
+        await makoCapResult(false, String(e)).catch(() => false);
       }
-      await makoCapSaved({ profile, mode, orig: Number(cfg.base_fps_cap ?? 0), ours: ev.cap });
-      const u = await makoCall<{ success?: boolean; error?: string }>("update_profile_config_fields", profile, { base_fps_cap: ev.cap }, mode);
-      await makoCapResult(u?.success !== false, u?.error ?? "");
-    } catch (e) {
-      await makoCapResult(false, String(e)).catch(() => false);
-    }
-  };
-  const onMakoCapRestore = async (rec: CapRec | null) => {
-    if (!rec || !rec.profile) return;
-    try {
-      const cfg = await makoCall<{ config?: Record<string, unknown> }>("get_profile_config", rec.profile, rec.mode === "shared" ? "handheld" : rec.mode);
-      // гравець сам змінив ліміт у MAKO — не чіпаємо
-      if (Number(cfg?.config?.base_fps_cap ?? 0) === Number(rec.ours)) {
-        await makoCall("update_profile_config_fields", rec.profile, { base_fps_cap: Number(rec.orig) || 0 }, rec.mode);
+    });
+  const onMakoCapRestore = (data: { recs?: Record<string, CapRec> } | null) =>
+    serial(async () => {
+      const recs = Object.values(data?.recs ?? {});
+      if (!recs.length) return;
+      let ok = true;
+      for (const rec of recs) {
+        try {
+          const cfg = await makoCall<{ config?: Record<string, unknown> }>("get_profile_config", rec.profile, rec.mode);
+          // гравець сам змінив ліміт у MAKO — не чіпаємо
+          if (Number(cfg?.config?.base_fps_cap ?? 0) === Number(rec.ours)) {
+            await makoCall("update_profile_config_fields", rec.profile, { base_fps_cap: Number(rec.orig) || 0 }, rec.mode);
+          }
+        } catch {
+          ok = false;                        // MAKO недоступний — спробуємо при наступному старті
+        }
       }
-      await makoCapCleared();
-    } catch {
-      /* MAKO недоступний — спробуємо при наступному старті */
-    }
-  };
+      if (ok) await makoCapCleared();
+    });
   addEventListener<[{ appid: string; cap: number; ac: boolean }]>("autofps_mako_cap", onMakoCap);
-  addEventListener<[CapRec | null]>("autofps_mako_cap_restore", onMakoCapRestore);
+  addEventListener<[{ recs?: Record<string, CapRec> } | null]>("autofps_mako_cap_restore", onMakoCapRestore);
   makoCapPending().then((r) => r && onMakoCapRestore(r)).catch(() => undefined);
+  makoCapResend().catch(() => undefined);
 
   // Кнопки Steam / «…» (меню Steam): наступна зміна ліміту FPS — вибір гравця, а не Steam
   let keyReg: any = null;

@@ -131,5 +131,91 @@ class UeCrash(unittest.TestCase):
         self.assertIn("ue5_tweak", C.PER_GAME_KEYS)
 
 
+class MainCapLogic(unittest.TestCase):
+    """Логіка _mako_cap_check у main.py: очікування рендерера, повтор події, м'який / жорсткий провал."""
+    def setUp(self):
+        import logging
+        import types
+        d = types.ModuleType("decky")
+        d.logger = logging.getLogger("t")
+        d.DECKY_USER_HOME = os.path.expanduser("~")
+        d.DECKY_PLUGIN_DIR = ROOT
+
+        async def _emit(*a, **k):
+            pass
+        d.emit = _emit
+        sys.modules.setdefault("decky", d)
+        sys.path.insert(0, ROOT)
+        import main
+        self.main = main
+        self.tmp = tempfile.mkdtemp()
+        for name, val in (("MAKO_CAP_FILE", os.path.join(self.tmp, "cap.json")),
+                          ("GAMES_FILE", os.path.join(self.tmp, "games.json"))):
+            pt = mock.patch.object(main, name, val)
+            pt.start()
+            self.addCleanup(pt.stop)
+        p = main.Plugin.__new__(main.Plugin)
+        p.appid, p.games, p.ac = "7", {}, False
+        p.events_out = []
+        p._emit = lambda n, *a: p.events_out.append(n)
+        p._notify = lambda *a: p.events_out.append("toast")
+        self.p = p
+
+    def test_waits_for_renderer_then_live(self):
+        p, t0 = self.p, 1000.0
+        with mock.patch("time.time", return_value=t0):
+            p._mako_cap_request(40)
+        self.assertEqual(p.events_out, ["autofps_mako_cap"])
+        p.mako_cap_ack = True
+        with mock.patch.object(M, "cap_state", return_value="unknown"):
+            for dt in (5, 30, 60):
+                p._mako_cap_check(t0 + dt)
+        self.assertIsNone(p.limit_live)
+        self.assertNotIn("mako_cap_off", p.games.get("7", {}))
+        with mock.patch.object(M, "cap_state", return_value="live"):
+            p._mako_cap_check(t0 + 65)
+        self.assertTrue(p.limit_live)
+
+    def test_resend_without_ack(self):
+        p, t0 = self.p, 1000.0
+        with mock.patch("time.time", return_value=t0):
+            p._mako_cap_request(40)
+        for dt in (6, 11, 16, 21, 40):
+            p._mako_cap_check(t0 + dt)
+        self.assertEqual(p.events_out.count("autofps_mako_cap"), 4)
+        self.assertIsNone(p.limit_live)
+
+    def test_pending_soft_fail_restores_without_off(self):
+        p, t0 = self.p, 1000.0
+        with mock.patch("time.time", return_value=t0):
+            p._mako_cap_request(40)
+        p.mako_cap_ack = True
+        with mock.patch.object(M, "cap_state", return_value="pending"):
+            p._mako_cap_check(t0 + 5)
+            p._mako_cap_check(t0 + 40)
+        self.assertFalse(p.limit_live)
+        self.assertIn("autofps_mako_cap_restore", p.events_out)
+        self.assertNotIn("mako_cap_off", p.games.get("7", {}))
+
+    def test_restart_hard_fail(self):
+        p, t0 = self.p, 1000.0
+        with mock.patch("time.time", return_value=t0):
+            p._mako_cap_request(40)
+        p.mako_cap_ack = True
+        with mock.patch.object(M, "cap_state", return_value="restart"):
+            p._mako_cap_check(t0 + 5)
+        self.assertTrue(p.games["7"]["mako_cap_off"])
+        self.assertIn("autofps_mako_cap_restore", p.events_out)
+
+    def test_ac_change_resends(self):
+        p = self.p
+        p._mako_cap_request(40)
+        p._mako_cap_request(40)
+        self.assertEqual(p.events_out.count("autofps_mako_cap"), 1)
+        p.ac = True
+        p._mako_cap_request(40)
+        self.assertEqual(p.events_out.count("autofps_mako_cap"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

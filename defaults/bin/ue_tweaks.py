@@ -33,8 +33,8 @@ TWEAKS = [
     ("r.ShaderPipelineCache.Enabled", "1"),
     ("r.PSOPrecaching", "1"),
     ("r.CreateShadersOnLoad", "1"),
-    ("D3D12.PSO.DiskCache", "1"),
-    ("D3D12.PSO.DriverOptimizedDiskCache", "1"),
+    # D3D12.PSO.DiskCache / DriverOptimizedDiskCache прибрано (0.86): під vkd3d-proton свій кеш, а файли
+    # *.ushaderprecache від попереднього запуску збігались із падіннями EXODUS
     # рівніший час кадру
     ("r.OneFrameThreadLag", "1"),
     # дешеві ефекти, яких на 7–8" екрані майже не видно
@@ -211,8 +211,9 @@ def crash_check(appid, started, log=print):
     if i < 0:
         return False
     crashes = os.path.join(norm[:i], "Saved", "Crashes")
+    # лише падіння в перші 5 хв: UE під Proton часто «падає» на виході — це не через твік
     new = [d for d in glob.glob(os.path.join(crashes, "*"))
-           if os.path.isdir(d) and os.path.getmtime(d) >= float(started) - 2]
+           if os.path.isdir(d) and float(started) - 2 <= os.path.getmtime(d) <= float(started) + 300]
     if not new:
         return False
     remove_from(path)
