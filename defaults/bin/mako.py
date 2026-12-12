@@ -133,6 +133,63 @@ def profile(ac=False, appid=None):
     return _profile(C.read_text(CONF), "docked" if ac else "handheld", appid)
 
 
+RUNTIME_DIR = os.path.join(os.path.dirname(CONF), "runtime-state")
+
+
+def has_base_cap():
+    """MAKO 5.5+ має base_fps_cap — обмежувач справжніх кадрів гри перед генерацією."""
+    return re.search(r"^\s*base_fps_cap\s*=", C.read_text(CONF), re.M) is not None
+
+
+def cap_usable(ac=False, appid=None):
+    """Чи можна вести ліміт через base_fps_cap: ключ є, а Adaptive / Dynamic Cadence Recovery вимкнені
+    (зміна cap вимикає DCR у MAKO — у такому разі не чіпаємо)."""
+    if not has_base_cap():
+        return False
+    p = profile(ac, appid) or {}
+    return not p.get("adaptive") and not p.get("dynamic_cadence_recovery")
+
+
+def _alive(pid):
+    return os.path.exists(f"/proc/{pid}")
+
+
+def runtime_state():
+    """Свіжий стан рендерера MAKO живої гри (runtime-state/<pid>-…-frame-generation-….json) або None."""
+    import glob
+    best = None
+    for p in glob.glob(os.path.join(RUNTIME_DIR, "*.json")):
+        d = C.load_json(p, None)
+        if not isinstance(d, dict) or d.get("role") not in (None, "frame-generation"):
+            continue
+        try:
+            pid = int(d.get("pid") or 0)
+            upd = int(d.get("updated_unix_ms") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0 and _alive(pid) and (best is None or upd > int(best.get("updated_unix_ms") or 0)):
+            best = d
+    return best
+
+
+def cap_state(want):
+    """live | pending | restart | adaptive | unsupported | unknown — чи діє base_fps_cap=want у грі."""
+    st = runtime_state()
+    if not st:
+        return "unknown"
+    req, app, pend = st.get("requested") or {}, st.get("applied") or {}, st.get("pending") or {}
+    if "base_fps_cap" not in req and "base_fps_cap" not in app:
+        return "unsupported"
+    if req.get("adaptive") or req.get("dynamic_cadence_recovery"):
+        return "adaptive"
+    try:
+        if int(app.get("base_fps_cap", -1)) == int(want):
+            return "live"
+    except (TypeError, ValueError):
+        pass
+    return "restart" if pend.get("process_restart") else "pending"
+
+
 def multiplier(ac=False, appid=None):
     """Скільки кадрів на екрані на один кадр гри з MAKO (1 — генерацію вимкнено)."""
     p = _profile(C.read_text(CONF), "docked" if ac else "handheld", appid)

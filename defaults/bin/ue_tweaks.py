@@ -33,8 +33,8 @@ TWEAKS = [
     ("r.ShaderPipelineCache.Enabled", "1"),
     ("r.PSOPrecaching", "1"),
     ("r.CreateShadersOnLoad", "1"),
-    ("D3D12.PSO.DiskCache", "1"),
-    ("D3D12.PSO.DriverOptimizedDiskCache", "1"),
+    # D3D12.PSO.DiskCache / DriverOptimizedDiskCache прибрано (0.86): під vkd3d-proton свій кеш, а файли
+    # *.ushaderprecache від попереднього запуску збігались із падіннями EXODUS
     # рівніший час кадру
     ("r.OneFrameThreadLag", "1"),
     # дешеві ефекти, яких на 7–8" екрані майже не видно
@@ -198,8 +198,34 @@ def apply_to(path, tweaks=None, begin=BEGIN, end=END, lock=True):
     return len(add)
 
 
+def crash_check(appid, started, log=print):
+    """Гра на Unreal упала (новий звіт у Saved/Crashes) після нашого твіку — вимкнути твік для неї.
+    Wine-падіння не дають coredump, а UE завжди пише звіт UECC-* у теку Crashes."""
+    state = C.load_json(STATE_FILE, {})
+    e = state.get(str(appid)) or {}
+    path = e.get("path") or ""
+    if not e.get("applied") or not path or int(e.get("t", 0)) < float(started) - 180:
+        return False
+    norm = path.replace("\\", "/")
+    i = norm.find("/Saved/")
+    if i < 0:
+        return False
+    crashes = os.path.join(norm[:i], "Saved", "Crashes")
+    # лише падіння в перші 5 хв: UE під Proton часто «падає» на виході — це не через твік
+    new = [d for d in glob.glob(os.path.join(crashes, "*"))
+           if os.path.isdir(d) and float(started) - 2 <= os.path.getmtime(d) <= float(started) + 300]
+    if not new:
+        return False
+    remove_from(path)
+    e.update(applied=False, crashed=int(time.time()), crash_dir=os.path.basename(new[0]))
+    state[str(appid)] = e
+    C.save_json(STATE_FILE, state)
+    log(f"UE5 твік: гра {appid} упала з ним ({os.path.basename(new[0])}) — для неї вимкнено")
+    return True
+
+
 def run_ue(cmd, appid, args, log=print):
-    settings = C.load_json(C.SETTINGS_FILE, {})
+    settings = C.settings_for(str(appid))
     state = C.load_json(STATE_FILE, {})
     entry = state.get(str(appid), {})
     install = T.find_install(args) or entry.get("install")
@@ -207,10 +233,11 @@ def run_ue(cmd, appid, args, log=print):
         return
     compat = T.find_compat(str(appid))
     path = engine_ini(install, compat) or entry.get("path")
-    want = cmd == "apply" and settings.get("ue5_tweak", True) and not entry.get("restore_pending")
+    want = cmd == "apply" and settings.get("ue5_tweak", True) and not entry.get("restore_pending") \
+        and not entry.get("crashed")
     if not want:
         if remove_from(path):
-            log(f"UE5 твік: прибрано з {path}")
+            log(f"UE5 твік: прибрано з {path}" + (" (гра падала з ним)" if entry.get("crashed") else ""))
         if str(appid) in state:
             state[str(appid)].update(applied=False, restore_pending=False)
             C.save_json(STATE_FILE, state)

@@ -47,6 +47,7 @@ APPS_FILE = os.path.join(CFG_DIR, "apps.json")
 # Decky LSFG-VK меню й легкі сцени йшли 120 FPS при CPU 21 Вт. MangoHud бачить лише справжні
 # кадри гри, тож ліміт = базовий FPS, а генерація кадрів множить уже після нього.
 MANGO_LIMIT_FILE = os.path.join(CACHE_DIR, "mangohud_limit.conf")
+MAKO_CAP_FILE = os.path.join(CFG_DIR, "mako_cap.json")    # {profile, mode, orig, ours} — повернути після гри
 _mango_last = [None]
 _mango_lock = [0.0]     # після цього часу (с від епохи) файл посеред гри не змінюємо
 MANGO_LIVE_S = 60       # перша хвилина гри (завантаження) — ще можна
@@ -596,6 +597,12 @@ class Plugin:
 
     def _reset_game_state(self):
         self.applied_key = None
+        self.mako_cap_sent = None
+        self.mako_cap_key = None
+        self.mako_seen_t = None
+        self.mako_cap_ack = False
+        self.limit_live = None
+        self.limit_note = ""
         self.power_user = False
         if isinstance(getattr(self, "settings", None), LayeredSettings):
             self.settings.overlay = {}
@@ -824,6 +831,9 @@ class Plugin:
 
     def _crash_check(self):
         """Гра впала (сигнал, systemd-coredump) — сказати; з обмежувачем OptiScaler — вимкнути його."""
+        if self.appid:
+            appid0, started0 = str(self.appid), float(self.game_started)
+            self._run_io(lambda: self._ue_crash_job(appid0, started0))   # UE пише звіт і без кадрів / CSV
         path = getattr(self.reader, "path", None) or ""
         name = os.path.basename(path)
         comm = re.sub(r"_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d(_summary)?\.csv$", "", name)[:15] if path else ""
@@ -831,6 +841,16 @@ class Plugin:
             return
         appid, started = str(self.appid), float(self.game_started)
         self._run_io(lambda: self._crash_job(appid, started, comm))
+
+    def _ue_crash_job(self, appid, started):
+        try:
+            import ue_tweaks as UE
+            if UE.crash_check(appid, started, log=decky.logger.info):
+                self._notify("AutoFPS: UE5 твік вимкнено для цієї гри",
+                             "Гра впала з ним (звіт у Saved/Crashes). Наступний запуск — без твіку. "
+                             "Увімкнути знову: меню «Гра» → «UE5 твік»")
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"ue crash check: {e!r}")
 
     def _crash_job(self, appid, started, comm):
         try:
@@ -953,6 +973,97 @@ class Plugin:
             return int(self.device["max_hz"] // max(1, self.mult))
         return int(self.base)
 
+    def _real_cap(self):
+        """Ліміт справжніх кадрів гри (без умови «gamescope не тримає»)."""
+        if self.phase == "probe" or not self.base:
+            return 0
+        if self._vrr():
+            return int(self.device["max_hz"] // max(1, self.mult))
+        return int(self.base)
+
+    def _use_mako_cap(self):
+        appid = getattr(self, "appid", None)
+        if not self._mako_active() or not appid:
+            return False
+        if ((getattr(self, "games", None) or {}).get(str(appid)) or {}).get("mako_cap_off"):
+            return False
+        try:
+            return M.cap_usable(bool(getattr(self, "ac", False)), str(appid))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _emit(self, name, *args):
+        emit = getattr(decky, "emit", None)
+        loop = getattr(self, "loop", None)
+        if emit and loop:
+            try:
+                loop.call_soon_threadsafe(lambda: loop.create_task(emit(name, *args)))
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"emit {name}: {e}")
+
+    def _mako_cap_request(self, cap):
+        """Фронтенд запише base_fps_cap у профіль MAKO через API плагіна MAKO (як пресети)."""
+        cap = max(0, min(240, int(cap or 0)))
+        key = (cap, bool(getattr(self, "ac", False)))      # док / зарядка — інший варіант профілю MAKO
+        if key == getattr(self, "mako_cap_key", None):
+            return
+        self.mako_cap_key, self.mako_cap_sent, self.mako_cap_t = key, cap, time.time()
+        self.mako_cap_ack, self.mako_cap_tries, self.mako_seen_t = False, 1, None
+        self.limit_live = None                      # перевіримо за станом рендерера
+        self._mako_cap_emit()
+
+    def _mako_cap_emit(self):
+        self._emit("autofps_mako_cap", {"appid": str(self.appid), "cap": int(self.mako_cap_sent),
+                                        "ac": bool(getattr(self, "ac", False))})
+
+    def _mako_cap_fail(self, hard, why):
+        self.limit_live = False
+        if hard:                                     # MAKO цього не вміє / не дає — назавжди для гри
+            self.games.setdefault(str(self.appid), {})["mako_cap_off"] = True
+            _save_json(GAMES_FILE, self.games)
+        self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))   # наш cap не лишаємо
+        self.limit_note = ("ліміт MAKO не спрацював — з наступного запуску ліміт через MangoHud" if hard
+                           else "ліміт MAKO не підтвердився — у цій грі зараз без обмеження, спробую знову наступного запуску")
+        self._notify("AutoFPS: ліміт MAKO не спрацював",
+                     f"MAKO не застосував обмежувач ({why}). " +
+                     ("З наступного запуску гри ліміт ставитиму через MangoHud" if hard else "Спробую знову наступного запуску"))
+
+    def _mako_cap_check(self, now):
+        cap = getattr(self, "mako_cap_sent", None)
+        if cap is None or getattr(self, "limit_live", None) is not None or now - getattr(self, "mako_cap_t", now) < 3:
+            return
+        if not getattr(self, "mako_cap_ack", False):
+            # фронтенд ще не завантажився (перезапуск Decky) — подія загубилась: повторюємо
+            if getattr(self, "mako_cap_tries", 0) < 4 and now - self.mako_cap_t > 5 * self.mako_cap_tries:
+                self.mako_cap_tries += 1
+                self._mako_cap_emit()
+            elif getattr(self, "mako_cap_tries", 0) >= 4 and now - self.mako_cap_t > 30:
+                self._mako_cap_fail(False, "меню AutoFPS не відповіло")
+            return
+        st = M.cap_state(cap)
+        if st == "live":
+            self.limit_live, self.limit_note = True, ""
+            decky.logger.info(f"MAKO base_fps_cap={cap} діє")
+            return
+        if st == "unknown":                         # рендерер MAKO ще не створив swapchain (буває до ~60 с)
+            self.mako_seen_t = None
+            self.limit_note = "ліміт MAKO діятиме, щойно гра покаже перші кадри"
+            return
+        if getattr(self, "mako_seen_t", None) is None:
+            self.mako_seen_t = now
+        hard = st in ("restart", "unsupported", "adaptive")
+        if not hard and now - self.mako_seen_t < 25:
+            return                                  # pending: MAKO ще перечитує профіль
+        self._mako_cap_fail(hard, st)
+
+    def _ue5_crashed(self):
+        """UE5 твік вимкнено для гри з меню, бо вона з ним падала."""
+        try:
+            import ue_tweaks as UE
+            return bool((_load_json(UE.STATE_FILE, {}).get(str(self._profile_app() or "")) or {}).get("crashed"))
+        except Exception:  # noqa: BLE001
+            return False
+
     def _mako_active(self):
         """У цій грі працює MAKO: VRR, частоту екрана й подачу кадрів веде він, не AutoFPS."""
         return bool((getattr(self, "cur_info", None) or {}).get("ext_fg"))
@@ -1008,16 +1119,27 @@ class Plugin:
         key = (out, self.phase == "probe", self._vrr(), self._mango_cap_value(), self.sfg, self.mult,
                d.get("max_hz"), bool(d.get("vrr")), bool(d.get("tv")), self._mako_active())
         if self._mako_active():
-            # MAKO веде VRR і екран; AutoFPS лише обмежує справжні кадри гри (MangoHud стоїть
-            # перед шаром MAKO, тож ліміт діє на кадри гри, а не на згенеровані)
+            # MAKO веде VRR і екран; AutoFPS лише обмежує справжні кадри гри: через власний
+            # обмежувач MAKO (base_fps_cap — діє одразу) або MangoHud (лише з запуску)
             if key != getattr(self, "applied_key", None):
                 self.applied_key, self.applied_t = key, now
-                if write_mango_limit(self._mango_cap_value()) is None and self.phase != "probe" \
-                        and not getattr(self, "mango_deferred", False):
-                    self.mango_deferred = True
-                    self._notify("AutoFPS: новий ліміт — з наступного запуску",
-                                 f"Ліміт {self._mango_cap_value() or 'без обмеження'} застосується, коли перезапустиш гру: "
-                                 "зміна ліміту MangoHud посеред гри з MAKO валила гру")
+                if self._use_mako_cap():
+                    self._mako_cap_request(self._real_cap())
+                else:
+                    want = self._mango_cap_value()
+                    r = write_mango_limit(want)
+                    self.limit_live = r is not None
+                    if r is None and self.phase != "probe":
+                        now_cap = _mango_file_value()
+                        self.limit_note = (f"зараз діє {now_cap or 'без обмеження'} (з запуску гри), "
+                                           f"{want or 'без обмеження'} — з наступного запуску")
+                        if not getattr(self, "mango_deferred", False):
+                            self.mango_deferred = True
+                            self._notify("AutoFPS: новий ліміт — з наступного запуску",
+                                         f"Зараз діє {now_cap or 'без обмеження'}; {want or 'без обмеження'} "
+                                         "застосується, коли перезапустиш гру (зміна ліміту MangoHud посеред гри з MAKO валила гру)")
+                    else:
+                        self.limit_note = ""
             self.last_apply = now
             return
         if key == getattr(self, "applied_key", None) and now - getattr(self, "applied_t", 0) < 300:
@@ -2954,11 +3076,17 @@ class Plugin:
                 self._restore_display()
                 self._tdp_restore()
                 self._gpu_restore()
+                if os.path.isfile(MAKO_CAP_FILE):
+                    self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))
                 self._reset_game_state()
                 self.reader.reset()
             self._power_tick(now)
             return
         self._power_tick(now)
+        try:
+            self._mako_cap_check(now)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"mako cap check: {e!r}")
         try:
             self._advisor_tick(now)
         except Exception:  # noqa: BLE001
@@ -3185,8 +3313,9 @@ class Plugin:
                 if vrr:
                     self._notify(f"AutoFPS: VRR до {base} FPS",
                                  "Без жорсткого ліміту: екран підлаштовується під FPS гри, картинка плавна")
-                else:
-                    self._notify(f"AutoFPS: {base} FPS", "Фіксований рівень, вибраний вручну")
+                elif getattr(self, "limit_live", None) is not False or not getattr(self, "limit_note", ""):
+                    self._notify(f"AutoFPS: {base} FPS", "Фіксований рівень, вибраний вручну" +
+                                 (" — через обмежувач MAKO" if self._use_mako_cap() else ""))
             elif now - self.last_apply > 15:
                 self._apply()
             return
@@ -3368,7 +3497,10 @@ class Plugin:
             "mango_cap": self._mango_cap_value() if self.appid else 0,
             "fps_now": round(sum(last) / len(last), 1) if last else None,
             "native_p10": round(self.native_p10, 1),
-            "message": self.message,
+            "message": self.message + (f" · {self.limit_note}" if getattr(self, "limit_note", "") else ""),
+            "limit_live": getattr(self, "limit_live", None),
+            "limit_via": ("mako" if self._use_mako_cap() else "mango" if self._mako_active() else "gamescope") if self.appid else None,
+            "ue5_crashed": self._ue5_crashed(),
             "tune": self._tune_status(),
             "events": list(reversed(getattr(self, "events", []))),
             "launch_option": LAUNCH_OPTION,
@@ -3499,6 +3631,52 @@ class Plugin:
         self.keys_ok = True                   # події кнопок працюють — запасний спосіб не потрібен
         return True
 
+    async def mako_cap_saved(self, rec):
+        """Перед записом cap: оригінал гравця для цього профілю й режиму (orig лишається від першого разу)."""
+        self.mako_cap_ack = True
+        try:
+            recs = (_load_json(MAKO_CAP_FILE, None) or {}).get("recs") or {}
+            rec = dict(rec or {})
+            k = f"{rec.get('profile')}|{rec.get('mode')}"
+            if k in recs and "orig" in recs[k]:
+                rec["orig"] = recs[k]["orig"]
+            recs[k] = rec
+            _save_json(MAKO_CAP_FILE, {"recs": recs})
+            return True
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"mako_cap_saved: {e!r}")
+            return False
+
+    async def mako_cap_result(self, ok, err=""):
+        self.mako_cap_ack = True
+        if not ok:
+            decky.logger.warning(f"MAKO cap не записано: {err}")
+            if self.appid:
+                e = str(err)
+                # назавжди — лише відомі причини; тимчасовий збій API (MAKO ще стартує) — на цю сесію
+                hard = e == "adaptive" or "обнулив" in e or "Unknown configuration field" in e
+                self._mako_cap_fail(hard, e or "помилка API MAKO")
+        return True
+
+    async def mako_cap_pending(self):
+        """Що повернути в профіль MAKO, якщо гра не запущена (плагін перезапустився посеред гри)."""
+        if self.appid or self._detect_game():
+            return None
+        return _load_json(MAKO_CAP_FILE, None)
+
+    async def mako_cap_resend(self):
+        """Фронтенд щойно завантажився — якщо запит посеред гри ще не прийнято, надіслати знову."""
+        if self.appid and getattr(self, "mako_cap_sent", None) is not None and not getattr(self, "mako_cap_ack", False):
+            self._mako_cap_emit()
+        return True
+
+    async def mako_cap_cleared(self):
+        try:
+            os.remove(MAKO_CAP_FILE)
+        except OSError:
+            pass
+        return True
+
     async def set_setting(self, key, value):
         if key not in DEFAULT_SETTINGS:
             return False
@@ -3560,6 +3738,16 @@ class Plugin:
         return True
 
     def _after_setting(self, key, value):
+        if key == "ue5_tweak" and value:
+            # гравець свідомо вмикає твік знову — знімаємо позначку «гра падала з ним»
+            try:
+                import ue_tweaks as UE
+                st = _load_json(UE.STATE_FILE, {})
+                e = st.get(str(self._profile_app() or ""))
+                if isinstance(e, dict) and e.pop("crashed", None):
+                    _save_json(UE.STATE_FILE, st)
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"ue5_tweak reset: {e!r}")
         if key == "no_deck_mode":
             self._write_flags()
         if key == "stable_mode":
