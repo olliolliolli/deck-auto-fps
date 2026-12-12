@@ -43,6 +43,7 @@ type Settings = {
   lavd_ab?: boolean;
   no_deck_mode?: boolean;
   clean_picture?: boolean;
+  ue5_tweak?: boolean;
   idle_fps?: boolean;
   skip_intros?: boolean;
   stable_mode?: boolean;
@@ -332,6 +333,10 @@ type MakoInfo = {
 
 const getStatus = callable<[appid?: number | null], Status>("get_status");
 const setSetting = callable<[key: string, value: unknown], boolean>("set_setting");
+const makoCapSaved = callable<[rec: { profile: string; mode: string; orig: number; ours: number }], boolean>("mako_cap_saved");
+const makoCapResult = callable<[ok: boolean, err: string], boolean>("mako_cap_result");
+const makoCapPending = callable<[], { profile: string; mode: string; orig: number; ours: number } | null>("mako_cap_pending");
+const makoCapCleared = callable<[], boolean>("mako_cap_cleared");
 const reprobe = callable<[], boolean>("reprobe");
 const startTuning = callable<[], boolean>("start_tuning");
 const retune = callable<[appid?: string], { ok: boolean; message: string }>("retune");
@@ -1333,6 +1338,14 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпаються. З наступного запуску гри"
           checked={!!s.clean_picture}
           onChange={(v: boolean) => update("clean_picture", v)}
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <ToggleField
+          label="UE5 твік"
+          description="Ігри на Unreal Engine 5: кеш шейдерів, рівніший кадр, дешевші важкі ефекти (Engine.ini). Якщо гра впаде з ним, AutoFPS сам вимкне твік для неї. З наступного запуску гри"
+          checked={s.ue5_tweak !== false}
+          onChange={(v: boolean) => update("ue5_tweak", v)}
         />
       </PanelSectionRow>
       <PanelSectionRow>
@@ -2717,6 +2730,46 @@ export default definePlugin(() => {
   const onToast = (title: string, body: string) => toaster.toast({ title, body });
   addEventListener<[string, string]>("autofps_toast", onToast);
 
+  // Ліміт справжніх кадрів через обмежувач MAKO (base_fps_cap) — діє посеред гри, без MangoHud
+  type CapRec = { profile: string; mode: string; orig: number; ours: number };
+  const capFields = async (appid: string, ac: boolean) => {
+    const pr = await makoCall<{ current_profile?: string; profile_details?: { profile_name: string; steam_app_id: string | number | null }[] }>("get_profiles");
+    const profile = pr?.profile_details?.find((d) => String(d.steam_app_id) === appid)?.profile_name ?? pr?.current_profile ?? "mako";
+    const cfg = await makoCall<{ separate_power_modes?: boolean; config?: Record<string, unknown> }>("get_profile_config", profile, ac ? "docked" : "handheld");
+    const mode = cfg?.separate_power_modes ? (ac ? "docked" : "handheld") : "shared";
+    return { profile, mode, cfg: cfg?.config ?? {} };
+  };
+  const onMakoCap = async (ev: { appid: string; cap: number; ac: boolean }) => {
+    try {
+      const { profile, mode, cfg } = await capFields(ev.appid, ev.ac);
+      if (cfg.adaptive || cfg.dynamic_cadence_recovery) {
+        await makoCapResult(false, "adaptive");
+        return;
+      }
+      await makoCapSaved({ profile, mode, orig: Number(cfg.base_fps_cap ?? 0), ours: ev.cap });
+      const u = await makoCall<{ success?: boolean; error?: string }>("update_profile_config_fields", profile, { base_fps_cap: ev.cap }, mode);
+      await makoCapResult(u?.success !== false, u?.error ?? "");
+    } catch (e) {
+      await makoCapResult(false, String(e)).catch(() => false);
+    }
+  };
+  const onMakoCapRestore = async (rec: CapRec | null) => {
+    if (!rec || !rec.profile) return;
+    try {
+      const cfg = await makoCall<{ config?: Record<string, unknown> }>("get_profile_config", rec.profile, rec.mode === "shared" ? "handheld" : rec.mode);
+      // гравець сам змінив ліміт у MAKO — не чіпаємо
+      if (Number(cfg?.config?.base_fps_cap ?? 0) === Number(rec.ours)) {
+        await makoCall("update_profile_config_fields", rec.profile, { base_fps_cap: Number(rec.orig) || 0 }, rec.mode);
+      }
+      await makoCapCleared();
+    } catch {
+      /* MAKO недоступний — спробуємо при наступному старті */
+    }
+  };
+  addEventListener<[{ appid: string; cap: number; ac: boolean }]>("autofps_mako_cap", onMakoCap);
+  addEventListener<[CapRec | null]>("autofps_mako_cap_restore", onMakoCapRestore);
+  makoCapPending().then((r) => r && onMakoCapRestore(r)).catch(() => undefined);
+
   // Кнопки Steam / «…» (меню Steam): наступна зміна ліміту FPS — вибір гравця, а не Steam
   let keyReg: any = null;
   let keyT = 0;
@@ -2845,6 +2898,8 @@ export default definePlugin(() => {
     icon: <FaMagic />,
     onDismount() {
       removeEventListener("autofps_toast", onToast);
+      removeEventListener("autofps_mako_cap", onMakoCap);
+      removeEventListener("autofps_mako_cap_restore", onMakoCapRestore);
       window.clearInterval(watch);
       removeEventListener("autofps_display", onDisplay);
       try {

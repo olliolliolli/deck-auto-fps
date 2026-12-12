@@ -16,7 +16,8 @@ GAME_SETTINGS_FILE = os.path.join(CFG_DIR, "game_settings.json")
 
 # Налаштування, які можна задати окремо для гри (як «профіль гри» у швидкому меню SteamOS)
 PER_GAME_KEYS = ("bat_mode", "ac_mode", "quality_target", "auto_tdp", "auto_gpu_clock",
-                 "mango_limiter", "respect_manual_graphics", "lock_config", "clean_picture", "skip_intros")
+                 "mango_limiter", "respect_manual_graphics", "lock_config", "clean_picture", "skip_intros",
+                 "ue5_tweak")
 
 # файли налаштувань, які можна робити «лише читання» (гра тоді не перезапише підібране);
 # реєстр Wine, сейви й PlayerPrefs — ніколи (там і прогрес, і все інше)
@@ -78,6 +79,8 @@ def start_cap(appid, ext_fg):
     if ext_fg:
         try:
             import mako as M
+            if not saved.get("mako_cap_off") and M.cap_usable(ac, str(appid)):
+                return 0              # ліміт веде MAKO base_fps_cap — плагін ставить і міняє його посеред гри
             mult = max(1, M.multiplier(ac, str(appid)))
         except Exception:  # noqa: BLE001
             mult = 2
