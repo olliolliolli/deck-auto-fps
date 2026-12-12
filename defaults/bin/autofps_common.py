@@ -54,29 +54,38 @@ def game_preset(appid):
 def start_cap(appid, ext_fg):
     """Ліміт MangoHud (справжні кадри гри) на цей запуск — той, який виставить плагін. 0 — без нього.
     MangoHud перечитує файл при кожній зміні й перезапускає журнал — посеред гри це валило ігри."""
-    if not ext_fg:
-        return 0                                   # без MAKO ліміт тримає gamescope
     s = settings_for(str(appid))
+    saved = (load_json(GAMES_FILE, {}).get(str(appid)) or {})
+    if not s.get("enabled", True):
+        return 0
+    if not ext_fg and not saved.get("mango_cap"):
+        return 0                                   # без MAKO ліміт тримає gamescope (якщо він діє)
+    dev = detect_device()
+    if dev.get("tv"):
+        return 0                                   # ТВ: свої рівні — плагін виставить у першу хвилину
     try:
         import power as P
         ac = P.on_ac()
     except Exception:  # noqa: BLE001
         ac = False
-    mode = str(s.get("ac_mode" if ac else "bat_mode", "same"))
-    if mode == "same":
-        mode = str(s.get("mode", ""))
+    mode = str(s.get("mode", ""))
+    if s.get("power_profiles", True):
+        m2 = str(s.get("ac_mode" if ac else "bat_mode", "same"))
+        mode = mode if m2 == "same" else m2
     if s.get("stable_mode") and mode == "vrr":
         mode = "auto"
-    if mode.isdigit():
-        return int(mode)
-    saved = (load_json(GAMES_FILE, {}).get(str(appid)) or {})
-    if mode == "vrr":
+    mult = 1
+    if ext_fg:
         try:
             import mako as M
             mult = max(1, M.multiplier(ac, str(appid)))
         except Exception:  # noqa: BLE001
             mult = 2
-        return int(detect_device().get("max_hz", 120)) // mult
+    max_hz = int(dev.get("max_hz", 120))
+    if mode.isdigit():
+        return max(1, min(int(mode), max_hz // mult))
+    if mode == "vrr":
+        return max_hz // mult
     return int(saved.get("base") or 0)
 
 
