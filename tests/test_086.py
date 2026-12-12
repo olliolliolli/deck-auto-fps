@@ -180,10 +180,13 @@ class MainCapLogic(unittest.TestCase):
         p, t0 = self.p, 1000.0
         with mock.patch("time.time", return_value=t0):
             p._mako_cap_request(40)
-        for dt in (6, 11, 16, 21, 40):
+        for dt in (6, 11, 16, 21, 25):
             p._mako_cap_check(t0 + dt)
         self.assertEqual(p.events_out.count("autofps_mako_cap"), 4)
         self.assertIsNone(p.limit_live)
+        p._mako_cap_check(t0 + 40)                 # меню так і не відповіло — пояснюємо, без mako_cap_off
+        self.assertFalse(p.limit_live)
+        self.assertNotIn("mako_cap_off", p.games.get("7", {}))
 
     def test_pending_soft_fail_restores_without_off(self):
         p, t0 = self.p, 1000.0

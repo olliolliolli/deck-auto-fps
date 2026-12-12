@@ -1023,7 +1023,7 @@ class Plugin:
             _save_json(GAMES_FILE, self.games)
         self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))   # наш cap не лишаємо
         self.limit_note = ("ліміт MAKO не спрацював — з наступного запуску ліміт через MangoHud" if hard
-                           else "ліміт MAKO не підтвердився в цій грі — діє ліміт із запуску")
+                           else "ліміт MAKO не підтвердився — у цій грі зараз без обмеження, спробую знову наступного запуску")
         self._notify("AutoFPS: ліміт MAKO не спрацював",
                      f"MAKO не застосував обмежувач ({why}). " +
                      ("З наступного запуску гри ліміт ставитиму через MangoHud" if hard else "Спробую знову наступного запуску"))
@@ -1037,6 +1037,8 @@ class Plugin:
             if getattr(self, "mako_cap_tries", 0) < 4 and now - self.mako_cap_t > 5 * self.mako_cap_tries:
                 self.mako_cap_tries += 1
                 self._mako_cap_emit()
+            elif getattr(self, "mako_cap_tries", 0) >= 4 and now - self.mako_cap_t > 30:
+                self._mako_cap_fail(False, "меню AutoFPS не відповіло")
             return
         st = M.cap_state(cap)
         if st == "live":
@@ -3640,7 +3642,10 @@ class Plugin:
         if not ok:
             decky.logger.warning(f"MAKO cap не записано: {err}")
             if self.appid:
-                self._mako_cap_fail(True, str(err) or "помилка API MAKO")
+                e = str(err)
+                # назавжди — лише відомі причини; тимчасовий збій API (MAKO ще стартує) — на цю сесію
+                hard = e == "adaptive" or "обнулив" in e or "Unknown configuration field" in e
+                self._mako_cap_fail(hard, e or "помилка API MAKO")
         return True
 
     async def mako_cap_pending(self):
