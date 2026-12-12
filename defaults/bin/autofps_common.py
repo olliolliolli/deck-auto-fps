@@ -51,6 +51,44 @@ def game_preset(appid):
     return _FACTS["presets"].get(str(appid), {}) if appid else {}
 
 
+def start_cap(appid, ext_fg):
+    """Ліміт MangoHud (справжні кадри гри) на цей запуск — той, який виставить плагін. 0 — без нього.
+    MangoHud перечитує файл при кожній зміні й перезапускає журнал — посеред гри це валило ігри."""
+    s = settings_for(str(appid))
+    saved = (load_json(GAMES_FILE, {}).get(str(appid)) or {})
+    if not s.get("enabled", True):
+        return 0
+    if not ext_fg and not saved.get("mango_cap"):
+        return 0                                   # без MAKO ліміт тримає gamescope (якщо він діє)
+    dev = detect_device()
+    if dev.get("tv"):
+        return 0                                   # ТВ: свої рівні — плагін виставить у першу хвилину
+    try:
+        import power as P
+        ac = P.on_ac()
+    except Exception:  # noqa: BLE001
+        ac = False
+    mode = str(s.get("mode", ""))
+    if s.get("power_profiles", True):
+        m2 = str(s.get("ac_mode" if ac else "bat_mode", "same"))
+        mode = mode if m2 == "same" else m2
+    if s.get("stable_mode") and mode == "vrr":
+        mode = "auto"
+    mult = 1
+    if ext_fg:
+        try:
+            import mako as M
+            mult = max(1, M.multiplier(ac, str(appid)))
+        except Exception:  # noqa: BLE001
+            mult = 2
+    max_hz = int(dev.get("max_hz", 120))
+    if mode.isdigit():
+        return max(1, min(int(mode), max_hz // mult))
+    if mode == "vrr":
+        return max_hz // mult
+    return int(saved.get("base") or 0)
+
+
 def lock_files(paths):
     """Зняти дозвіл на запис (гра не перезапише). Повертає список заблокованих."""
     out = []
@@ -315,3 +353,13 @@ def quality_target(settings, device):
         if mult < 2 and lo:
             return max(base, int(lo))
     return base
+
+
+if __name__ == "__main__":
+    import sys
+    # обгортка: autofps_common.py start_cap <appid> <ext_fg 0|1>
+    if len(sys.argv) >= 4 and sys.argv[1] == "start_cap":
+        try:
+            print(start_cap(sys.argv[2], sys.argv[3] == "1"))
+        except Exception:  # noqa: BLE001
+            print(0)

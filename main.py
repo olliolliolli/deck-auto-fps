@@ -48,17 +48,35 @@ APPS_FILE = os.path.join(CFG_DIR, "apps.json")
 # кадри гри, тож ліміт = базовий FPS, а генерація кадрів множить уже після нього.
 MANGO_LIMIT_FILE = os.path.join(CACHE_DIR, "mangohud_limit.conf")
 _mango_last = [None]
+_mango_lock = [0.0]     # після цього часу (с від епохи) файл посеред гри не змінюємо
+MANGO_LIVE_S = 60       # перша хвилина гри (завантаження) — ще можна
 
 
-def write_mango_limit(fps):
-    """fps = 0 — без обмеження. Пише лише за зміни і лише у файл, створений обгорткою
-    (інакше MangoHud за ним не стежить)."""
-    fps = int(fps or 0)
+def _mango_file_value():
+    try:
+        with open(MANGO_LIMIT_FILE, encoding="utf-8") as f:
+            m = re.search(r"fps_limit\s*=\s*(\d+)", f.read())
+        return int(m.group(1)) if m else None
+    except OSError:
+        return None
+
+
+def write_mango_limit(fps, force=False):
+    """fps = 0 — без обмеження. Пише лише за зміни і лише у файл, створений обгорткою.
+    Кожна зміна змушує MangoHud перечитати налаштування й перезапустити журнал — посеред гри це
+    валило ігри (heap corruption у потоці mangohud-log), тож після першої хвилини — лише force.
+    Запис на місці, фіксованої довжини, без обрізання: одна подія inotify, файл ніколи не порожній."""
+    fps = max(0, min(999, int(fps or 0)))
     if _mango_last[0] == fps or not os.path.isfile(MANGO_LIMIT_FILE):
         return False
+    if not force and _mango_lock[0] and time.time() > _mango_lock[0]:
+        return None                                   # посеред гри — з наступного запуску
     try:
-        with open(MANGO_LIMIT_FILE, "w", encoding="utf-8") as f:   # на місці: inotify IN_MODIFY
-            f.write(f"fps_limit={fps}\n")
+        fd = os.open(MANGO_LIMIT_FILE, os.O_WRONLY)
+        try:
+            os.write(fd, f"fps_limit={fps:03d}\n".encode())
+        finally:
+            os.close(fd)
         _mango_last[0] = fps
         return True
     except OSError as e:
@@ -633,7 +651,8 @@ class Plugin:
         self.tm_over = []
         self.ue_checked = False
         self.mango_cap, self.cap_over, self.cap_t = False, 0, 0.0
-        _mango_last[0] = None     # обгортка щойно записала у файл fps_limit=0
+        _mango_last[0] = _mango_file_value()   # обгортка щойно записала ліміт цього запуску
+        _mango_lock[0] = 0.0
         self.menu_t, self.menu_mtime, self.menu_changed = 0.0, None, False
         self.gpu_state = "off"    # off | ref | descending | settled
         self.gpu_cur = None       # МГц (None — авто)
@@ -648,6 +667,11 @@ class Plugin:
     def _restore_display(self):
         """Ліміт FPS / VRR — як було до гри, але лише якщо там і досі наше значення (Steam чи
         MAKO могли вже поставити своє — тоді не чіпаємо)."""
+        if getattr(self, "idle", False):
+            try:
+                self._idle_end(time.time())          # гра закрилась у паузі — 30 FPS не лишаємо
+            except Exception:  # noqa: BLE001
+                pass
         self.applied_key = None
         write_mango_limit(0)
         orig = getattr(self, "disp_orig", None)
@@ -678,8 +702,10 @@ class Plugin:
 
     def _notify(self, title, body):
         """Тост у Steam + запис у журнал плагіна."""
+        if not hasattr(self, "events"):
+            self.events = []
         self.events.append({"t": int(time.time()), "title": title, "body": body})
-        decky.logger.info(f"[{self.appid or '-'}] {title}: {body.replace(chr(10), ' / ')}")
+        decky.logger.info(f"[{getattr(self, 'appid', None) or '-'}] {title}: {body.replace(chr(10), ' / ')}")
         del self.events[:-12]
         emit = getattr(decky, "emit", None)
         loop = getattr(self, "loop", None)
@@ -696,7 +722,8 @@ class Plugin:
         """Гравець не грає (немає вводу з геймпада IDLE_S с) — тимчасово 30 FPS, без замірів.
         Перший рух — ліміт назад одразу. Повертає True, поки триває бездіяльність."""
         # під час заміру графіки — без паузи: короткі вікна гри зіпсували б замір
-        if not self.settings.get("idle_fps", True) or self.phase in ("probe", "waiting") or self.tuning:
+        if not self.settings.get("idle_fps", True) or self.phase in ("probe", "waiting") or self.tuning \
+                or self._mako_active():                # з MAKO — лише через MangoHud, а його посеред гри не чіпаємо
             return self._idle_end(now)
         if getattr(self, "idle_in", None) is None:
             self.idle_in = IDLE.InputIdle()
@@ -709,7 +736,11 @@ class Plugin:
             if quiet < self.IDLE_S or not cap or now - self.game_started < 120:
                 return False
             self.idle, self.idle_t = True, now
-            write_mango_limit(cap)
+            try:
+                self.idle_prev = get_root_atoms("GAMESCOPE_FPS_LIMIT").get("GAMESCOPE_FPS_LIMIT")
+                set_root_atom("GAMESCOPE_FPS_LIMIT", cap)
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"пауза: {e!r}")
             decky.logger.info(f"гравець не грає {int(quiet)} с — {cap} FPS до першого руху")
         for _ in self.reader.read(self.game_started):
             pass                                 # кадри паузи не міряємо
@@ -724,7 +755,12 @@ class Plugin:
         if getattr(self, "idle", False):
             self.idle = False
             self.idle_back_t = now
-            write_mango_limit(self._mango_cap_value())     # атоми пауза не чіпала — лише MangoHud
+            try:
+                cur = get_root_atoms("GAMESCOPE_FPS_LIMIT").get("GAMESCOPE_FPS_LIMIT")
+                if cur == self.IDLE_FPS:                       # ніхто не міняв за паузу — повертаємо як було
+                    set_root_atom("GAMESCOPE_FPS_LIMIT", getattr(self, "idle_prev", None) or 0)
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"пауза: {e!r}")
             decky.logger.info(f"гравець повернувся після {int(now - getattr(self, 'idle_t', now))} с — ліміт як був")
         return False
 
@@ -785,6 +821,40 @@ class Plugin:
             return
         if res:
             self._notify(f"AutoFPS: {res['title']}", res["message"])
+
+    def _crash_check(self):
+        """Гра впала (сигнал, systemd-coredump) — сказати; з обмежувачем OptiScaler — вимкнути його."""
+        path = getattr(self.reader, "path", None) or ""
+        name = os.path.basename(path)
+        comm = re.sub(r"_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d(_summary)?\.csv$", "", name)[:15] if path else ""
+        if not comm or not self.appid:
+            return
+        appid, started = str(self.appid), float(self.game_started)
+        self._run_io(lambda: self._crash_job(appid, started, comm))
+
+    def _crash_job(self, appid, started, comm):
+        try:
+            r = subprocess.run(["journalctl", "--no-pager", "-o", "cat", "--since", f"@{int(started)}",
+                                "SYSLOG_IDENTIFIER=systemd-coredump"], capture_output=True, text=True,
+                               timeout=10, env=_clean_env())
+        except (OSError, subprocess.SubprocessError):
+            return
+        m = re.search(r"Process \d+ \((.{1,15})\) of user \d+ terminated abnormally with signal (\d+)", r.stdout or "")
+        if not m or m.group(1) != comm:
+            return
+        sig = m.group(2)
+        decky.logger.warning(f"гра {appid} ({comm}) впала: сигнал {sig}")
+        g = H.load_game(appid)
+        if g.get("ll_limit"):
+            try:
+                H.set_ll(appid, False)
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"вимкнення обмежувача: {e!r}")
+            self._notify("AutoFPS: гра впала — обмежувач OptiScaler вимкнено",
+                         "Гра завершилась з помилкою (не зависла консоль). Обмежувач кадрів OptiScaler для неї вимкнено")
+        else:
+            self._notify("AutoFPS: гра впала", f"Гра завершилась з помилкою (сигнал {sig}), консоль у порядку. "
+                                               "Якщо повториться — натисни «Зібрати діагностику» в «Ще»")
 
     def _report_crash(self):
         crash = _load_json(os.path.join(CACHE_DIR, "last_crash.json"), None)
@@ -942,7 +1012,12 @@ class Plugin:
             # перед шаром MAKO, тож ліміт діє на кадри гри, а не на згенеровані)
             if key != getattr(self, "applied_key", None):
                 self.applied_key, self.applied_t = key, now
-                write_mango_limit(self._mango_cap_value())
+                if write_mango_limit(self._mango_cap_value()) is None and self.phase != "probe" \
+                        and not getattr(self, "mango_deferred", False):
+                    self.mango_deferred = True
+                    self._notify("AutoFPS: новий ліміт — з наступного запуску",
+                                 f"Ліміт {self._mango_cap_value() or 'без обмеження'} застосується, коли перезапустиш гру: "
+                                 "зміна ліміту MangoHud посеред гри з MAKO валила гру")
             self.last_apply = now
             return
         if key == getattr(self, "applied_key", None) and now - getattr(self, "applied_t", 0) < 300:
@@ -969,7 +1044,7 @@ class Plugin:
                 return
             decky.logger.info(f"ліміт gamescope змінено ззовні ({cur} замість {want}) — відновлюю")
         self.applied_key, self.applied_t = key, now
-        write_mango_limit(self._mango_cap_value())
+        write_mango_limit(self._mango_cap_value())         # посеред гри MangoHud не чіпаємо (None)
         if self._vrr():
             # VRR: частота екрана йде за грою, обмежуємо лише зверху — частотою панелі
             self._write_display(int(self.device["max_hz"]), None, True)
@@ -1699,6 +1774,9 @@ class Plugin:
         if self.tdp_state not in ("descending", "settled") or self.tdp_cur is None \
                 or self.tdp_cur >= len(self.pw.levels) - 1 or getattr(self, "hot", False):
             return False
+        _ok0, _m0, g0 = self._perf_window(time.time())
+        if g0 is not None and g0 < 70:
+            return False                             # GPU майже вільний — живлення не допоможе (підкачка)
         self.tdp_floor = max(self.tdp_floor, self.tdp_cur)
         try:
             _ok, med, _g = self._perf_window(time.time())
@@ -1742,6 +1820,8 @@ class Plugin:
         if t >= 90:
             self.hot_since = getattr(self, "hot_since", 0) or now
             self.cool_since = 0
+        elif not self.hot:
+            self.hot_since = 0                       # пік не тримався — «гаряче» не накопичуємо
         elif t < 80:
             self.cool_since = getattr(self, "cool_since", 0) or now
             if self.hot and now - self.cool_since >= 120:
@@ -2424,6 +2504,8 @@ class Plugin:
         capped = bool(cap and med >= cap * 0.95)
         if not capped and gpu is not None and gpu < 80:
             return                                   # меню / завантаження / процесор
+        if capped and (gpu is None or gpu < 45):
+            return                                   # меню / пауза на ліміті — не мірило запасу
         if cap and med > cap * 1.15:
             # вище ліміту: меню без обмеження FPS — або ліміт узагалі не діє (шар Lossless).
             # Якщо так уже 2 хв гри з завантаженим GPU — це гра, і вона тягне більше за ліміт
@@ -2442,7 +2524,7 @@ class Plugin:
         mean = sum(fps) / len(fps)              # середній FPS вікна (важкі й легкі сцени разом)
         if capped:
             # тримає ліміт: запас оцінюємо за навантаженням GPU (99% — запасу немає)
-            est = mean * (min(1.8, 97.0 / max(gpu, 40.0)) if gpu is not None else 1.0)
+            est = mean * (min(1.4, 97.0 / max(gpu, 60.0)) if gpu is not None else 1.0)
         else:
             est = mean
         self.tm_windows.append((round(med, 1), round(est, 1)))
@@ -2476,7 +2558,7 @@ class Plugin:
         cur = int(e.get("level", 0))
         target = C.quality_target(self.settings, self.device)
         try:
-            new, note = AT.decide(e, target, int(e["steps"]), e.get("user_level") or 0)
+            new, note = AT.decide(e, target, int(e["steps"]), max(int(e.get("user_level") or 0), int(e.get("eco_min") or 0)))
         except Exception as ex:  # noqa: BLE001
             decky.logger.warning(f"прогноз графіки: {ex}")
             return
@@ -2816,6 +2898,12 @@ class Plugin:
             self.cap_over = 0
         if self.cap_over >= 3 and os.path.isfile(MANGO_LIMIT_FILE):
             self.mango_cap = True
+            self.games.setdefault(str(self.appid), {})["mango_cap"] = True     # обгортка поставить ліміт на старт
+            _save_json(GAMES_FILE, self.games)
+            if _mango_lock[0] and time.time() > _mango_lock[0]:
+                self._notify("AutoFPS: обмежувач — з наступного запуску",
+                             "Ліміт gamescope у цій грі не діє. Обмежувач MangoHud увімкнеться з наступного запуску "
+                             "(зміна MangoHud посеред гри валила ігри)")
             decky.logger.info(f"ліміт gamescope не діє ({percentile(w, 0.5):.0f} FPS при ліміті "
                               f"{cap:.0f}) — вмикаю обмежувач MangoHud")
             self._apply()
@@ -2855,6 +2943,7 @@ class Plugin:
                     decky.logger.info(f"замір графіки при виході: {self.tm_pending[0]:.1f} FPS "
                                       f"({self.tm_pending[1]} вікон)")
                 self._memory_check()
+                self._crash_check()
                 self._advisor_end()
                 self._hlx_risk_check()
                 self.game_end_t = time.time()
@@ -2898,6 +2987,8 @@ class Plugin:
             self.sfg = their_multiplier() if cur.get("ext_fg") else 0     # множник MAKO
             decky.logger.info(f"game start: {json.dumps(cur)}")
             self.psi0 = self._psi_full_s()
+            _mango_lock[0] = self.game_started + MANGO_LIVE_S
+            self.mango_deferred = False
             warn = _load_json(os.path.join(CACHE_DIR, "launcher_warn.json"), None) or {}
             try:
                 warn_now = str(warn.get("appid")) == self.appid and int(warn.get("t", 0)) >= int(self.game_started) - 5
@@ -2917,6 +3008,8 @@ class Plugin:
                 self.mult = self.sfg
             if cur.get("ext_fg") and (self.settings.get("mango_limiter", True) or self._must_cap()):
                 self.mango_cap = True     # з MAKO ліміт справжніх кадрів — через MangoHud
+            elif (self.games.get(self.appid) or {}).get("mango_cap") and self.settings.get("mango_limiter", True):
+                self.mango_cap = True     # gamescope у цій грі ліміт не тримав — MangoHud з самого старту
             if self.settings.get("last_fg_mult") != max(1, self.sfg):
                 self.settings["last_fg_mult"] = max(1, self.sfg)   # для цілі підбору графіки
                 _save_json(SETTINGS_FILE, self.settings)
@@ -4257,7 +4350,7 @@ class Plugin:
         new = min(int(e.get("steps") or 12) - 1, old + int(act.get("steps") or 1))
         if new <= old:
             raise RuntimeError("графіку нижче знижувати нікуди")
-        self._modify_tune(appid, lambda x: x.update(level=new))
+        self._modify_tune(appid, lambda x: x.update(level=new, eco_min=new))   # зміна цілі не перебиває економ
         g = self.games.setdefault(appid, {})
         saved = g.setdefault("tdp", {})
         from_tdp = {k: v for k, v in saved.items() if self._bat_key(k)}
@@ -4282,7 +4375,7 @@ class Plugin:
         if not eco:
             return "Економ не був увімкнений"
         frm = int(eco.get("from_level") or 0)
-        self._modify_tune(appid, lambda x: x.update(level=frm))
+        self._modify_tune(appid, lambda x: (x.update(level=frm), x.pop("eco_min", None)))
         g.setdefault("tdp", {}).update(eco.get("from_tdp") or {})
         _save_json(GAMES_FILE, self.games)
         return f"Повернуто: сходинка графіки {frm + 1} і колишнє живлення — з наступного запуску"

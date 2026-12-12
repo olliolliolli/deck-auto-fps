@@ -50,8 +50,11 @@ class FakeIdle:
 class IdleTick(unittest.TestCase):
     def setUp(self):
         self.writes = []
-        self.orig = main.write_mango_limit
-        main.write_mango_limit = lambda v: self.writes.append(v)
+        self.atom = {"GAMESCOPE_FPS_LIMIT": 45}
+        self.orig = (main.write_mango_limit, main.get_root_atoms, main.set_root_atom)
+        main.write_mango_limit = lambda v, force=False: self.writes.append(v)
+        main.get_root_atoms = lambda *n: dict(self.atom)
+        main.set_root_atom = lambda n, v: (self.atom.__setitem__(n, v), self.writes.append(v))
         p = main.Plugin.__new__(main.Plugin)
         p.settings = {"idle_fps": True}
         p.phase, p.base, p.mult, p.game_started = "locked", 45, 2, 0.0
@@ -60,7 +63,7 @@ class IdleTick(unittest.TestCase):
         p.samples, p.tdp_samples, p.gpu_samples = [1], [1], [1]
         p.mango_cap = True
         p.device = {"max_hz": 120, "vrr": True}
-        p.cur_info = {"ext_fg": 1}
+        p.cur_info = {}
         p.settings_mode = None
         p._vrr = lambda: False
         p.applied = []
@@ -69,7 +72,7 @@ class IdleTick(unittest.TestCase):
         self.p = p
 
     def tearDown(self):
-        main.write_mango_limit = self.orig
+        main.write_mango_limit, main.get_root_atoms, main.set_root_atom = self.orig
 
     def test_idle_and_back(self):
         p = self.p
@@ -84,6 +87,13 @@ class IdleTick(unittest.TestCase):
         self.assertEqual(self.writes[-1], 45)                     # ліміт як був
         self.assertEqual(p.applied, [])                           # атоми gamescope не чіпаємо (ліміт гравця лишається)
         self.assertEqual(p.idle_back_t, 1010)
+
+    def test_not_with_mako(self):
+        p = self.p
+        p.cur_info = {"ext_fg": 1}                                 # MAKO: лише MangoHud — посеред гри не чіпаємо
+        p.idle_in.quiet = 60
+        self.assertFalse(p._idle_tick(1000))
+        self.assertEqual(self.writes, [])
 
     def test_not_while_tuning(self):
         p = self.p

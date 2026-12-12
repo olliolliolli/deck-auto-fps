@@ -176,7 +176,7 @@ def end(appid, dur, rc, fast_exit, session=None):
         return "no-changes"
     data = _load(sdir)
     changed = [e for e in data["entries"] if e["kind"] != "nosnap"]
-    if dur < fast_exit and changed:
+    if dur < fast_exit and changed and int(rc or 0) not in (130, 143):   # вихід через меню Steam — не падіння
         files = rollback(sdir)
         C.save_json(os.path.join(C.CACHE_DIR, "last_rollback.json"), {
             "appid": str(appid), "t": int(time.time()), "dur": dur, "rc": rc,
