@@ -49,8 +49,8 @@ def check_latest(force=False):
     if not force and time.time() - lat.get("checked_at", 0) < CHECK_TTL:
         return lat
     try:
-        import optiscaler as O
-        rels = json.loads(O.http_get(API, timeout=20))
+        import fsr_common as F
+        rels = json.loads(F.http_get(API, timeout=20))
         best = None
         for rel in rels:
             tag = rel.get("tag_name", "")

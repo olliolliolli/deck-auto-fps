@@ -27,7 +27,7 @@ import main  # noqa: E402
 import autotune as A  # noqa: E402
 import hlx  # noqa: E402
 import mako  # noqa: E402
-import optiscaler as O  # noqa: E402
+import fsr_common as O  # noqa: E402
 
 
 def monitor_plugin():

@@ -11,7 +11,7 @@
 Файли беремо з офіційного релізу (перевірка sha256 від GitHub), або з уже перевіреного пакета
 HelixSR-Decky, якщо він є на пристрої. Сторонній код з архіву не виконується.
 
-Запуск: hlx.py ensure <appid>   — перед грою (з обгортки), друкує DLL=/METHOD=
+Запуск: hlx.py ensure <appid>   — перед грою (з обгортки), друкує DLL=/METHOD=/LL=
         hlx.py suspend <appid>  — безпечний режим: прибрати файли з гри, лишити увімкненим
 """
 import glob
@@ -27,7 +27,8 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autofps_common as C  # noqa: E402
-import optiscaler as O  # noqa: E402
+import fsr_common as F  # noqa: E402
+import opti_legacy as LEG  # noqa: E402
 
 REPO = "lonewolf0622/HelixSR"
 API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -136,7 +137,7 @@ def check_latest(force=False):
     if not force and time.time() - lat.get("checked_at", 0) < CHECK_TTL:
         return lat
     try:
-        rel = json.loads(O.http_get(API_LATEST, timeout=20))
+        rel = json.loads(F.http_get(API_LATEST, timeout=20))
         tag = rel.get("tag_name", "")
         ver = tag.lstrip("v")
         asset = next((a for a in rel.get("assets", []) if a.get("name") == f"HelixSR-{ver}.zip"), None)
@@ -178,7 +179,7 @@ def _finish(tmp, ver, log):
     if not has_magic(os.path.join(tmp, HLX_REL)):
         raise RuntimeError("у пакеті немає готової бібліотеки HLX FSR 4")
     known = KNOWN.get(ver, {}).get("dll")
-    if known and O.sha256(os.path.join(tmp, HLX_REL)) != known:
+    if known and F.sha256(os.path.join(tmp, HLX_REL)) != known:
         raise RuntimeError("контрольна сума HLX FSR 4 не збігається з перевіреною")
     dest = package(ver)
     shutil.rmtree(dest, ignore_errors=True)
@@ -204,7 +205,7 @@ def _import(pkg, ver, log):
         if not _wanted(rel):
             continue
         src = os.path.join(pkg["path"], rel)
-        if not os.path.isfile(src) or O.sha256(src) != sha:
+        if not os.path.isfile(src) or F.sha256(src) != sha:
             shutil.rmtree(tmp, ignore_errors=True)
             raise RuntimeError(f"пакет HelixSR змінено: {rel}")
         dst = os.path.join(tmp, rel)
@@ -248,9 +249,9 @@ def _download(log=print):
     tmp = package(ver) + ".tmp"
     try:
         log(f"завантажую HelixSR {ver} (~{size / 2**20:.0f} МБ)")
-        O.http_get(lat.get("url") or f"https://github.com/{REPO}/releases/download/v{ver}/HelixSR-{ver}.zip",
+        F.http_get(lat.get("url") or f"https://github.com/{REPO}/releases/download/v{ver}/HelixSR-{ver}.zip",
                    arc, timeout=3600)
-        if O.sha256(arc) != want_sha:
+        if F.sha256(arc) != want_sha:
             raise RuntimeError("контрольна сума архіву HelixSR не збігається — відкинуто")
         shutil.rmtree(tmp, ignore_errors=True)
         with zipfile.ZipFile(arc) as z:
@@ -348,8 +349,8 @@ def assess(appid, install, name=""):
     if not install or not os.path.isdir(install):
         res["why"] = "теку гри не знайдено (гру не встановлено?)"
         return res
-    ac = O.has_anticheat(install) or C.game_facts(appid).get("ac") or ""
-    res["engine"] = O.detect_engine(install)
+    ac = F.has_anticheat(install) or C.game_facts(appid).get("ac") or ""
+    res["engine"] = F.detect_engine(install)
     if vulkan_only(install, appid):
         # Vulkan: HLX FSR 4 Lite лише для DX12 — міст OptiScaler HelixSR Vulkan→DX12 (VulkanUpscaler=ffx_12)
         if C.game_facts(appid).get("dx"):
@@ -360,7 +361,7 @@ def assess(appid, install, name=""):
         if not inputs:
             res["why"] = "Vulkan-гра без FSR / DLSS / XeSS — FSR 4 нема що підмінити"
             return res
-        res.update(route="scaler", vk=True, dir=O.find_target(appid, install, name), proxy="dxgi.dll")
+        res.update(route="scaler", vk=True, dir=F.find_target(appid, install, name), proxy="dxgi.dll")
         if ac:
             res["anticheat"] = str(ac)
             res["why"] = AC_WARN.format(ac=ac)
@@ -376,7 +377,7 @@ def assess(appid, install, name=""):
             direct.append(r)
         if SCALER_INPUTS & set(low):
             inputs = True
-    exe_dir = O.find_target(appid, install, name)
+    exe_dir = F.find_target(appid, install, name)
     if direct and not (inputs and prefers_scaler(appid)):
         direct.sort(key=lambda d: (d != exe_dir, d.count("/")))
         res.update(route="direct", dir=direct[0], ref=appid in REF_GAMES)
@@ -420,7 +421,7 @@ class _Tx:
         rel = self.rel(dst)
         orig = None
         if os.path.isfile(dst):
-            orig = O.sha256(dst)
+            orig = F.sha256(dst)
             b = os.path.join(_backup_dir(self.appid), rel)
             os.makedirs(os.path.dirname(b), exist_ok=True)
             shutil.copy2(dst, b)
@@ -431,19 +432,19 @@ class _Tx:
         self.files.append(rec)
         self.on_change(self.files)              # намір записано ДО заміни: обрив не лишить «нічиїх» файлів
         os.replace(tmp, dst)
-        rec["new"] = O.sha256(dst)
+        rec["new"] = F.sha256(dst)
         self.on_change(self.files)
 
     def written(self, dst):
         """Файл, який ми щойно створили/змінили на місці (ini) — новий sha."""
         for f in self.files:
             if f["rel"] == self.rel(dst):
-                f["new"] = O.sha256(dst)
+                f["new"] = F.sha256(dst)
         self.on_change(self.files)
 
 
 def _ref_cached(tag):
-    p = os.path.join(O.root_dir(), "reframework", "nightly", "unified", re.sub(r"[^\w.-]", "_", tag or ""), "dinput8.dll")
+    p = os.path.join(F.root_dir(), "reframework", "nightly", "unified", re.sub(r"[^\w.-]", "_", tag or ""), "dinput8.dll")
     return p if tag and os.path.isfile(p) else None
 
 
@@ -487,7 +488,7 @@ def takeover_helixsr(install, log=print):
     with LOCK:
         for d in _helix_dirs(install):
             names = {f.lower(): f for f in os.listdir(d)}
-            ours = any(m.lower() in names for m in (MARK, O.MARKER, O.DIRECT_MARKER))
+            ours = any(m.lower() in names for m in (MARK, F.MARKER, F.DIRECT_MARKER))
             helix_scaler = "helixsr-install.json" in names      # лише його маркер доводить, що OptiScaler — його
             if not ours and DLL in names and AMD_COPY in names:
                 dll, amd = os.path.join(d, names[DLL]), os.path.join(d, names[AMD_COPY])
@@ -639,8 +640,8 @@ def _install(appid, install_path, name="", log=print, offline=False, risk=False)
         raise RuntimeError(a["why"])
     if a["anticheat"]:
         log(f"HLX: {appid} — античит ({a['anticheat']}), ставлю на ризик гравця")
-    if O.load_game(appid).get("enabled"):
-        O.uninstall(appid, log)                       # старий FSR 4 / OptiScaler AutoFPS — прибрати
+    if LEG.load_game(appid).get("enabled"):
+        LEG.uninstall(appid, log)                     # старий FSR 4 / OptiScaler AutoFPS (до 0.87) — прибрати
     if prev.get("files"):
         remove(appid, log, keep=True)
     pkg = package(ver)
@@ -679,16 +680,16 @@ def _install(appid, install_path, name="", log=print, offline=False, risk=False)
                     tx.place(f, os.path.join(d, os.path.relpath(f, src)), own=True)
             ini = os.path.join(d, "OptiScaler.ini")
             tx.place(os.path.join(src, "OptiScaler.ini"), ini, own=True)
-            O.ini_set(ini, SCALER_INI)
+            F.ini_set(ini, SCALER_INI)
             if a.get("vk"):
                 if not scaler_has_vk(pkg):
                     raise RuntimeError("ця збірка OptiScaler HelixSR не вміє міст Vulkan→DX12 — FSR 4 для Vulkan-гри недоступний")
                 # журнал — у справжню теку гри (Nexus запускає гру з тимчасової теки, що зникає після виходу)
                 log_path = "Z:" + os.path.join(d, "OptiScaler.log").replace("/", "\\")
-                O.ini_set(ini, dict(VK_INI, **{"Log.LogFileName": log_path}))
+                F.ini_set(ini, dict(VK_INI, **{"Log.LogFileName": log_path}))
             tx.written(ini)
         if a["ref"]:
-            exe_dir = O.find_target(appid, install_path, name)
+            exe_dir = F.find_target(appid, install_path, name)
             dst = os.path.join(exe_dir, "dinput8.dll")
             if os.path.exists(dst):
                 log("REFramework: dinput8.dll уже є в грі — лишаю як є")
@@ -697,12 +698,12 @@ def _install(appid, install_path, name="", log=print, offline=False, risk=False)
                 if not dll:
                     if offline:
                         raise RuntimeError("REFramework не знайдено в кеші — увімкни FSR 4 ще раз у меню")
-                    dll, g["ref_tag"] = O.fetch_reframework("nightly", "REFramework.zip", log)
+                    dll, g["ref_tag"] = F.fetch_reframework("nightly", "REFramework.zip", log)
                 tx.place(dll, dst, own=True)
         mark = os.path.join(d, MARK)
         with open(mark, "w") as f:
             json.dump({"appid": appid, "version": ver, "route": a["route"]}, f)
-        tx.files.append({"rel": tx.rel(mark), "orig": None, "new": O.sha256(mark), "own": True})
+        tx.files.append({"rel": tx.rel(mark), "orig": None, "new": F.sha256(mark), "own": True})
     except Exception:
         _undo(appid, install_path, tx.files, log)
         g.update(files=[], enabled=bool(prev.get("enabled")), pending=False)
@@ -728,11 +729,11 @@ def _apply_ratio(g, ratio):
     ini = os.path.join(g.get("dir", ""), "OptiScaler.ini")
     if not os.path.isfile(ini):
         raise RuntimeError("нижчий рендер можна лише через OptiScaler (маршрут scaler)")
-    O.ini_set(ini, {RATIO_KEYS[0]: "true" if ratio else "auto", RATIO_KEYS[1]: f"{ratio:.2f}" if ratio else "auto"})
+    F.ini_set(ini, {RATIO_KEYS[0]: "true" if ratio else "auto", RATIO_KEYS[1]: f"{ratio:.2f}" if ratio else "auto"})
     rel = os.path.relpath(ini, g["install"])
     for f in g.get("files", []):
         if f["rel"] == rel:
-            f["new"] = O.sha256(ini)
+            f["new"] = F.sha256(ini)
 
 
 # Обмежувач кадрів OptiScaler (HelixSR Scaler / OptiScaler v10): спить на початку кадру (маркер
@@ -782,11 +783,11 @@ def _apply_ll(g, base):
         if not prev:
             return
         vals = {k: ("0.0" if k == "Framerate.FramerateLimit" and v == "auto" else v) for k, v in prev.items()}
-    O.ini_set(ini, vals)
+    F.ini_set(ini, vals)
     rel = os.path.relpath(ini, g["install"])
     for f in g.get("files", []):
         if f["rel"] == rel:
-            f["new"] = O.sha256(ini)
+            f["new"] = F.sha256(ini)
 
 
 def set_ll(appid, on):
@@ -819,7 +820,7 @@ def _undo(appid, install, files, log=print):
     left = []
     for f in reversed(files):
         p = os.path.join(install, f["rel"])
-        cur = O.sha256(p) if os.path.isfile(p) else None
+        cur = F.sha256(p) if os.path.isfile(p) else None
         if f["orig"]:
             b = os.path.join(_backup_dir(appid), f["rel"])
             if f["new"] is not None and cur not in (None, f["new"]):
@@ -928,7 +929,7 @@ def ensure(appid, log=print):
         return None, ""
     g = _relocate(appid, g, log)
     inst = g.get("install", "")
-    ac = (os.path.isdir(inst) and O.has_anticheat(inst)) or C.game_facts(appid).get("ac")
+    ac = (os.path.isdir(inst) and F.has_anticheat(inst)) or C.game_facts(appid).get("ac")
     if ac and g.get("ac_risk"):
         log(f"HLX: {appid} — античит ({ac}), FSR 4 Lite увімкнено на ризик гравця")
     elif ac:
@@ -1027,9 +1028,18 @@ def main():
             remove(sys.argv[2], log=lambda m: print(m, file=sys.stderr), keep=True)
         return
     if len(sys.argv) >= 3 and sys.argv[1] == "ensure":
-        stem, method = ensure(sys.argv[2], log=lambda m: print(m, file=sys.stderr))
+        # обгортка: DLL=<override> METHOD=hlx-direct|hlx-scaler LL=<ліміт обмежувача OptiScaler>
+        stem, method = None, ""
+        try:
+            if load_game(sys.argv[2]).get("enabled"):
+                stem, method = ensure(sys.argv[2], log=lambda m: print(m, file=sys.stderr))
+        except Exception as e:  # noqa: BLE001
+            print(f"HLX error: {e!r}", file=sys.stderr)          # гра запускається без FSR 4
+        hg = load_game(sys.argv[2])
+        ok = stem and hg.get("enabled") and hg.get("route") == "scaler"
         print(f"DLL={stem or ''}")
-        print(f"METHOD={method}")
+        print(f"METHOD={method if (stem or method) else ''}")
+        print(f"LL={(hg.get('ll_active') or 0) if ok else 0}")
 
 
 if __name__ == "__main__":

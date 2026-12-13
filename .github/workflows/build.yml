@@ -39,8 +39,6 @@ jobs:
             git diff --stat "$PREV" HEAD -- main.py src defaults | tail -5
             exit 1
           fi
-      - name: MinGW (міст FSR2→FSR4)
-        run: sudo apt-get update -q && sudo apt-get install -y -q gcc-mingw-w64-x86-64
       - run: bash build.sh
         env:
           BUILD: ${{ github.run_number }}

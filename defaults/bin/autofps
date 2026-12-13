@@ -91,10 +91,6 @@ if [ -n "$NEXUS_ID" ] && [ -f "$DIR/nexus.py" ]; then
   fi
 fi
 [ "$SKIP_GAME" = 0 ] && [ -z "$NEXUS_ID" ] && [ -f "$DIR/gamecheck.py" ] && timeout 5 python3 "$DIR/gamecheck.py" "$APPID" "$@" >>"$LOG" 2>&1
-# --- нова гра: готовий профіль з бази AutoFPS (якщо є для цього пристрою)
-if [ "$SKIP_GAME" = 0 ] && [ -z "$NEXUS_ID" ] && [ "$MODE" != "safe" ] && [ -f "$DIR/profiles_db.py" ]; then
-  timeout 8 python3 "$DIR/profiles_db.py" fetch "$APPID" >>"$LOG" 2>&1 || true
-fi
 
 # --- чи активна генерація кадрів MAKO — потрібно ще ДО підбору графіки: ціль графіки =
 #     ліміт ÷ множник саме цього запуску. mako-run ставить ENABLE_MAKO=1, якщо шар увімкнено
@@ -170,29 +166,14 @@ if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/intro.py" ]; then
   AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout 15 python3 "${J[@]}" "$DIR/intro.py" "$IN_CMD" "$APPID" "$@" >>"$LOG" 2>&1 || log "intro завершився з помилкою (ігнорую)"
 fi
 
-# --- додаткові бібліотеки з теки гри для цієї гри (напр. міст FSR2→FSR4 як dinput8.dll):
-#     ~/.config/autofps/dlloverride_<appid> — назви через кому (лише літери/цифри/_)
-EXTRA_DLL="$(tr -cd 'a-zA-Z0-9_,' 2>/dev/null <"$CFG/dlloverride_$APPID")"
-if [ -n "$EXTRA_DLL" ] && [ "$MODE" != "safe" ]; then
-  export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}${EXTRA_DLL}=n,b"
-  log "додаткові бібліотеки гри: ${EXTRA_DLL}=n,b"
-fi
-
-# --- OptiScaler («DLSS» для AMD): перевірити файли в грі (після оновлення гри/OptiScaler
-#     перевстановлюється сам) і сказати Wine брати підмінну бібліотеку з теки гри
-OPTI_DLL=""; OPTI_FG=0; OPTI_METHOD=""
-if [ "$SKIP_GAME" = 0 ] && [ "$SKIP_FSR" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/optiscaler.py" ]; then
-  OPTI_OUT="$(AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout 120 python3 "${J[@]}" "$DIR/optiscaler.py" ensure "$APPID" "$@" 2>>"$LOG")"
-  OPTI_DLL="$(echo "$OPTI_OUT" | sed -n 's/^DLL=//p')"
-  OPTI_FG="$(echo "$OPTI_OUT" | sed -n 's/^FG=//p')"
+# --- FSR 4 Lite (HLX): перевірити файли в грі (після оновлення гри / HLX ставиться знову) і сказати
+#     Wine брати підмінну бібліотеку з теки гри. Старий OptiScaler AutoFPS прибрано в 0.87
+OPTI_DLL=""; OPTI_METHOD=""; OPTI_LL=0
+if [ "$SKIP_GAME" = 0 ] && [ "$SKIP_FSR" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/hlx.py" ]; then
+  OPTI_OUT="$(AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout 120 python3 "${J[@]}" "$DIR/hlx.py" ensure "$APPID" 2>>"$LOG")"
+  OPTI_DLL="$(echo "$OPTI_OUT" | sed -n 's/^DLL=//p' | tr -cd 'a-zA-Z0-9_,')"
   OPTI_METHOD="$(echo "$OPTI_OUT" | sed -n 's/^METHOD=//p')"
   OPTI_LL="$(echo "$OPTI_OUT" | sed -n 's/^LL=//p' | tr -cd '0-9')"
-  # додаткові змінні (напр. FSR_WATERMARK=1 — напис AMD про модель FSR 4); лише безпечні імена
-  while IFS= read -r kv; do
-    case "$kv" in
-      FSR_WATERMARK=*) export "$kv"; log "env: $kv" ;;
-    esac
-  done < <(echo "$OPTI_OUT" | sed -n 's/^ENV=//p')
 fi
 # --- звук: більший буфер PulseAudio для ігор з тріском (Stellar Blade при стрільбі). Значення —
 #     ~/.config/autofps/audio/<appid> (мс, 0 — не чіпати), інакше список KNOWN з audio.py
@@ -220,14 +201,6 @@ if [ "$OPTI_METHOD" = "hlx-direct" ]; then
 elif [ "$OPTI_METHOD" = "hlx-scaler" ]; then
   export SteamDeck=0
   log "HLX FSR 4 Lite через OptiScaler HelixSR (${OPTI_DLL}=n,b; у грі вибери DLSS або FSR)"
-elif [ "$OPTI_METHOD" = "bridge" ]; then
-  log "FSR 4 через міст FSR2→FSR4 (dinput8 з теки гри; у грі має бути ввімкнено FSR 2)"
-elif [ "$OPTI_METHOD" = "direct" ]; then
-  export SteamDeck=0
-  log "FSR 4 «один файл» у вбудований FSR 3.1 гри${OPTI_DLL:+ (override ${OPTI_DLL}=n,b)}"
-elif [ -n "$OPTI_DLL" ]; then
-  export SteamDeck=0   # деякі ігри на «Steam Deck» ховають DLSS/FSR
-  log "OptiScaler увімкнено: ${OPTI_DLL}=n,b (власна генерація кадрів: $OPTI_FG)"
 fi
 
 # --- MangoHud: невидимий лог FPS кожні 250 мс
@@ -274,11 +247,11 @@ fi
 # --- генерація кадрів — лише MAKO: AutoFPS нічого не вмикає, лише враховує множник; VRR і
 #     частотою екрана в цій грі керує MAKO
 EXT_FG="$AUTOFPS_EXT_FG"
-WANT=0; FG_WANT=0; USE_LSFG=0
+WANT=0; FG_WANT=0
 log "mangohud=$USE_MANGO, генерація кадрів MAKO: $EXT_FG"
 
-printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"lsfg":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_fg":%d,"opti_method":"%s","ext_fg":%d,"fg_tool":"%s","ll":%d}\n' \
-  "$APPID" "$$" "$(date +%s)" "$MODE" "$USE_MANGO" "$USE_LSFG" "$WANT" "$FG_WANT" "$OPTI_DLL" "${OPTI_FG:-0}" "$OPTI_METHOD" "$EXT_FG" "$AUTOFPS_FG_TOOL" "${OPTI_LL:-0}" >"$CACHE/current.json"
+printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_method":"%s","ext_fg":%d,"fg_tool":"%s","ll":%d}\n' \
+  "$APPID" "$$" "$(date +%s)" "$MODE" "$USE_MANGO" "$WANT" "$FG_WANT" "$OPTI_DLL" "$OPTI_METHOD" "$EXT_FG" "$AUTOFPS_FG_TOOL" "${OPTI_LL:-0}" >"$CACHE/current.json"
 
 # --- Cyberpunk 2077: без лаунчера CD Projekt (REDlauncher чекає кнопки «Грати», а з OptiScaler
 #     у грі запуск через нього нестабільний) — гра стартує одразу

@@ -380,8 +380,8 @@ def run_clean(cmd, appid, args, log=print):
     path = engine_ini(install, compat)
     if not path:
         return
-    import optiscaler as O
-    ac = O.has_anticheat(install) or C.game_facts(appid).get("ac")
+    import fsr_common as F
+    ac = F.has_anticheat(install) or C.game_facts(appid).get("ac")
     if cmd != "apply" or not settings.get("clean_picture", False) or ac:
         if remove_from(path, CLEAN_BEGIN, CLEAN_END, keep_lock=True):
             log("чиста картинка: прибрано" + (f" (античит {ac})" if ac else ""))

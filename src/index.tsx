@@ -40,7 +40,6 @@ type Settings = {
   fg_tool?: "mako" | "none";
   auto_tdp?: "battery" | "always" | "off";
   autotune: boolean;
-  lavd_ab?: boolean;
   no_deck_mode?: boolean;
   clean_picture?: boolean;
   ue5_tweak?: boolean;
@@ -123,7 +122,7 @@ const getAdvice = callable<[appid?: number | null], AdviceResp>("advice");
 const adviceApply = callable<[appid: number, id: string], { ok: boolean; message: string }>("advice_apply");
 const adviceDismiss = callable<[appid: number, id: string, days: number | null], boolean>("advice_dismiss");
 
-type Game = { appid: number; name: string; enabled: boolean; seen: number; opti: boolean; shortcut?: boolean; launcher?: string };
+type Game = { appid: number; name: string; enabled: boolean; seen: number; shortcut?: boolean; launcher?: string };
 const gamePreset = callable<[appid: number], { name: string; mako: Record<string, Record<string, unknown>>; done: boolean } | null>("game_preset");
 const gamePresetDone = callable<[appid: number, ok: boolean, note: string], boolean>("game_preset_done");
 
@@ -1322,15 +1321,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         </PanelSectionRow>
       )}
 
-      <Label>Графіка · усі ігри</Label>
-      <Pills
-        options={[
-          { id: "on", label: "Авто-підбір" },
-          { id: "off", label: "Не змінювати" },
-        ]}
-        value={s.autotune ? "on" : "off"}
-        onPick={(v) => update("autotune", v === "on")}
-      />
+      <Label>Графіка</Label>
       {t && (
         <Note>
           {[TUNE_STATE[t.state] ?? t.state, t.bound === "cpu" ? "упор у процесор" : t.bound === "gpu" ? "упор у відеокарту" : "", t.summary]
@@ -1516,9 +1507,6 @@ function FsrTab() {
     } else if (g.anticheat || (!g.route && g.why)) {
       title = g.anticheat ? "Недоступно: античит" : "FSR 4 Lite недоступний";
       desc = g.why;
-    } else if (g.busy) {
-      title = "Зачекай";
-      desc = `${g.busy} — FSR 4 можна буде ввімкнути після цього`;
     } else {
       canEnable = !!g.route;
       title = g.capcom && g.route === "direct" ? "Capcom: FSR 3.1 → FSR 4 Lite + REFramework" : "FSR 4 Lite вимкнено";
@@ -2552,14 +2540,6 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             description="Ігри бачать звичайний ПК: усі налаштування графіки, кнопки Xbox, без урізаних пресетів для Deck. Діє з наступного запуску гри"
             checked={s.no_deck_mode ?? true}
             onChange={(v: boolean) => update("no_deck_mode", v)}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="Планувальник LAVD (експеримент)"
-            description="Кожна гра по 2 сесії (≥5 хв) з LAVD і без — далі лишається кращий: рівніші просідання FPS або менше ват. Після гри планувальник повертається як був"
-            checked={!!s.lavd_ab}
-            onChange={(v: boolean) => update("lavd_ab", v)}
           />
         </PanelSectionRow>
         <PanelSectionRow>

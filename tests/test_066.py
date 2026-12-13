@@ -2,6 +2,7 @@
 справжні вати сходинок, одна метрика FPS."""
 import logging
 import os
+import re
 import sys
 import types
 import unittest
@@ -94,121 +95,6 @@ class PowerRestore(unittest.TestCase):
         self.assertEqual(restored, [{"profile": "performance"}])
 
 
-class Lavd(unittest.TestCase):
-    def test_decide(self):
-        D = main.Plugin._sched_decide
-        self.assertIsNone(D({"lavd": [{"p5": 50}], "none": [{"p5": 40}, {"p5": 40}]}))
-        self.assertEqual(D({"lavd": [{"p5": 50}, {"p5": 52}], "none": [{"p5": 45}, {"p5": 46}]}), "lavd")
-        self.assertEqual(D({"lavd": [{"p5": 45, "w": 10}, {"p5": 45, "w": 10}],
-                            "none": [{"p5": 45, "w": 12}, {"p5": 45, "w": 12}]}), "lavd")
-        self.assertEqual(D({"lavd": [{"p5": 44, "w": 12}, {"p5": 44, "w": 12}],
-                            "none": [{"p5": 45, "w": 12}, {"p5": 45, "w": 12}]}), "none")
-
-    def test_alternates_and_restores(self):
-        p = plugin()
-        p.appid, p.games = "7", {}
-        p.settings["lavd_ab"] = True
-        p._remember_orig = p._forget_orig = lambda *a: None
-        st = {"cur": "none"}
-        p.sched = types.SimpleNamespace(available=True, get=lambda: st["cur"],
-                                        set=lambda v: st.update(cur=v) or True)
-        p._sched_begin()
-        self.assertEqual(st["cur"], "lavd")                       # перша сесія — з LAVD
-        p.sess_win = [(60.0, 50.0, 10.0)] * 40
-        orig = main._save_json
-        main._save_json = lambda *a: None
-        try:
-            p._sched_end()
-        finally:
-            main._save_json = orig
-        self.assertEqual(st["cur"], "none")                       # повернули як було
-        self.assertEqual(len(p.games["7"]["sched"]["lavd"]), 1)
-        p._sched_begin()
-        self.assertEqual(p.sched_variant, "none")                 # наступна — без LAVD
-
-
-class FakeIO:
-    """Черга, яку тест «прокручує» вручну — як справжній потік io, але детерміновано."""
-    def __init__(self):
-        self.q = []
-
-    def submit(self, fn):
-        self.q.append(fn)
-
-    def run(self):
-        while self.q:
-            self.q.pop(0)()
-
-
-class LavdReview(unittest.TestCase):
-    def mk(self):
-        p = plugin()
-        p.appid, p.games, p.io = "7", {}, FakeIO()
-        p.settings["lavd_ab"] = True
-        p.mem = {}
-        p._remember_orig = lambda k, v: p.mem.setdefault(k, v)
-        p._forget_orig = lambda k: p.mem.pop(k, None)
-        p.st = {"cur": "none"}
-        p.sched = types.SimpleNamespace(available=True, get=lambda: p.st["cur"],
-                                        set=lambda v: p.st.update(cur=v) or True)
-        p.sess_win = []
-        return p
-
-    def test_end_before_begin_job_ran_still_restores(self):
-        p = self.mk()
-        p._sched_begin()
-        p._sched_end()                           # гра закрилась, черга ще не відпрацювала
-        self.assertEqual(p.st["cur"], "none")
-        p.io.run()
-        self.assertEqual(p.st["cur"], "none")    # FIFO: спершу lavd, потім повернення
-        self.assertEqual(p.mem, {})              # запис забуто лише після повернення
-
-    def test_record_kept_if_restore_fails(self):
-        p = self.mk()
-        p._sched_begin()
-        p.io.run()
-        self.assertEqual(p.mem, {"sched": "none"})   # на диску — до зміни
-        p.sched.set = lambda v: False
-        p._sched_end()
-        p.io.run()
-        self.assertEqual(p.mem, {"sched": "none"})   # не повернули — запис лишається для старту
-
-    def test_unknown_state_keeps_record(self):
-        p = self.mk()
-        p._sched_begin()
-        p.io.run()
-        p.sched.get = lambda: None               # steamosctl не відповів
-        p._sched_end()
-        p.io.run()
-        self.assertEqual(p.mem, {"sched": "none"})
-
-    def test_safe_mode_no_lavd(self):
-        p = self.mk()
-        p._sched_begin("safe")
-        p.io.run()
-        self.assertEqual(p.st["cur"], "none")
-        self.assertIsNone(p.sched_variant)
-
-    def test_crash_with_lavd_picks_none(self):
-        p = self.mk()
-        p._save = []
-        p._sched_begin()
-        p.io.run()
-        orig = main._save_json
-        main._save_json = lambda *a: None
-        try:
-            p._sched_end(crashed=True)
-        finally:
-            main._save_json = orig
-        self.assertEqual(p.games["7"]["sched"]["pick"], "none")
-
-    def test_decide_same_conditions_only(self):
-        D = main.Plugin._sched_decide
-        ab = {"lavd": [{"p5": 60, "cond": "ac:60:1"}, {"p5": 60, "cond": "ac:60:1"}],
-              "none": [{"p5": 40, "cond": "bat:60:1"}, {"p5": 40, "cond": "bat:60:1"}]}
-        self.assertIsNone(D(ab))                 # різні умови (зарядка/батарея) — не порівнюємо
-
-
 class RestartDisplay(unittest.TestCase):
     def test_disp_orig_survives_restart(self):
         import json
@@ -272,7 +158,7 @@ class NoLossless(unittest.TestCase):
     def test_no_lsfg_left(self):
         for rel in ("main.py", "defaults/bin/autofps", "defaults/bin/autofps_common.py", "src/index.tsx"):
             with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
-                text = f.read()
+                text = re.sub(r"REMOVED_SETTINGS = \(.*?\)", "", f.read(), flags=re.S)   # чистка старих ключів
             for bad in ("write_lsfg", "lsfg_status", "export LSFGVK_CONFIG", "lsfg-vk-cli", "fg_allow_3x"):
                 self.assertNotIn(bad, text, f"{rel}: {bad}")
 

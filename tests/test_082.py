@@ -75,7 +75,7 @@ if __name__ == "__main__":
 
 class Install(unittest.TestCase):
     def test_bad_checksum_cleans_up(self):
-        import optiscaler as O
+        import fsr_common as O
         tmp = tempfile.mkdtemp()
         orig = (NX.APP_DIR, NX.APP, NX.OWN, NX.latest, NX.running, O.http_get)
         NX.APP_DIR = tmp

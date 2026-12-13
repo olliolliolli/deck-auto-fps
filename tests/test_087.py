@@ -231,7 +231,7 @@ class RevertAll(unittest.TestCase):
         if hasattr(main, "LEG"):
             patches.append(mock.patch.object(main.LEG, "games_dir", lambda: os.path.join(self.cfg, "none")))
         else:
-            patches.append(mock.patch.object(main.O, "games_dir", lambda: os.path.join(self.cfg, "none")))
+            patches.append(mock.patch.object(main.LEG, "games_dir", lambda: os.path.join(self.cfg, "none")))
         for pt in patches:
             pt.start()
             self.addCleanup(pt.stop)
@@ -310,6 +310,80 @@ class MemToast(unittest.TestCase):
                 self.assertTrue(p._mem_toast_due("6"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class LegacyOptiScaler(unittest.TestCase):
+    """0.87: старий OptiScaler AutoFPS прибрано — на старті повертаємо оригінальні файли ігор."""
+
+    def setUp(self):
+        import opti_legacy as LEG
+        self.LEG = LEG
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = os.path.join(self.tmp, "cfg")
+        os.makedirs(os.path.join(self.cfg, "optiscaler_games"))
+        self.game = os.path.join(self.tmp, "game")
+        os.makedirs(self.game)
+        with open(os.path.join(self.game, "dxgi.dll"), "w") as f:
+            f.write("optiscaler")
+        with open(os.path.join(self.game, "dxgi.dll.b"), "w") as f:
+            f.write("original")
+        with open(os.path.join(self.game, "OptiScaler.ini"), "w") as f:
+            f.write("x")
+        C.save_json(os.path.join(self.cfg, "optiscaler_games", "1.json"),
+                    {"enabled": True, "target": self.game, "install": self.game,
+                     "files": ["dxgi.dll", "OptiScaler.ini"], "backups": ["dxgi.dll"]})
+        C.save_json(os.path.join(self.cfg, "optiscaler_games", "2.json"),
+                    {"enabled": True, "target": os.path.join(self.tmp, "sd-card-gone"), "files": ["dxgi.dll"]})
+        C.save_json(os.path.join(self.cfg, "optiscaler_games", "3.json"), {"enabled": False})
+        open(os.path.join(self.cfg, "dlloverride_5"), "w").close()
+        pt = mock.patch.object(C, "CFG_DIR", self.cfg)
+        pt.start()
+        self.addCleanup(pt.stop)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_migrate_restores_and_defers_unreachable(self):
+        done, left = self.LEG.migrate(log=lambda *a: None)
+        self.assertEqual((done, left), (["1"], ["2"]))
+        with open(os.path.join(self.game, "dxgi.dll")) as f:
+            self.assertEqual(f.read(), "original")
+        self.assertFalse(os.path.exists(os.path.join(self.game, "OptiScaler.ini")))
+        self.assertFalse(self.LEG.load_game("1")["enabled"])
+        self.assertTrue(self.LEG.load_game("2")["enabled"])          # бекапи не загублено — наступного разу
+        self.assertFalse(os.path.exists(os.path.join(self.cfg, "dlloverride_5")))
+
+    def test_running_game_waits(self):
+        done, left = self.LEG.migrate(log=lambda *a: None, running="1")
+        self.assertEqual(done, [])
+        self.assertIn("1", left)
+
+
+class Removed(unittest.TestCase):
+    def test_settings_and_wrapper(self):
+        for k in main.REMOVED_SETTINGS:
+            self.assertNotIn(k, main.DEFAULT_SETTINGS)
+        with open(os.path.join(ROOT, "defaults", "bin", "autofps"), encoding="utf-8") as f:
+            text = f.read()
+        for bad in ("optiscaler.py", "profiles_db", "dlloverride", '"lsfg":'):
+            self.assertNotIn(bad, text)
+        self.assertIn('"$DIR/hlx.py" ensure', text)
+        for name in ("optiscaler.py", "profiles_db.py"):
+            self.assertFalse(os.path.exists(os.path.join(ROOT, "defaults", "bin", name)))
+        for name in ("share_profile", "opti_status", "opti_enable", "set_game_profile", "forget_all",
+                     "health_report", "_sched_begin", "_counts_generated"):
+            self.assertFalse(hasattr(main.Plugin, name), name)
+        self.assertFalse(hasattr(main.P, "CpuSched"))
+
+    def test_hlx_cli_prints_ll(self):
+        import io
+        import contextlib
+        import hlx
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["hlx.py", "ensure", "1"]), \
+                mock.patch.object(hlx, "load_game", return_value={}), contextlib.redirect_stdout(out):
+            hlx.main()
+        self.assertEqual(out.getvalue().split(), ["DLL=", "METHOD=", "LL=0"])
 
 
 if __name__ == "__main__":

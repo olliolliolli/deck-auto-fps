@@ -124,23 +124,6 @@ def current_spl():
     return None
 
 
-class CpuSched:
-    """Планувальник процесора через steamos-manager (без root): none | lavd (sched_ext)."""
-
-    def __init__(self, tdp):
-        self.tdp = tdp
-        out = tdp._run("get-available-cpu-schedulers") if tdp.cli else None
-        self.options = [w.strip("- ").strip() for w in (out or "").splitlines() if w.strip().startswith("-")]
-        self.available = "lavd" in self.options and "none" in self.options
-
-    def get(self):
-        out = self.tdp._run("get-cpu-scheduler") or ""
-        return out.split()[-1] if out.split() else None
-
-    def set(self, name):
-        return self.tdp._run("set-cpu-scheduler", name) is not None
-
-
 def _hwmon(name):
     for d in glob.glob("/sys/class/hwmon/hwmon*"):
         if _read(os.path.join(d, "name")) == name:

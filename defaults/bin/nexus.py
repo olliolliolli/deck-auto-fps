@@ -31,17 +31,17 @@ GAME_ID_RE = re.compile(r"xodus-nexus/shortcuts/launch-game\"?\s+\"?([a-f0-9]{16
 
 
 def running():
-    import optiscaler as O
+    import fsr_common as F
     try:
-        r = subprocess.run(["pgrep", "-f", r"xodus-nexus\.bin"], capture_output=True, text=True, env=O._env(), timeout=5)
+        r = subprocess.run(["pgrep", "-f", r"xodus-nexus\.bin"], capture_output=True, text=True, env=F._env(), timeout=5)
     except (OSError, subprocess.SubprocessError):
         return False
     return r.returncode == 0
 
 
 def latest():
-    import optiscaler as O
-    rel = json.loads(O.http_get(API, timeout=20))
+    import fsr_common as F
+    rel = json.loads(F.http_get(API, timeout=20))
     if rel.get("draft") or rel.get("prerelease"):
         raise RuntimeError("немає стабільного релізу Nexus")
     a = next((x for x in rel.get("assets", []) if ASSET_RE.match(x.get("name", ""))), None)
@@ -62,8 +62,8 @@ def install(log=print):
     lat = latest()
     if not lat["sha256"] and not lat["sha512_url"]:
         raise RuntimeError("GitHub не дав контрольну суму — не встановлюю")
-    import optiscaler as O
-    want512 = O.http_get(lat["sha512_url"], timeout=20).split()[0].lower() if lat["sha512_url"] else ""
+    import fsr_common as F
+    want512 = F.http_get(lat["sha512_url"], timeout=20).split()[0].lower() if lat["sha512_url"] else ""
     os.makedirs(APP_DIR, 0o755, exist_ok=True)
     for old in glob.glob(os.path.join(APP_DIR, ".autofps-dl-*")):
         try:
@@ -74,7 +74,7 @@ def install(log=print):
     os.close(fd)
     h256, h512 = hashlib.sha256(), hashlib.sha512()
     try:
-        O.http_get(lat["url"], dest=tmp, timeout=900)
+        F.http_get(lat["url"], dest=tmp, timeout=900)
         with open(tmp, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 h256.update(chunk)

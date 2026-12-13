@@ -27,7 +27,7 @@ sys.modules.setdefault("decky", d)
 import main  # noqa: E402
 import hlx  # noqa: E402
 import mako  # noqa: E402
-import optiscaler as O  # noqa: E402
+import fsr_common as O  # noqa: E402
 
 FFX = b"MZ" + b"".join(hlx.FFX_EXPORTS)
 

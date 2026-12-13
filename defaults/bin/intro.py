@@ -150,8 +150,8 @@ def apply(appid, args, log=print):
     install = T.find_install(args)
     if not install or not os.path.isdir(install):
         return
-    import optiscaler as O
-    ac = O.has_anticheat(install) or C.game_facts(appid).get("ac")
+    import fsr_common as F
+    ac = F.has_anticheat(install) or C.game_facts(appid).get("ac")
     if not settings.get("skip_intros", False) or ac:
         remove(appid, log)
         return
