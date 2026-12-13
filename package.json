@@ -1,7 +1,7 @@
 {
   "name": "autofps",
-  "version": "0.85.0",
-  "description": "Decky plugin: auto FPS tier + lsfg-vk frame generation",
+  "version": "0.87.0",
+  "description": "Decky plugin: auto FPS limit, power and graphics tuning for SteamOS handhelds (MAKO frame generation aware)",
   "type": "module",
   "scripts": {
     "build": "rollup -c",

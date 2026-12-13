@@ -68,6 +68,7 @@ type Tune = {
 
 type Status = {
   ue5_crashed?: boolean;
+  ue5_crashed_appid?: string | null;
   fg_launchers?: { mako?: string };
   device: { id: string; label: string; tiers: number[]; max_hz: number; quality_target: number; res: [number, number]; vrr?: boolean };
   settings: Settings;
@@ -365,8 +366,11 @@ const setAudioLatency = callable<[appid: number, ms: number], { ok: boolean; err
 const setSpeakersAwake = callable<[on: boolean], { ok: boolean; on?: boolean; error?: string }>("set_speakers_awake");
 const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audio");
 const qamSeen = callable<[key?: number], boolean>("qam_seen");
+const ue5EnableGame = callable<[appid: string], { ok: boolean; error?: string }>("ue5_enable_game");
+type RevertResp = { ok: boolean; done: number; skipped: string[]; errors: string[] };
+const revertAll = callable<[], RevertResp>("revert_all");
 type UpdInfo = {
-  autofps?: { current: string; latest: string | null; url: string; sha256: string; update: boolean; error: string };
+  autofps?: { current: string; current_build?: number | null; latest: string | null; latest_build?: number | null; url: string; sha256: string; update: boolean; error: string };
   mako?: MakoInfo;
   hlx?: HlxStatus;
   error?: string;
@@ -1346,10 +1350,11 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         <ToggleField
           label="UE5 твік"
           description="Ігри на Unreal Engine 5: кеш шейдерів, рівніший кадр, дешевші важкі ефекти (Engine.ini). Якщо гра впаде з ним, AutoFPS сам вимкне твік для неї. З наступного запуску гри"
-          checked={s.ue5_tweak !== false && !st.ue5_crashed}
+          checked={s.ue5_tweak !== false}
           onChange={(v: boolean) => update("ue5_tweak", v)}
         />
       </PanelSectionRow>
+      <Ue5CrashNote st={st} />
       <PanelSectionRow>
         <ToggleField
           label="Пропуск заставок"
@@ -2332,6 +2337,77 @@ function SoundSection() {
   );
 }
 
+const withBuild = (v: string | null | undefined, b?: number | null) => (v && b ? `${v} (збірка ${b})` : v);
+
+/** UE5 твік вимкнено для гри, що з ним падала: пояснення й кнопка «увімкнути лише для неї». */
+function Ue5CrashNote({ st }: { st: Status }) {
+  const [busy, setBusy] = useState(false);
+  const a = st.ue5_crashed_appid;
+  if (!st.ue5_crashed || !a || st.settings.ue5_tweak === false) return null;
+  return (
+    <>
+      <Note>
+        <span style={{ color: C.warn }}>⚠</span> Для {gameTitle(Number(a))} вимкнено після падіння
+      </Note>
+      <PanelSectionRow>
+        <ActionButton
+          disabled={busy}
+          description="Твік знову додасться з наступного запуску цієї гри. Якщо впаде знову — AutoFPS знову вимкне"
+          onClick={async () => {
+            setBusy(true);
+            const r = await ue5EnableGame(a).catch((e) => ({ ok: false, error: String(e) }));
+            toaster.toast({ title: "AutoFPS", body: r.ok ? "UE5 твік для цієї гри — з наступного запуску" : `Не вдалося: ${r.error}` });
+            setBusy(false);
+          }}
+        >
+          Увімкнути для цієї гри
+        </ActionButton>
+      </PanelSectionRow>
+    </>
+  );
+}
+
+/** «Повернути всі ігри як було» — перед видаленням AutoFPS (два натискання). */
+function RevertAllButton() {
+  const [armed, setArmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const t = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(t.current), []);
+  return (
+    <PanelSectionRow>
+      <ActionButton
+        danger
+        disabled={busy}
+        description="Прибирає з усіх ігор FSR 4 Lite, твіки Engine.ini / boot.config, пропуск заставок і «лише читання»; графіка ігор повернеться до оригіналу при наступному запуску кожної гри. Налаштування AutoFPS лишаються"
+        onClick={async () => {
+          if (!armed) {
+            setArmed(true);
+            window.clearTimeout(t.current);
+            t.current = window.setTimeout(() => setArmed(false), 8000);
+            return;
+          }
+          setArmed(false);
+          setBusy(true);
+          try {
+            const r = await revertAll();
+            toaster.toast({
+              title: "AutoFPS: ігри повернуто",
+              body: `Змін прибрано: ${r.done}.` + (r.skipped.length ? ` Пропущено: ${r.skipped.join(", ")}.` : "") +
+                (r.errors.length ? ` Помилки: ${r.errors.join("; ")}` : " Графіка — з наступного запуску кожної гри"),
+            });
+          } catch (e) {
+            toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e)}` });
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        {busy ? "Повертаю…" : armed ? "⚠ Точно? Натисни ще раз" : "Повернути всі ігри як було (перед видаленням)"}
+      </ActionButton>
+    </PanelSectionRow>
+  );
+}
+
 function UpdatesSection() {
   const [info, setInfo] = useState<UpdInfo | null>(null);
   const [busy, setBusy] = useState("");
@@ -2369,7 +2445,7 @@ function UpdatesSection() {
       {info && (
         <div style={C.card}>
           {info.error && <Note>Не вдалося: {info.error}</Note>}
-          {a && row("AutoFPS", a.current, a.latest, a.update, a.error)}
+          {a && row("AutoFPS", withBuild(a.current, a.current_build), withBuild(a.latest, a.latest_build), a.update, a.error)}
           {m && row("MAKO", m.plugin, m.latest, !!m.update, m.check_error)}
           {h && row("FSR 4 Lite + OptiScaler", h.installed ?? "не завантажено", h.latest, !!h.update, h.check_error)}
         </div>
@@ -2547,6 +2623,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             Зібрати діагностику
           </ActionButton>
         </PanelSectionRow>
+        <RevertAllButton />
       </PanelSection>
       <EnergySection st={st} />
       <NexusSection />

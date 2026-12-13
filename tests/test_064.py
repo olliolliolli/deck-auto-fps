@@ -146,11 +146,18 @@ class Power(unittest.TestCase):
         p = self.plugin("60", False)
         p._vrr = lambda: False
         p.power_user, p.tdp_state, p.tdp_orig, p.tuning = False, "off", None, False
-        p.pw.current_profile = lambda: "custom"
-        p._tdp_set = lambda *a: self.fail("не мав керувати")
+        p.appid, p.games, p.tdp_cur = "1", {}, None
+        p._tdp_saved_key = lambda: "k"
+        p._remember_orig = lambda *a: self.fail("не мав запам'ятовувати")
+        # 0.87: профіль custom бачить перша задача _tdp_set (знімок у потоці io)
+        p.pw.kind, p.pw.levels = "profiles", [{"profile": "low-power"}, {"profile": "performance"}]
+        p.pw.snapshot = lambda: {"profile": "custom", "boost": None}
+        p.pw.apply = lambda i: self.fail("не мав керувати")
+        p.pw.label = lambda i: str(i)
         main.Plugin._tdp_begin(p)
         self.assertTrue(p.power_user)
         self.assertEqual(p.tdp_state, "off")
+        self.assertIsNone(p.tdp_orig)
 
 
 class TvKeys(unittest.TestCase):

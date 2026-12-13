@@ -9,6 +9,10 @@ npm run build
 rm -rf out && mkdir -p out/AutoFPS
 cp -r dist plugin.json package.json main.py README.md LICENSE out/AutoFPS/
 cp -r defaults/* out/AutoFPS/
+# номер збірки CI (BUILD=${{ github.run_number }}) — у package.json пакета: «Перевірити оновлення» порівнює й збірку
+if [ -n "${BUILD:-}" ]; then
+  node -e 'const f=process.argv[1],p=JSON.parse(require("fs").readFileSync(f,"utf8"));p.build=Number(process.argv[2]);require("fs").writeFileSync(f,JSON.stringify(p,null,2)+"\n")' out/AutoFPS/package.json "$BUILD"
+fi
 # міст FSR2→FSR4 для RE Engine (Windows DLL); без MinGW плагін збирається без нього
 if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
   sh native/fsr2bridge/build.sh

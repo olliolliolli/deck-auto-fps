@@ -109,7 +109,7 @@ class MakoDetect(unittest.TestCase):
             main.CURRENT_FILE = cur
             main.M.multiplier = lambda ac=False, appid=None: 3
             try:
-                self.assertEqual(main.their_multiplier(), 3)    # хоча в налаштуваннях fg_tool=lsfg
+                self.assertEqual(main.their_multiplier(False), 3)    # хоча в налаштуваннях fg_tool=lsfg
             finally:
                 main.CURRENT_FILE, main.M.multiplier = orig
         finally:

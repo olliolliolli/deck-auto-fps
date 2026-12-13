@@ -2,6 +2,7 @@ name: Build AutoFPS
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -12,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # теги релізів — для перевірки «Версію піднято?»
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -21,9 +24,26 @@ jobs:
           python3 -m pyflakes main.py defaults/bin/*.py tests/*.py
           bash -n defaults/bin/autofps
           python3 -m unittest discover -s tests -v
+      - name: Версію піднято?
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          PREV=$(git tag -l "v$VER-b*" | sort -V | tail -1)
+          if [ -z "$PREV" ]; then
+            echo "Реліз версії $VER ще не публікувався — гаразд"
+            exit 0
+          fi
+          if git diff --quiet "$PREV" HEAD -- main.py src defaults; then
+            echo "Код не змінився з $PREV — гаразд"
+          else
+            echo "::error::Реліз $PREV уже є, а код (main.py, src, defaults) змінився — підніми version у package.json"
+            git diff --stat "$PREV" HEAD -- main.py src defaults | tail -5
+            exit 1
+          fi
       - name: MinGW (міст FSR2→FSR4)
         run: sudo apt-get update -q && sudo apt-get install -y -q gcc-mingw-w64-x86-64
       - run: bash build.sh
+        env:
+          BUILD: ${{ github.run_number }}
       - name: Show package contents
         run: unzip -l AutoFPS.zip
       - uses: actions/upload-artifact@v4
@@ -31,13 +51,18 @@ jobs:
           name: AutoFPS
           path: AutoFPS.zip
       - name: Publish versioned release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VER=$(node -p "require('./package.json').version")
           TAG="v$VER-b${{ github.run_number }}"
-          gh release create "$TAG" AutoFPS.zip --prerelease             --title "AutoFPS $VER (збірка ${{ github.run_number }})"             --notes "Окрема версія для відкату. Коміт ${{ github.sha }}."             --target ${{ github.sha }}
+          gh release create "$TAG" AutoFPS.zip --prerelease \
+            --title "AutoFPS $VER (збірка ${{ github.run_number }})" \
+            --notes "Окрема версія для відкату. Коміт ${{ github.sha }}." \
+            --target ${{ github.sha }}
       - name: Publish release "latest"
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
