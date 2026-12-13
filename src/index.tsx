@@ -1,12 +1,8 @@
 import {
-  DialogButton,
   Focusable,
   Field,
-  ModalRoot,
   PanelSection,
   PanelSectionRow,
-  Router,
-  showModal,
   SliderField,
   staticClasses,
   TextField,
@@ -25,91 +21,19 @@ import {
   removeWrapper,
   writeLaunchOptions,
 } from "./launchOptions";
+import { fpsSpan, fpsToMode, fpsToPos, gamePickerOptions, hasMako, hhmm, withBuild } from "./format";
+import { registerSleep } from "./sleep";
+import { gameImage, gameNames, gameTitle, runningAppId } from "./steamApps";
+import type { Energy, Game, Settings, Status } from "./types";
+import { ProfileCard } from "./ui/ProfileCard";
+import { C } from "./ui/theme";
+import { Ue5Section } from "./ui/Ue5Section";
+import { ActionButton, AToggle, BigButton, Check, FButton, FooterNote, Label, MoreBlock, Note, Pills, Select } from "./ui/widgets";
 
 declare const SteamClient: any;
 
 // ------------------------------------------------------------------ типи й виклики бекенда
 
-type Settings = {
-  enabled: boolean;
-  mode: string;
-  bat_mode?: string;
-  ac_mode?: string;
-  fg_tool?: "mako" | "none";
-  auto_tdp?: "battery" | "always" | "off";
-  autotune: boolean;
-  no_deck_mode?: boolean;
-  clean_picture?: boolean;
-  ue5_tweak?: boolean;
-  idle_fps?: boolean;
-  skip_intros?: boolean;
-  stable_mode?: boolean;
-  boost_ab?: boolean;
-  vrr_eco?: boolean;
-  dock_auto?: boolean;
-  dock_audio?: boolean;
-  tv_max_height?: number;
-};
-
-type Tune = {
-  appid: string;
-  engine: string | null;
-  state: "tuning" | "done" | "cpu" | "off" | "wait" | "user";
-  level: number | null;
-  steps: number | null;
-  note: string;
-  summary: string;
-  bound?: "cpu" | "gpu" | null;
-  gpu_load?: number | null;
-};
-
-type Status = {
-  limit_live?: boolean | null;
-  limit_note?: string;
-  limit_via?: "mako" | "mango" | "gamescope" | null;
-  ue5_crashed?: boolean;
-  ue5_crashed_appid?: string | null;
-  fg_launchers?: { mako?: string };
-  device: { id: string; label: string; tiers: number[]; max_hz: number; quality_target: number; res: [number, number]; vrr?: boolean };
-  settings: Settings;
-  appid: string | null;
-  phase: string;
-  base: number;
-  mult: number;
-  out: number;
-  fps_now: number | null;
-  message: string;
-  tune: Tune | null;
-  events: { t: number; title: string; body: string }[];
-  power?: {
-    ac: boolean;
-    battery: number | null;
-    tdp_available: boolean;
-    level: string | null;
-    tdp_state: string;
-    telemetry?: { temp: number | null; watts: number | null };
-    hot?: boolean;
-    mode: string;
-  };
-  graphics_target?: number;
-  battery?: { watts: number; wh: number; discharging: boolean; minutes: number | null; charge_w?: number } | null;
-  energy?: Energy | null;
-  forecast?: { w: number; min_now: number | null; min_full: number | null; n: number } | null;
-  render?: string;
-};
-
-type Energy = {
-  sys?: number | null;
-  soc?: number | null;
-  gfx?: number | null;
-  cpu?: number | null;
-  misc?: number | null;
-  rest?: number | null;
-  br?: number | null;
-  throttle?: "power" | "hot" | null;
-  mako?: number | null;
-  prof?: string;
-};
 type AdviceItem = {
   id: string;
   title: string;
@@ -123,7 +47,6 @@ const getAdvice = callable<[appid?: number | null], AdviceResp>("advice");
 const adviceApply = callable<[appid: number, id: string], { ok: boolean; message: string }>("advice_apply");
 const adviceDismiss = callable<[appid: number, id: string, days: number | null], boolean>("advice_dismiss");
 
-type Game = { appid: number; name: string; enabled: boolean; seen: number; shortcut?: boolean; launcher?: string };
 const gamePreset = callable<[appid: number], { name: string; mako: Record<string, Record<string, unknown>>; done: boolean } | null>("game_preset");
 const gamePresetDone = callable<[appid: number, ok: boolean, note: string], boolean>("game_preset_done");
 
@@ -366,7 +289,8 @@ const setAudioLatency = callable<[appid: number, ms: number], { ok: boolean; err
 const setSpeakersAwake = callable<[on: boolean], { ok: boolean; on?: boolean; error?: string }>("set_speakers_awake");
 const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audio");
 const qamSeen = callable<[key?: number], boolean>("qam_seen");
-const ue5EnableGame = callable<[appid: string], { ok: boolean; error?: string }>("ue5_enable_game");
+const onSuspendCall = callable<[], boolean>("on_suspend");
+const onResumeCall = callable<[], boolean>("on_resume");
 type RevertResp = { ok: boolean; done: number; skipped: string[]; errors: string[] };
 const revertAll = callable<[], RevertResp>("revert_all");
 type UpdInfo = {
@@ -387,103 +311,11 @@ function makoCall<T>(method: string, ...args: unknown[]): Promise<T> {
 
 // ------------------------------------------------------------------ вигляд
 
-const C = {
-  card: { background: "rgba(255,255,255,0.05)", borderRadius: "12px", padding: "10px 12px" } as const,
-  dim: { fontSize: "12px", lineHeight: "16px", color: "#9aa7b8" } as const,
-  label: {
-    fontSize: "11px",
-    fontWeight: 700,
-    letterSpacing: "0.08em",
-    color: "#8fa3bf",
-    textTransform: "uppercase",
-    margin: "12px 0 6px",
-  } as const,
-  accent: "#1a9fff",
-  grad: "linear-gradient(135deg,#5b6cff,#b24bff)",     // фірмовий градієнт AutoFPS (як у значку)
-  ok: "#4cd964",
-  warn: "#ffb547",
-  pill: "rgba(255,255,255,0.08)",
-};
 
-const PHASE: Record<string, string> = {
-  idle: "очікування",
-  waiting: "чекає кнопку",
-  warmup: "розігрів",
-  probe: "вимірювання",
-  locked: "стабільно",
-  manual: "вручну",
-  disabled: "вимкнено",
-};
 
-function Note({ children }: { children: any }) {
-  return <div style={{ ...C.dim, padding: "2px 0 6px" }}>{children}</div>;
-}
 
-function Label({ children }: { children: any }) {
-  return <div style={C.label}>{children}</div>;
-}
 
-/** 100 → «1 год 40 хв» */
-function hm(min: number): string {
-  const h = Math.floor(min / 60);
-  const m = Math.round(min % 60);
-  return h ? `${h} год ${m} хв` : `${m} хв`;
-}
 
-function hhmm(t: number): string {
-  const d = new Date(t * 1000);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-}
-
-function runningAppId(): number | null {
-  const id = Number((Router as any).MainRunningApp?.appid);
-  return Number.isSafeInteger(id) && id > 0 ? id : null;
-}
-
-// обкладинка гри з локального кешу Steam (без інтернету)
-function appOverview(appid: number): any {
-  try {
-    return (window as any).appStore?.GetAppOverviewByAppID(appid) ?? null;
-  } catch {
-    return null;
-  }
-}
-function gameImage(appid: number): string | null {
-  const o = appOverview(appid);
-  if (o?.header_filename) return `/assets/${appid}/${o.header_filename}`;
-  try {
-    const v = (window as any).appStore?.GetCachedVerticalCapsuleURL?.(o);
-    if (Array.isArray(v) && v.length) return v[0];
-  } catch {
-    /* немає в кеші */
-  }
-  return null;
-}
-function gameTitle(appid: number): string {
-  return appOverview(appid)?.display_name ?? gameNames[appid] ?? `Гра ${appid}`;
-}
-
-function Check({ color, size = 18 }: { color: string; size?: number }) {
-  return (
-    <div
-      style={{
-        width: size,
-        height: size,
-        minWidth: size,
-        borderRadius: "50%",
-        background: color,
-        color: "#fff",
-        fontSize: size * 0.62,
-        fontWeight: 800,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-      }}
-    >
-      ✓
-    </div>
-  );
-}
 
 function GameCard({ appid, running, enabled }: { appid: number | null; running: boolean; enabled: boolean | null }) {
   if (appid === null) return <div style={{ ...C.card, ...C.dim }}>Вибери гру нижче</div>;
@@ -723,403 +555,6 @@ function ScalingSection() {
   );
 }
 
-function ProfileCard({ st }: { st: Status }) {
-  const running = !!st.appid;
-  const auto = ["auto", "vrr"].includes(st.power?.mode ?? st.settings.mode);
-  const fps = st.power?.mode === "vrr" ? `VRR до ${st.device.max_hz}` : st.base ? `${st.base} FPS` : "—";
-  const watts = st.battery?.discharging ? st.battery.watts : st.power?.telemetry?.watts;
-  const sub = [
-    running ? fps : `ліміт: ${auto ? "авто" : `${st.power?.mode} FPS`}`,
-    st.mult > 1 ? `FG ×${st.mult}` : "",
-    watts ? `${Math.round(watts)} Вт` : "",
-    st.render ?? "",
-    st.battery?.discharging && st.battery.minutes ? `батарея ≈${hm(st.battery.minutes)}` : "",
-    !running && st.forecast?.min_now ? `у цій грі ≈${hm(st.forecast.min_now)}` : "",
-  ].filter(Boolean);
-  const title = running ? (PHASE[st.phase] ?? st.phase) : "готово до гри";
-  // ліміт не діє зараз (MAKO ще не застосував / MangoHud — з наступного запуску)
-  const limitWarn = running && (st.limit_live === false || !!st.limit_note);
-  const chip = /наступного запуску/.test(st.limit_note ?? "") ? "з наступного запуску" : st.limit_via === "mako" ? "через MAKO" : "ліміт не діє";
-  return (
-    <div
-      style={{
-        border: `2px solid ${C.accent}`,
-        background: "rgba(26,159,255,0.10)",
-        borderRadius: "12px",
-        padding: "10px 12px",
-        display: "flex",
-        gap: "10px",
-        alignItems: "center",
-        marginTop: "10px",
-      }}
-    >
-      <Check color={C.accent} size={26} />
-      <div style={{ minWidth: 0 }}>
-        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-          <div style={{ fontSize: "15px", fontWeight: 800, textTransform: "uppercase" }}>{title}</div>
-          <div
-            style={{
-              fontSize: "10px",
-              fontWeight: 800,
-              padding: "2px 7px",
-              borderRadius: "999px",
-              background: C.accent,
-              color: "#fff",
-              textTransform: "uppercase",
-            }}
-          >
-            {auto ? "авто" : "вручну"}
-          </div>
-          {limitWarn && (
-            <div
-              style={{
-                fontSize: "10px",
-                fontWeight: 800,
-                padding: "2px 7px",
-                borderRadius: "999px",
-                background: "rgba(255,181,71,0.18)",
-                border: `1px solid ${C.warn}`,
-                color: C.warn,
-                whiteSpace: "nowrap",
-              }}
-            >
-              ⚠ {chip}
-            </div>
-          )}
-        </div>
-        <div style={{ ...C.dim, marginTop: "2px" }}>
-          {sub.join(" • ")}
-          {running && st.fps_now != null ? ` • зараз ${Math.round(st.fps_now)}` : ""}
-        </div>
-        {limitWarn && st.limit_note && <div style={{ ...C.dim, color: C.warn, marginTop: "2px" }}>{st.limit_note}</div>}
-      </div>
-    </div>
-  );
-}
-
-/** Кнопка з помітною підсвіткою фокусу з геймпада: власний фон перекриває стандартну підсвітку
- *  Steam, тому рамку й сяйво малюємо самі. onGamepadFocus / onGamepadBlur прокидаються далі. */
-function FButton({ style, onGamepadFocus, onGamepadBlur, ...rest }: any) {
-  const [focus, setFocus] = useState(false);
-  return (
-    <DialogButton
-      {...rest}
-      noFocusRing
-      onGamepadFocus={(e: any) => {
-        setFocus(true);
-        onGamepadFocus?.(e);
-      }}
-      onGamepadBlur={(e: any) => {
-        setFocus(false);
-        onGamepadBlur?.(e);
-      }}
-      style={{
-        transition: "transform 0.08s, box-shadow 0.08s",
-        ...style,
-        ...(focus
-          ? { outline: "2px solid #ffffff", outlineOffset: "-2px", boxShadow: "0 0 12px rgba(26,159,255,0.9)", transform: style?.width === "100%" ? "scale(1.02)" : "scale(1.05)" }
-          : {}),
-      }}
-    />
-  );
-}
-
-/** Кнопка дії в стилі плагіна (замість сірої ButtonItem Decky): на всю ширину, підсвітка фокусу,
- *  опис — під кнопкою. layout ігнорується (завжди «below»). */
-function ActionButton({ children, description, disabled, onClick, danger }: any) {
-  const warn = !!danger;
-  return (
-    <div data-afps-block style={{ width: "100%", margin: "6px 0" }}>
-      <FButton
-        disabled={disabled}
-        onClick={onClick}
-        style={{
-          width: "100%",
-          padding: "9px 10px",
-          borderRadius: "10px",
-          fontSize: "14px",
-          fontWeight: 700,
-          lineHeight: "18px",
-          whiteSpace: "normal",
-          background: warn ? "rgba(255,107,107,0.14)" : "rgba(26,159,255,0.16)",
-          color: disabled ? "#7d8796" : warn ? "#ffb3b3" : "#e8f3ff",
-          border: `1px solid ${warn ? "rgba(255,107,107,0.35)" : "rgba(26,159,255,0.45)"}`,
-          opacity: disabled ? 0.6 : 1,
-        }}
-      >
-        {children}
-      </FButton>
-      {description && <div style={{ ...C.dim, padding: "4px 2px 0" }}>{description}</div>}
-    </div>
-  );
-}
-
-/** Перемикач у кольорах AutoFPS (замість сірого ToggleField): назва ліворуч, доріжка з градієнтом
- *  плагіна праворуч; опис — під перемикачем, коли він у фокусі. why — чому вимкнено (видно завжди). */
-function AToggle({ label, description, checked, onChange, disabled, why }: {
-  label: string;
-  description?: string;
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  disabled?: boolean;
-  why?: string;
-}) {
-  const [focus, setFocus] = useState(false);
-  return (
-    <div data-afps-block style={{ width: "100%", margin: "4px 0" }}>
-      <FButton
-        disabled={disabled}
-        onClick={() => !disabled && onChange(!checked)}
-        onGamepadFocus={() => setFocus(true)}
-        onGamepadBlur={() => setFocus(false)}
-        onMouseEnter={() => setFocus(true)}
-        onMouseLeave={() => setFocus(false)}
-        style={{
-          width: "100%",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: "10px",
-          padding: "9px 12px",
-          borderRadius: "10px",
-          background: C.pill,
-          color: disabled ? "#7d8796" : "#e8f3ff",
-          fontSize: "14px",
-          fontWeight: 700,
-          lineHeight: "18px",
-          textAlign: "left",
-          whiteSpace: "normal",
-          opacity: disabled ? 0.7 : 1,
-        }}
-      >
-        <span style={{ minWidth: 0 }}>{label}</span>
-        <span
-          style={{
-            position: "relative",
-            flex: "0 0 auto",
-            width: "40px",
-            height: "22px",
-            borderRadius: "11px",
-            background: checked && !disabled ? C.grad : "rgba(255,255,255,0.14)",
-            boxShadow: checked && !disabled ? "0 0 8px rgba(150,90,255,0.55)" : "inset 0 1px 3px rgba(0,0,0,0.6)",
-            transition: "background 0.15s",
-          }}
-        >
-          <span
-            style={{
-              position: "absolute",
-              top: "3px",
-              left: checked ? "21px" : "3px",
-              width: "16px",
-              height: "16px",
-              borderRadius: "50%",
-              background: checked && !disabled ? "#fff" : "#9aa7b8",
-              transition: "left 0.15s",
-            }}
-          />
-        </span>
-      </FButton>
-      {why ? (
-        <div style={{ ...C.dim, padding: "4px 2px 0", color: C.warn }}>{why}</div>
-      ) : (
-        focus && description && <div style={{ ...C.dim, padding: "4px 2px 0" }}>{description}</div>
-      )}
-    </div>
-  );
-}
-
-/** Згорнутий блок «▸ Додатково»: вміст лише коли відкрито (стан пам'ятається між оновленнями). */
-const moreOpen: Record<string, boolean> = {};
-function MoreBlock({ id, title = "Додатково", children }: { id: string; title?: string; children: any }) {
-  const [open, setOpen] = useState(!!moreOpen[id]);
-  return (
-    <>
-      <FButton
-        onClick={() => {
-          moreOpen[id] = !open;
-          setOpen(!open);
-        }}
-        style={{
-          width: "100%",
-          marginTop: "10px",
-          padding: "7px 10px",
-          borderRadius: "10px",
-          background: "transparent",
-          border: `1px solid ${C.pill}`,
-          color: "#9aa7b8",
-          fontSize: "13px",
-          fontWeight: 700,
-          textAlign: "left",
-        }}
-      >
-        {open ? "▾" : "▸"} {title}
-      </FButton>
-      {open && <div style={{ paddingTop: "2px" }}>{children}</div>}
-    </>
-  );
-}
-
-type PickOpt<T> = { data: T; label: string; group?: string };
-
-/** Вибір зі списку — модальне вікно в кольорах AutoFPS: ✓ біля вибраного, фокус одразу на ньому. */
-function PickModal<T extends string | number>({ title, options, value, onPick, closeModal }: {
-  title: string;
-  options: PickOpt<T>[];
-  value: T | null;
-  onPick: (v: T) => void;
-  closeModal?: () => void;
-}) {
-  let lastGroup: string | undefined;
-  return (
-    <ModalRoot closeModal={closeModal}>
-      <Focusable
-        style={{
-          background: "linear-gradient(180deg, rgba(36,30,72,0.97), rgba(14,18,30,0.97))",
-          border: "1px solid rgba(150,90,255,0.45)",
-          borderRadius: "14px",
-          padding: "12px",
-          maxHeight: "70vh",
-          overflowY: "auto",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
-          <div style={{ width: "6px", height: "18px", borderRadius: "3px", background: C.grad }} />
-          <div style={{ fontSize: "16px", fontWeight: 800 }}>{title}</div>
-        </div>
-        {options.map((o, i) => {
-          const head = o.group && o.group !== lastGroup ? o.group : null;
-          lastGroup = o.group;
-          const sel = o.data === value;
-          return (
-            <div key={`${String(o.data)}-${i}`}>
-              {head && <div style={{ ...C.label, margin: i ? "10px 0 4px" : "0 0 4px" }}>{head}</div>}
-              <FButton
-                preferredFocus={sel}
-                onClick={() => {
-                  onPick(o.data);
-                  closeModal?.();
-                }}
-                style={{
-                  width: "100%",
-                  margin: "2px 0",
-                  padding: "8px 12px",
-                  borderRadius: "10px",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: "8px",
-                  textAlign: "left",
-                  fontSize: "14px",
-                  fontWeight: sel ? 800 : 600,
-                  background: sel ? C.grad : C.pill,
-                  color: "#fff",
-                }}
-              >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{o.label}</span>
-                {sel && <span style={{ flexShrink: 0 }}>✓</span>}
-              </FButton>
-            </div>
-          );
-        })}
-      </Focusable>
-    </ModalRoot>
-  );
-}
-
-/** Кнопка вибору: повна назва ліворуч, ▾ праворуч; список — у PickModal. */
-function Select<T extends string | number>({ options, value, onPick, placeholder, title }: {
-  options: PickOpt<T>[];
-  value: T | null;
-  onPick: (v: T) => void;
-  placeholder: string;
-  title: string;
-}) {
-  const cur = options.find((o) => o.data === value);
-  return (
-    <FButton
-      onClick={() => showModal(<PickModal title={title} options={options} value={value} onPick={onPick} />)}
-      style={{
-        width: "100%",
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: "8px",
-        padding: "9px 12px",
-        borderRadius: "10px",
-        background: C.pill,
-        color: "#dfe6ef",
-        fontSize: "14px",
-        fontWeight: 700,
-        textAlign: "left",
-      }}
-    >
-      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{cur?.label ?? placeholder}</span>
-      <span style={{ color: C.accent, flexShrink: 0 }}>▾</span>
-    </FButton>
-  );
-}
-
-/** Кнопки-«пігулки» (як у концепті): навігація геймпадом вліво/вправо. */
-function Pills({ options, value, onPick, small }: { options: { id: string; label: string }[]; value: string; onPick: (id: string) => void; small?: boolean }) {
-  const long = !!small;
-  return (
-    <Focusable style={{ display: "flex", gap: "6px" }} flow-children="horizontal">
-      {options.map((o) => (
-        <FButton
-          key={o.id}
-          onClick={() => onPick(o.id)}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            padding: long ? "8px 2px" : "8px 0",
-            borderRadius: "10px",
-            fontSize: long ? "12px" : "14px",
-            lineHeight: "16px",
-            whiteSpace: "normal",
-            fontWeight: 700,
-            background: o.id === value ? C.accent : C.pill,
-            color: o.id === value ? "#fff" : "#dfe6ef",
-          }}
-        >
-          {o.label}
-        </FButton>
-      ))}
-    </Focusable>
-  );
-}
-
-function BigButton({ children, onClick, disabled }: { children: any; onClick: () => void; disabled?: boolean }) {
-  return (
-    <FButton
-      disabled={disabled}
-      onClick={onClick}
-      style={{
-        width: "100%",
-        marginTop: "12px",
-        padding: "12px 0",
-        borderRadius: "10px",
-        background: disabled ? C.pill : C.accent,
-        color: "#fff",
-        fontSize: "15px",
-        fontWeight: 800,
-        textTransform: "uppercase",
-        letterSpacing: "0.03em",
-      }}
-    >
-      {children}
-    </FButton>
-  );
-}
-
-function FooterNote({ text, ok = true }: { text: string; ok?: boolean }) {
-  if (!text) return null;
-  return (
-    <div style={{ display: "flex", gap: "6px", alignItems: "center", justifyContent: "center", marginTop: "8px", ...C.dim }}>
-      {ok ? <Check color={C.ok} size={14} /> : <span style={{ color: C.warn }}>⚠</span>}
-      <span>{text}</span>
-    </div>
-  );
-}
 
 const TABS = [
   { id: "game", label: "Гра" },
@@ -1180,7 +615,6 @@ function useSelected(): number | null {
   }, []);
   return id;
 }
-const gameNames: Record<number, string> = {};
 
 // memo: статус оновлюється кожні 1,5 с — випадний список від цього не перемальовується
 const GamePicker = memo(function GamePicker() {
@@ -1196,21 +630,7 @@ const GamePicker = memo(function GamePicker() {
       })
       .catch(() => setGames([]));
   }, []);
-  const opts = useMemo(() => {
-    const lbl = (g: Game) => `${g.name}${g.enabled ? " · AutoFPS" : ""}`;
-    const top: PickOpt<number>[] = [];
-    if (running !== null) {
-      const g = games.find((x) => x.appid === running);
-      top.push({ data: running, label: g ? lbl(g) : `Поточна гра (${running})`, group: "Запущена" });
-    }
-    const recent = games
-      .filter((g) => g.seen > 0 && g.appid !== running)
-      .sort((a, b) => b.seen - a.seen)
-      .slice(0, 5);
-    recent.forEach((g) => top.push({ data: g.appid, label: lbl(g), group: "Нещодавні" }));
-    const shown = new Set(top.map((o) => o.data));
-    return [...top, ...games.filter((g) => !shown.has(g.appid)).map((g) => ({ data: g.appid, label: lbl(g), group: "Усі ігри" }))];
-  }, [games, running]);
+  const opts = useMemo(() => gamePickerOptions(games, running), [games, running]);
   return (
     <div style={{ margin: "6px 0" }}>
       <Select
@@ -1227,7 +647,6 @@ const GamePicker = memo(function GamePicker() {
 // ------------------------------------------------------------------ параметри запуску
 
 const MAKO_RUN = "~/.local/bin/mako-run";
-const hasMako = (o: string) => /mako-(?:run|launch)/.test(o);
 
 function useLaunchOptions(appid: number | null) {
   const [opts, setOpts] = useState<string | null>(null);
@@ -1261,12 +680,10 @@ async function ensureAutofps(appid: number): Promise<boolean> {
 
 // ------------------------------------------------------------------ вкладка «Гра»
 
-const FPS_MIN = 15;
 function FpsSlider({ label, value, maxHz, vrr, onCommit }: { label: string; value: string; maxHz: number; vrr: boolean; onCommit: (m: string) => void }) {
-  const span = maxHz - FPS_MIN + 1;
-  const last = vrr ? span + 1 : span;
-  const toPos = (m: string) => (m === "auto" ? 0 : m === "vrr" ? last : /^\d+$/.test(m) ? Math.max(1, Math.min(span, Number(m) - FPS_MIN + 1)) : 0);
-  const toMode = (p: number) => (p <= 0 ? "auto" : vrr && p >= last ? "vrr" : String(Math.min(maxHz, FPS_MIN + p - 1)));
+  const { last } = fpsSpan(maxHz, vrr);
+  const toPos = (m: string) => fpsToPos(m, maxHz, vrr);
+  const toMode = (p: number) => fpsToMode(p, maxHz, vrr);
   const [pos, setPos] = useState(toPos(value));
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => setPos(toPos(value)), [value, maxHz, vrr]);
@@ -2466,35 +1883,7 @@ function SoundSection() {
   );
 }
 
-const withBuild = (v: string | null | undefined, b?: number | null) => (v && b ? `${v} (збірка ${b})` : v);
 
-/** UE5 твік вимкнено для гри, що з ним падала: пояснення й кнопка «увімкнути лише для неї». */
-function Ue5CrashNote({ st }: { st: Status }) {
-  const [busy, setBusy] = useState(false);
-  const a = st.ue5_crashed_appid;
-  if (!st.ue5_crashed || !a || st.settings.ue5_tweak === false) return null;
-  return (
-    <>
-      <Note>
-        <span style={{ color: C.warn }}>⚠</span> Для {gameTitle(Number(a))} вимкнено після падіння
-      </Note>
-      <PanelSectionRow>
-        <ActionButton
-          disabled={busy}
-          description="Твік знову додасться з наступного запуску цієї гри. Якщо впаде знову — AutoFPS знову вимкне"
-          onClick={async () => {
-            setBusy(true);
-            const r = await ue5EnableGame(a).catch((e) => ({ ok: false, error: String(e) }));
-            toaster.toast({ title: "AutoFPS", body: r.ok ? "UE5 твік для цієї гри — з наступного запуску" : `Не вдалося: ${r.error}` });
-            setBusy(false);
-          }}
-        >
-          Увімкнути для цієї гри
-        </ActionButton>
-      </PanelSectionRow>
-    </>
-  );
-}
 
 /** «Повернути всі ігри як було» — перед видаленням AutoFPS (два натискання). */
 function RevertAllButton() {
@@ -2706,13 +2095,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           checked={!!s.clean_picture}
           onChange={(v) => update("clean_picture", v)}
         />
-        <AToggle
-          label="UE5 твік"
-          description="Ігри на Unreal Engine 5: кеш шейдерів, рівніший кадр, дешевші важкі ефекти (Engine.ini). Якщо гра впаде з ним, AutoFPS сам вимкне твік для неї. З наступного запуску гри"
-          checked={s.ue5_tweak !== false}
-          onChange={(v) => update("ue5_tweak", v)}
-        />
-        <Ue5CrashNote st={st} />
+        <Ue5Section st={st} update={update} />
         <AToggle
           label="Пропуск заставок"
           description="Без логотипів видавця й рушія на старті. Відомі ігри (Lies of P, Jedi: Survivor, Ghost of Tsushima, God of War, Days Gone, Silent Hill 2, Starfield, Fallout 4, Skyrim…) — перевірений спосіб, інші на Unreal — загальний. Ігри з античитом не чіпаються. Вимкнути — повертає як було"
@@ -3043,6 +2426,13 @@ export default definePlugin(() => {
     /* старий Steam без цієї події */
   }
 
+  // Сон і пробудження: ранній сигнал бекенду (FPS перед сном — не заміри; повтор живлення після)
+  const [, sleepOff] = registerSleep(
+    SteamClient,
+    () => void onSuspendCall().catch(() => false),
+    () => void onResumeCall().catch(() => false),
+  );
+
   // Гра запущена без AutoFPS — підказуємо один раз за запуск
   const warned = new Set<number>();
   const makoTried = new Set<number>();
@@ -3167,6 +2557,7 @@ export default definePlugin(() => {
       } catch {
         /* уже знято */
       }
+      sleepOff();
     },
   };
 });

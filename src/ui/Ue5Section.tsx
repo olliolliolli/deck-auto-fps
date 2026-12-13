@@ -1,0 +1,54 @@
+// UE5 твік: загальне налаштування (перемикач) окремо від позначки окремої гри («падала з твіком»)
+
+import { PanelSectionRow } from "@decky/ui";
+import { callable, toaster } from "@decky/api";
+import { useState } from "react";
+import { gameTitle } from "../steamApps";
+import type { Settings, Status } from "../types";
+import { C } from "./theme";
+import { ActionButton, AToggle, Note } from "./widgets";
+
+const ue5EnableGame = callable<[appid: string], { ok: boolean; error?: string }>("ue5_enable_game");
+
+/** Загальний перемикач «UE5 твік» (settings.ue5_tweak) і під ним — позначка гри, що падала. */
+export function Ue5Section({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
+  return (
+    <>
+      <AToggle
+        label="UE5 твік"
+        description="Ігри на Unreal Engine 5: кеш шейдерів, рівніший кадр, дешевші важкі ефекти (Engine.ini). Якщо гра впаде з ним, AutoFPS сам вимкне твік для неї. З наступного запуску гри"
+        checked={st.settings.ue5_tweak !== false}
+        onChange={(v) => update("ue5_tweak", v)}
+      />
+      <Ue5CrashNote st={st} />
+    </>
+  );
+}
+
+/** UE5 твік вимкнено для гри, що з ним падала: пояснення й кнопка «увімкнути лише для неї». */
+export function Ue5CrashNote({ st }: { st: Status }) {
+  const [busy, setBusy] = useState(false);
+  const a = st.ue5_crashed_appid;
+  if (!st.ue5_crashed || !a || st.settings.ue5_tweak === false) return null;
+  return (
+    <>
+      <Note>
+        <span style={{ color: C.warn }}>⚠</span> Для {gameTitle(Number(a))} вимкнено після падіння
+      </Note>
+      <PanelSectionRow>
+        <ActionButton
+          disabled={busy}
+          description="Твік знову додасться з наступного запуску цієї гри. Якщо впаде знову — AutoFPS знову вимкне"
+          onClick={async () => {
+            setBusy(true);
+            const r = await ue5EnableGame(a).catch((e) => ({ ok: false, error: String(e) }));
+            toaster.toast({ title: "AutoFPS", body: r.ok ? "UE5 твік для цієї гри — з наступного запуску" : `Не вдалося: ${r.error}` });
+            setBusy(false);
+          }}
+        >
+          Увімкнути для цієї гри
+        </ActionButton>
+      </PanelSectionRow>
+    </>
+  );
+}

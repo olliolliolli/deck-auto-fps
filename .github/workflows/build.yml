@@ -24,6 +24,10 @@ jobs:
           python3 -m pyflakes main.py defaults/bin/*.py tests/*.py
           bash -n defaults/bin/autofps
           python3 -m unittest discover -s tests -v
+      - name: Тести інтерфейсу (vitest)
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
       - name: Версію піднято?
         run: |
           VER=$(node -p "require('./package.json').version")

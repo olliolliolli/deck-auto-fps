@@ -18,14 +18,27 @@ def _read(path):
 
 
 def on_ac():
-    """True — живлення від мережі (зарядка під'єднана)."""
-    for d in glob.glob("/sys/class/power_supply/*"):
+    """True — живлення від мережі (зарядка під'єднана).
+
+    Джерело правди — адаптер ACPI (type Mains: ACAD / AC* / ADP*), як у SimpleDeckyTDP. Він
+    online і в режимі Long_Life, коли батарея звітує Discharging. USB-джерела (ucsi-source-psy)
+    враховуємо лише без адаптера Mains: на Legion Go S після сну UCSI ще ~40 с не оновлює стан
+    роз'єму (ядро: GET_CONNECTOR_STATUS failed -110) і може показувати зарядку, якої вже нема."""
+    mains, usb = [], []
+    for d in sorted(glob.glob("/sys/class/power_supply/*")):
         typ = _read(os.path.join(d, "type"))
-        if typ in ("Mains", "USB", "USB_PD", "USB_C") and _read(os.path.join(d, "online")) == "1":
-            return True
+        if typ == "Mains":
+            mains.append(d)
+        elif typ in ("USB", "USB_PD", "USB_C"):
+            usb.append(d)
+    online = lambda d: _read(os.path.join(d, "online")) == "1"  # noqa: E731
+    if any(online(d) for d in mains):
+        return True
     for d in glob.glob("/sys/class/power_supply/BAT*"):
         if _read(os.path.join(d, "status")) in ("Charging", "Full"):
             return True
+    if not mains and any(online(d) for d in usb):
+        return True
     has_bat = bool(glob.glob("/sys/class/power_supply/BAT*"))
     return not has_bat          # без батареї (ПК) — вважаємо мережею
 
@@ -282,6 +295,25 @@ class PowerCtl:
     def current_profile(self):
         out = (self.tdp._run("get-performance-profile") or "").split()
         return out[-1] if out else None
+
+    def matches(self, i, snap=None):
+        """Чи стоїть зараз сходинка i: True / False, None — steamos-manager не відповів."""
+        if i is None or not 0 <= i < len(self.levels):
+            return None
+        lv = self.levels[i]
+        snap = self.snapshot() if snap is None else snap
+        if "watts" in lv:
+            w = snap.get("watts")
+            return None if w is None else abs(w - lv["watts"]) <= 1      # set обрізає до min/max
+        prof = snap.get("profile")
+        if not prof:
+            return None
+        if prof != lv["profile"]:
+            return False
+        b = snap.get("boost")
+        if lv.get("boost") is None or b is None:
+            return True
+        return (str(b).lower() in ("enabled", "true", "1")) == lv["boost"]
 
 
 # ------------------------------------------------------------------ частота GPU

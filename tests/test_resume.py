@@ -72,6 +72,7 @@ class Resume(unittest.TestCase):
         p.pw = Obj()
         p.pw.available = True
         p.pw.apply = lambda i: calls.append(("tdp", i))
+        p.pw.matches = lambda i: None                     # steamos-manager ще не відповідає
         p.gc = Obj()
         p.gc.available = True
         p.gc.level = lambda: "auto"                        # система скинула ручну частоту

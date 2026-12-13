@@ -27,6 +27,10 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autofps_common as C  # noqa: E402
+try:
+    import fcntl  # noqa: E402
+except ImportError:                      # Windows (тести) — лише замок у межах процесу
+    fcntl = None
 import fsr_common as F  # noqa: E402
 import opti_legacy as LEG  # noqa: E402
 
@@ -71,7 +75,62 @@ def scaler_has_vk(pkg):
 SCALER_INI = {"Upscalers.Dx12Upscaler": "ffx", "FSR.UpscalerIndex": "0",   # 0 = HLX, 1 = рідний AMD
               "Menu.UseHQFont": "false", "Log.LogToFile": "true", "Log.LogLevel": "2"}
 MARK = "AUTOFPS_HLX.json"
-LOCK = threading.RLock()                     # download / install / remove / прибирання — по черзі
+class Busy(RuntimeError):
+    """Файли FSR 4 саме змінює інший процес AutoFPS (меню / обгортка гри)."""
+
+
+class _GameLock:
+    """Замок змін файлів гри й пакета: потоки плагіна (RLock) і процеси (flock на файлі в теці HLX) —
+    меню плагіна і обгортка гри (hlx.py ensure) не міняють ті самі файли одночасно.
+    Як operation_lock у HelixSR-Decky; повторний вхід у тому самому потоці дозволено."""
+
+    def __init__(self):
+        self.r = threading.RLock()
+        self.depth, self.fd = 0, None
+
+    def acquire(self, wait=None):
+        if not self.r.acquire(timeout=-1 if wait is None else max(0.0, wait)):
+            raise Busy("файли FSR 4 зараз змінює AutoFPS")
+        try:
+            if self.depth == 0 and fcntl is not None:
+                os.makedirs(root(), exist_ok=True)
+                fd = os.open(os.path.join(root(), ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+                deadline = None if wait is None else time.monotonic() + wait
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            os.close(fd)
+                            raise Busy("файли FSR 4 зараз змінює AutoFPS")
+                        time.sleep(0.2)
+                self.fd = fd
+            self.depth += 1
+        except BaseException:
+            self.r.release()
+            raise
+
+    def release(self):
+        self.depth -= 1
+        if self.depth == 0 and self.fd is not None:
+            fd, self.fd = self.fd, None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        self.r.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+LOCK = _GameLock()                           # install / remove / прибирання / заміна пакета — по черзі
+NET = threading.RLock()                      # завантаження (300 МБ) — без міжпроцесного замка
 SKIP_DIRS = {"optiscaler", "__installer", "redist", "_commonredist"}
 # файли/теки, які ставлять інші моди FSR (як у HelixSR manager.py) — поверх них не ставимо
 FOREIGN = ("dxgi.dll", "winmm.dll", "version.dll", "OptiScaler.ini", "fakenvapi.dll", "nvngx.dll")
@@ -175,18 +234,35 @@ def _wanted(name):
     return name.startswith("HLX-FSR4/") or name.startswith(SCALER) or name in ("LICENSE", "THIRD_PARTY_NOTICES.md")
 
 
+REQUIRED = (HLX_REL, SCALER + "OptiScaler.dll", SCALER + "OptiScaler.ini")
+
+
 def _finish(tmp, ver, log):
+    for rel in REQUIRED:                                  # неповний архів / пакет — не пакет
+        p = os.path.join(tmp, rel)
+        if not os.path.isfile(p) or os.path.getsize(p) == 0:
+            raise RuntimeError(f"у пакеті HLX FSR 4 бракує {rel}")
     if not has_magic(os.path.join(tmp, HLX_REL)):
         raise RuntimeError("у пакеті немає готової бібліотеки HLX FSR 4")
     known = KNOWN.get(ver, {}).get("dll")
     if known and F.sha256(os.path.join(tmp, HLX_REL)) != known:
         raise RuntimeError("контрольна сума HLX FSR 4 не збігається з перевіреною")
     dest = package(ver)
-    shutil.rmtree(dest, ignore_errors=True)
-    os.replace(tmp, dest)
-    for d in glob.glob(os.path.join(root(), "*")):       # старі версії більше не потрібні
-        if d != dest and re.fullmatch(r"\d+\.\d+\.\d+", os.path.basename(d)):
-            shutil.rmtree(d, ignore_errors=True)
+    with LOCK:                                            # обгортка гри саме не копіює з пакета
+        old = dest + ".old"
+        shutil.rmtree(old, ignore_errors=True)
+        if os.path.isdir(dest):
+            os.replace(dest, old)                         # обрив між двома replace — старий пакет у .old
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            if os.path.isdir(old):
+                os.replace(old, dest)
+            raise
+        shutil.rmtree(old, ignore_errors=True)
+        for d in glob.glob(os.path.join(root(), "*")):   # старі версії більше не потрібні
+            if d != dest and re.fullmatch(r"\d+\.\d+\.\d+", os.path.basename(d)):
+                shutil.rmtree(d, ignore_errors=True)
     st = C.load_json(state_file(), {})
     st["installed"] = ver
     C.save_json(state_file(), st)
@@ -217,7 +293,7 @@ def _import(pkg, ver, log):
 
 def download(log=print):
     """Найновіший HLX FSR 4 Lite → ~/.local/share/autofps/hlx/<версія>. Повертає версію."""
-    with LOCK:
+    with NET:
         return _download(log)
 
 
@@ -240,40 +316,35 @@ def _download(log=print):
         raise RuntimeError("GitHub не дав контрольну суму релізу — не встановлюю неперевірене")
     if known.get("sha256") and lat.get("sha256") and known["sha256"] != lat["sha256"]:
         raise RuntimeError(f"архів HelixSR {ver} перевидано — контрольна сума не та, що перевірена")
-    size = lat.get("size") or known.get("size") or 300 << 20
+    size = int(lat.get("size") or known.get("size") or 0)
     cache = os.path.join(C.HOME, ".cache", "autofps")
     os.makedirs(cache, exist_ok=True)
-    if shutil.disk_usage(cache).free < size * 1.6:
-        raise RuntimeError(f"мало місця: потрібно ~{size * 1.6 / 2**20:.0f} МБ на внутрішньому диску")
     arc = os.path.join(cache, f"HelixSR-{ver}.zip")
+    for p in glob.glob(os.path.join(cache, "HelixSR-*.zip.part")):
+        if p != arc + ".part":
+            os.remove(p)                                  # недокачаний архів старої версії
+    have = os.path.getsize(arc + ".part") if os.path.isfile(arc + ".part") else 0
+    need = (size or 300 << 20) * 1.6 - have
+    if shutil.disk_usage(cache).free < need:
+        raise RuntimeError(f"мало місця: потрібно ~{need / 2**20:.0f} МБ на внутрішньому диску")
     tmp = package(ver) + ".tmp"
     try:
-        log(f"завантажую HelixSR {ver} (~{size / 2**20:.0f} МБ)")
-        F.http_get(lat.get("url") or f"https://github.com/{REPO}/releases/download/v{ver}/HelixSR-{ver}.zip",
-                   arc, timeout=3600)
-        if F.sha256(arc) != want_sha:
-            raise RuntimeError("контрольна сума архіву HelixSR не збігається — відкинуто")
+        log(f"завантажую HelixSR {ver} (~{(size or 300 << 20) / 2**20:.0f} МБ)")
+        # обрив (Wi-Fi, сон, вивантаження плагіна) лишає .part — наступна спроба докачує
+        F.download_verified(lat.get("url") or f"https://github.com/{REPO}/releases/download/v{ver}/HelixSR-{ver}.zip",
+                            arc, size, want_sha, timeout=3600, log=log)
         shutil.rmtree(tmp, ignore_errors=True)
         with zipfile.ZipFile(arc) as z:
-            for info in z.infolist():
-                parts = info.filename.replace("\\", "/").split("/", 1)
-                if len(parts) < 2 or info.is_dir():
-                    continue
-                rel = parts[1]
-                if not _wanted(rel):
-                    continue
-                if rel.startswith("/") or ".." in rel.split("/") or (info.external_attr >> 16) & 0o170000 == 0o120000 \
-                        or info.file_size > 256 << 20:
-                    raise RuntimeError(f"небезпечний файл в архіві: {rel}")
+            for rel, info in F.zip_members(z, _wanted):
                 dst = os.path.join(tmp, rel)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
-                with z.open(info) as src, open(dst, "wb") as out:
+                with z.open(info) as src, open(dst, "xb") as out:     # CRC перевіряє zipfile при читанні
                     shutil.copyfileobj(src, out, 1 << 20)
         return _finish(tmp, ver, log)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         if os.path.exists(arc):
-            os.remove(arc)
+            os.remove(arc)                                # перевірений архів розпаковано — не потрібен
 
 
 # ------------------------------------------------------------------ аналіз гри
@@ -424,10 +495,12 @@ class _Tx:
             orig = F.sha256(dst)
             b = os.path.join(_backup_dir(self.appid), rel)
             os.makedirs(os.path.dirname(b), exist_ok=True)
-            shutil.copy2(dst, b)
+            _copy_new(dst, b)                    # права оригіналу (і 0555) — у бекапі
+            if F.sha256(b) != orig:
+                raise RuntimeError(f"бекап {rel} не збігається з оригіналом")
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         tmp = dst + TMP
-        shutil.copy2(src, tmp)
+        _copy_new(src, tmp)
         rec = {"rel": rel, "orig": orig, "new": None, "own": own}
         self.files.append(rec)
         self.on_change(self.files)              # намір записано ДО заміни: обрив не лишить «нічиїх» файлів
@@ -441,6 +514,40 @@ class _Tx:
             if f["rel"] == self.rel(dst):
                 f["new"] = F.sha256(dst)
         self.on_change(self.files)
+
+
+def _sync(path):
+    """fsync файлу: на POSIX — і read-only (через «rb»; як у HelixSR-Decky)."""
+    try:
+        fd = os.open(path, os.O_RDONLY if os.name == "posix" else os.O_RDWR)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _copy_new(src, dst):
+    """Копія з правами src. Залишок після обриву може бути read-only (0444/0555) — copy2 поверх нього
+    падає з PermissionError, тож спершу прибираємо його (потрібне право лише на теку)."""
+    if os.path.lexists(dst):
+        os.remove(dst)
+    shutil.copy2(src, dst)
+    _sync(dst)
+
+
+def _put_back(b, p):
+    """Повернути бекап b на місце p: заміна через тимчасовий файл у теці гри (не запис поверх
+    read-only файлу); з іншого диска — копія."""
+    if os.stat(b).st_dev == os.stat(os.path.dirname(p)).st_dev:
+        os.replace(b, p)
+        return
+    tmp = p + TMP
+    _copy_new(b, tmp)
+    os.replace(tmp, p)
 
 
 def _ref_cached(tag):
@@ -614,8 +721,11 @@ def cleanup_leftovers(log=print, game_running=False):
 def install(appid, install_path, name="", log=print, offline=False, risk=False):
     """offline=True — перед запуском гри: без завантажень (лише те, що вже є на диску).
     risk=True — гравець свідомо погодився ставити в гру з античитом."""
-    with LOCK:
-        return _install(appid, install_path, name, log, offline, risk)
+    with NET:
+        if not offline and not installed_version():
+            download(log)                    # мережа — до замка файлів (обгортка гри не чекає)
+        with LOCK:
+            return _install(appid, install_path, name, log, offline, risk)
 
 
 def _install(appid, install_path, name="", log=print, offline=False, risk=False):
@@ -820,14 +930,15 @@ def _undo(appid, install, files, log=print):
     left = []
     for f in reversed(files):
         p = os.path.join(install, f["rel"])
+        if os.path.lexists(p + TMP):
+            os.remove(p + TMP)               # обрив посеред заміни — тимчасова копія лишилась
         cur = F.sha256(p) if os.path.isfile(p) else None
         if f["orig"]:
             b = os.path.join(_backup_dir(appid), f["rel"])
             if f["new"] is not None and cur not in (None, f["new"]):
                 continue                     # гра оновила файл сама — лишаємо нове
             if os.path.isfile(b):
-                os.replace(b, p) if os.stat(b).st_dev == os.stat(os.path.dirname(p)).st_dev \
-                    else shutil.copy2(b, p)
+                _put_back(b, p)
             else:
                 left.append(f["rel"])
         elif cur is not None and (f.get("own") or f["new"] is None or cur == f["new"]):
@@ -861,6 +972,11 @@ def _undo(appid, install, files, log=print):
 
 
 def remove(appid, log=print, keep=False):
+    with LOCK:
+        return _remove(appid, log, keep)
+
+
+def _remove(appid, log=print, keep=False):
     appid = str(appid)
     g = load_game(appid)
     if not g:
@@ -921,8 +1037,21 @@ def _relocate(appid, g, log=print):
     return g
 
 
-def ensure(appid, log=print):
-    """Перед запуском: (override для Wine | None, метод). Перевстановлює після оновлення гри/HLX."""
+def ensure(appid, log=print, wait=10.0):
+    """Перед запуском: (override для Wine | None, метод). Перевстановлює після оновлення гри/HLX.
+    Файли саме змінює меню AutoFPS довше за wait с — цей запуск без змін (гра запускається завжди)."""
+    try:
+        LOCK.acquire(wait)
+    except Busy:
+        log("HLX: AutoFPS саме змінює файли FSR 4 — цей запуск без перевірки")
+        return None, ""
+    try:
+        return _ensure(appid, log)
+    finally:
+        LOCK.release()
+
+
+def _ensure(appid, log=print):
     appid = str(appid)
     g = load_game(appid)
     if not g.get("enabled"):
