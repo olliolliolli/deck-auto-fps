@@ -8,7 +8,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "defaults", "bin"))
 import hlx  # noqa: E402
-import optiscaler as O  # noqa: E402
+import fsr_common as O  # noqa: E402
 
 INI = """[Framerate]
 FramerateLimit=auto

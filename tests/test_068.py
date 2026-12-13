@@ -84,14 +84,13 @@ class MemoryCheck(unittest.TestCase):
 
 
 class SteamUiWatch(unittest.TestCase):
-    def run_watch(self, seq, step=61):
+    def run_watch(self, seq, step=301):
         import tempfile
         p = main.Plugin.__new__(main.Plugin)
         p.appid, p.phase = None, "idle"
         p.notes = []
         p._notify = lambda t, b: p.notes.append(t)
         p._steamui_incident = lambda procs: p.notes.append("incident")
-        p._meminfo = lambda: {"MemAvailable": 5000, "SwapFree": 7000}
         it = iter(seq)
         p._steamui_procs = lambda: next(it)
         old = main.CACHE_DIR
@@ -110,7 +109,7 @@ class SteamUiWatch(unittest.TestCase):
 
     def test_main_process_with_swap_growing(self):
         seq = [[(1, "main", 1500, 300), (2, "renderer", 300, 0)],
-               [(1, "main", 1900, 400), (2, "renderer", 300, 0)]]   # 2,3 ГБ і +500 МБ/хв
+               [(1, "main", 2100, 500), (2, "renderer", 300, 0)]]   # 2,6 ГБ і +800 МБ за 5 хв
         notes = self.run_watch(seq)
         self.assertIn("incident", notes)
         self.assertIn("AutoFPS: інтерфейс Steam роздувся", notes)

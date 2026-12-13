@@ -1,15 +1,13 @@
 import {
   DialogButton,
-  Menu,
-  MenuItem,
-  showContextMenu,
   Focusable,
   Field,
+  ModalRoot,
   PanelSection,
   PanelSectionRow,
   Router,
+  showModal,
   SliderField,
-  ToggleField,
   staticClasses,
   TextField,
   findModuleExport,
@@ -40,7 +38,6 @@ type Settings = {
   fg_tool?: "mako" | "none";
   auto_tdp?: "battery" | "always" | "off";
   autotune: boolean;
-  lavd_ab?: boolean;
   no_deck_mode?: boolean;
   clean_picture?: boolean;
   ue5_tweak?: boolean;
@@ -67,7 +64,11 @@ type Tune = {
 };
 
 type Status = {
+  limit_live?: boolean | null;
+  limit_note?: string;
+  limit_via?: "mako" | "mango" | "gamescope" | null;
   ue5_crashed?: boolean;
+  ue5_crashed_appid?: string | null;
   fg_launchers?: { mako?: string };
   device: { id: string; label: string; tiers: number[]; max_hz: number; quality_target: number; res: [number, number]; vrr?: boolean };
   settings: Settings;
@@ -122,7 +123,7 @@ const getAdvice = callable<[appid?: number | null], AdviceResp>("advice");
 const adviceApply = callable<[appid: number, id: string], { ok: boolean; message: string }>("advice_apply");
 const adviceDismiss = callable<[appid: number, id: string, days: number | null], boolean>("advice_dismiss");
 
-type Game = { appid: number; name: string; enabled: boolean; seen: number; opti: boolean; shortcut?: boolean; launcher?: string };
+type Game = { appid: number; name: string; enabled: boolean; seen: number; shortcut?: boolean; launcher?: string };
 const gamePreset = callable<[appid: number], { name: string; mako: Record<string, Record<string, unknown>>; done: boolean } | null>("game_preset");
 const gamePresetDone = callable<[appid: number, ok: boolean, note: string], boolean>("game_preset_done");
 
@@ -216,7 +217,7 @@ function NexusSection() {
         </div>
         <div style={C.dim}>
           {nx?.installed
-            ? `${nx.games ? `Ігор: ${nx.games}. ` : ""}Ігри Nexus додає в Steam сам — увімкни їм AutoFPS + MAKO кнопкою «⚡» у вкладці «Гра»`
+            ? `${nx.games ? `Ігор: ${nx.games}. ` : ""}Ігри Nexus додає в Steam сам — увімкни їм AutoFPS + MAKO кнопкою «FSR 4 + MAKO FG» або «Увімкнути з MAKO FG» у вкладці «Гра»`
             : "Неофіційний клієнт Xbox / PC Game Pass для Linux (справжні ігри, не стрімінг). Потрібен акаунт Microsoft"}
         </div>
       </div>
@@ -365,8 +366,11 @@ const setAudioLatency = callable<[appid: number, ms: number], { ok: boolean; err
 const setSpeakersAwake = callable<[on: boolean], { ok: boolean; on?: boolean; error?: string }>("set_speakers_awake");
 const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audio");
 const qamSeen = callable<[key?: number], boolean>("qam_seen");
+const ue5EnableGame = callable<[appid: string], { ok: boolean; error?: string }>("ue5_enable_game");
+type RevertResp = { ok: boolean; done: number; skipped: string[]; errors: string[] };
+const revertAll = callable<[], RevertResp>("revert_all");
 type UpdInfo = {
-  autofps?: { current: string; latest: string | null; url: string; sha256: string; update: boolean; error: string };
+  autofps?: { current: string; current_build?: number | null; latest: string | null; latest_build?: number | null; url: string; sha256: string; update: boolean; error: string };
   mako?: MakoInfo;
   hlx?: HlxStatus;
   error?: string;
@@ -395,6 +399,7 @@ const C = {
     margin: "12px 0 6px",
   } as const,
   accent: "#1a9fff",
+  grad: "linear-gradient(135deg,#5b6cff,#b24bff)",     // фірмовий градієнт AutoFPS (як у значку)
   ok: "#4cd964",
   warn: "#ffb547",
   pill: "rgba(255,255,255,0.08)",
@@ -728,9 +733,13 @@ function ProfileCard({ st }: { st: Status }) {
     st.mult > 1 ? `FG ×${st.mult}` : "",
     watts ? `${Math.round(watts)} Вт` : "",
     st.render ?? "",
-    !running && st.forecast?.min_now ? `🔋 ≈${hm(st.forecast.min_now)}` : "",
+    st.battery?.discharging && st.battery.minutes ? `батарея ≈${hm(st.battery.minutes)}` : "",
+    !running && st.forecast?.min_now ? `у цій грі ≈${hm(st.forecast.min_now)}` : "",
   ].filter(Boolean);
   const title = running ? (PHASE[st.phase] ?? st.phase) : "готово до гри";
+  // ліміт не діє зараз (MAKO ще не застосував / MangoHud — з наступного запуску)
+  const limitWarn = running && (st.limit_live === false || !!st.limit_note);
+  const chip = /наступного запуску/.test(st.limit_note ?? "") ? "з наступного запуску" : st.limit_via === "mako" ? "через MAKO" : "ліміт не діє";
   return (
     <div
       style={{
@@ -761,26 +770,49 @@ function ProfileCard({ st }: { st: Status }) {
           >
             {auto ? "авто" : "вручну"}
           </div>
+          {limitWarn && (
+            <div
+              style={{
+                fontSize: "10px",
+                fontWeight: 800,
+                padding: "2px 7px",
+                borderRadius: "999px",
+                background: "rgba(255,181,71,0.18)",
+                border: `1px solid ${C.warn}`,
+                color: C.warn,
+                whiteSpace: "nowrap",
+              }}
+            >
+              ⚠ {chip}
+            </div>
+          )}
         </div>
         <div style={{ ...C.dim, marginTop: "2px" }}>
           {sub.join(" • ")}
           {running && st.fps_now != null ? ` • зараз ${Math.round(st.fps_now)}` : ""}
         </div>
+        {limitWarn && st.limit_note && <div style={{ ...C.dim, color: C.warn, marginTop: "2px" }}>{st.limit_note}</div>}
       </div>
     </div>
   );
 }
 
 /** Кнопка з помітною підсвіткою фокусу з геймпада: власний фон перекриває стандартну підсвітку
- *  Steam, тому рамку й сяйво малюємо самі. */
-function FButton({ style, ...rest }: any) {
+ *  Steam, тому рамку й сяйво малюємо самі. onGamepadFocus / onGamepadBlur прокидаються далі. */
+function FButton({ style, onGamepadFocus, onGamepadBlur, ...rest }: any) {
   const [focus, setFocus] = useState(false);
   return (
     <DialogButton
       {...rest}
       noFocusRing
-      onGamepadFocus={() => setFocus(true)}
-      onGamepadBlur={() => setFocus(false)}
+      onGamepadFocus={(e: any) => {
+        setFocus(true);
+        onGamepadFocus?.(e);
+      }}
+      onGamepadBlur={(e: any) => {
+        setFocus(false);
+        onGamepadBlur?.(e);
+      }}
       style={{
         transition: "transform 0.08s, box-shadow 0.08s",
         ...style,
@@ -822,37 +854,190 @@ function ActionButton({ children, description, disabled, onClick, danger }: any)
   );
 }
 
-/** Вибір із довгого списку (гра): повна назва ліворуч на всю ширину, список — меню Steam. */
-function Select<T extends string | number>({
-  options,
-  value,
-  onPick,
-  placeholder,
-  title,
-}: {
-  options: { data: T; label: string }[];
+/** Перемикач у кольорах AutoFPS (замість сірого ToggleField): назва ліворуч, доріжка з градієнтом
+ *  плагіна праворуч; опис — під перемикачем, коли він у фокусі. why — чому вимкнено (видно завжди). */
+function AToggle({ label, description, checked, onChange, disabled, why }: {
+  label: string;
+  description?: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean;
+  why?: string;
+}) {
+  const [focus, setFocus] = useState(false);
+  return (
+    <div data-afps-block style={{ width: "100%", margin: "4px 0" }}>
+      <FButton
+        disabled={disabled}
+        onClick={() => !disabled && onChange(!checked)}
+        onGamepadFocus={() => setFocus(true)}
+        onGamepadBlur={() => setFocus(false)}
+        onMouseEnter={() => setFocus(true)}
+        onMouseLeave={() => setFocus(false)}
+        style={{
+          width: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "10px",
+          padding: "9px 12px",
+          borderRadius: "10px",
+          background: C.pill,
+          color: disabled ? "#7d8796" : "#e8f3ff",
+          fontSize: "14px",
+          fontWeight: 700,
+          lineHeight: "18px",
+          textAlign: "left",
+          whiteSpace: "normal",
+          opacity: disabled ? 0.7 : 1,
+        }}
+      >
+        <span style={{ minWidth: 0 }}>{label}</span>
+        <span
+          style={{
+            position: "relative",
+            flex: "0 0 auto",
+            width: "40px",
+            height: "22px",
+            borderRadius: "11px",
+            background: checked && !disabled ? C.grad : "rgba(255,255,255,0.14)",
+            boxShadow: checked && !disabled ? "0 0 8px rgba(150,90,255,0.55)" : "inset 0 1px 3px rgba(0,0,0,0.6)",
+            transition: "background 0.15s",
+          }}
+        >
+          <span
+            style={{
+              position: "absolute",
+              top: "3px",
+              left: checked ? "21px" : "3px",
+              width: "16px",
+              height: "16px",
+              borderRadius: "50%",
+              background: checked && !disabled ? "#fff" : "#9aa7b8",
+              transition: "left 0.15s",
+            }}
+          />
+        </span>
+      </FButton>
+      {why ? (
+        <div style={{ ...C.dim, padding: "4px 2px 0", color: C.warn }}>{why}</div>
+      ) : (
+        focus && description && <div style={{ ...C.dim, padding: "4px 2px 0" }}>{description}</div>
+      )}
+    </div>
+  );
+}
+
+/** Згорнутий блок «▸ Додатково»: вміст лише коли відкрито (стан пам'ятається між оновленнями). */
+const moreOpen: Record<string, boolean> = {};
+function MoreBlock({ id, title = "Додатково", children }: { id: string; title?: string; children: any }) {
+  const [open, setOpen] = useState(!!moreOpen[id]);
+  return (
+    <>
+      <FButton
+        onClick={() => {
+          moreOpen[id] = !open;
+          setOpen(!open);
+        }}
+        style={{
+          width: "100%",
+          marginTop: "10px",
+          padding: "7px 10px",
+          borderRadius: "10px",
+          background: "transparent",
+          border: `1px solid ${C.pill}`,
+          color: "#9aa7b8",
+          fontSize: "13px",
+          fontWeight: 700,
+          textAlign: "left",
+        }}
+      >
+        {open ? "▾" : "▸"} {title}
+      </FButton>
+      {open && <div style={{ paddingTop: "2px" }}>{children}</div>}
+    </>
+  );
+}
+
+type PickOpt<T> = { data: T; label: string; group?: string };
+
+/** Вибір зі списку — модальне вікно в кольорах AutoFPS: ✓ біля вибраного, фокус одразу на ньому. */
+function PickModal<T extends string | number>({ title, options, value, onPick, closeModal }: {
+  title: string;
+  options: PickOpt<T>[];
+  value: T | null;
+  onPick: (v: T) => void;
+  closeModal?: () => void;
+}) {
+  let lastGroup: string | undefined;
+  return (
+    <ModalRoot closeModal={closeModal}>
+      <Focusable
+        style={{
+          background: "linear-gradient(180deg, rgba(36,30,72,0.97), rgba(14,18,30,0.97))",
+          border: "1px solid rgba(150,90,255,0.45)",
+          borderRadius: "14px",
+          padding: "12px",
+          maxHeight: "70vh",
+          overflowY: "auto",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" }}>
+          <div style={{ width: "6px", height: "18px", borderRadius: "3px", background: C.grad }} />
+          <div style={{ fontSize: "16px", fontWeight: 800 }}>{title}</div>
+        </div>
+        {options.map((o, i) => {
+          const head = o.group && o.group !== lastGroup ? o.group : null;
+          lastGroup = o.group;
+          const sel = o.data === value;
+          return (
+            <div key={`${String(o.data)}-${i}`}>
+              {head && <div style={{ ...C.label, margin: i ? "10px 0 4px" : "0 0 4px" }}>{head}</div>}
+              <FButton
+                preferredFocus={sel}
+                onClick={() => {
+                  onPick(o.data);
+                  closeModal?.();
+                }}
+                style={{
+                  width: "100%",
+                  margin: "2px 0",
+                  padding: "8px 12px",
+                  borderRadius: "10px",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: "8px",
+                  textAlign: "left",
+                  fontSize: "14px",
+                  fontWeight: sel ? 800 : 600,
+                  background: sel ? C.grad : C.pill,
+                  color: "#fff",
+                }}
+              >
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{o.label}</span>
+                {sel && <span style={{ flexShrink: 0 }}>✓</span>}
+              </FButton>
+            </div>
+          );
+        })}
+      </Focusable>
+    </ModalRoot>
+  );
+}
+
+/** Кнопка вибору: повна назва ліворуч, ▾ праворуч; список — у PickModal. */
+function Select<T extends string | number>({ options, value, onPick, placeholder, title }: {
+  options: PickOpt<T>[];
   value: T | null;
   onPick: (v: T) => void;
   placeholder: string;
   title: string;
 }) {
   const cur = options.find((o) => o.data === value);
-  const anchor = useRef<HTMLDivElement>(null);
   return (
-    <div ref={anchor}>
     <FButton
-      onClick={(e: any) =>
-        showContextMenu(
-          <Menu label={title} cancelText="Назад">
-            {options.map((o) => (
-              <MenuItem key={String(o.data)} tone={o.data === value ? "emphasis" : undefined} onSelected={() => onPick(o.data)}>
-                {o.label}
-              </MenuItem>
-            ))}
-          </Menu>,
-          e?.currentTarget ?? anchor.current ?? window,
-        )
-      }
+      onClick={() => showModal(<PickModal title={title} options={options} value={value} onPick={onPick} />)}
       style={{
         width: "100%",
         display: "flex",
@@ -871,7 +1056,6 @@ function Select<T extends string | number>({
       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{cur?.label ?? placeholder}</span>
       <span style={{ color: C.accent, flexShrink: 0 }}>▾</span>
     </FButton>
-    </div>
   );
 }
 
@@ -933,31 +1117,6 @@ function FooterNote({ text, ok = true }: { text: string; ok?: boolean }) {
     <div style={{ display: "flex", gap: "6px", alignItems: "center", justifyContent: "center", marginTop: "8px", ...C.dim }}>
       {ok ? <Check color={C.ok} size={14} /> : <span style={{ color: C.warn }}>⚠</span>}
       <span>{text}</span>
-    </div>
-  );
-}
-
-function BatteryRow({ st, eco }: { st: Status; eco: boolean }) {
-  const b = st.battery;
-  const pct = st.power?.battery ?? null;
-  const fill = pct == null ? 0.5 : Math.max(0.05, pct / 100);
-  const col = pct != null && pct <= 20 ? "#ff6b6b" : C.ok;
-  let text = pct != null ? `${pct}%` : "—";
-  if (st.power?.ac) text = `Від зарядки${pct != null ? ` · ${pct}%` : ""}${b?.charge_w != null ? ` · +${Math.round(b.charge_w)} Вт` : ""}`;
-  else if (b?.minutes) text = `Ще ~${Math.floor(b.minutes / 60)} год ${String(b.minutes % 60).padStart(2, "0")} хв`;
-  return (
-    <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-      <div style={{ display: "flex", alignItems: "center" }}>
-        <div style={{ width: "30px", height: "15px", border: "2px solid #cfd8e3", borderRadius: "4px", padding: "1px" }}>
-          <div style={{ width: `${fill * 100}%`, height: "100%", background: col, borderRadius: "2px" }} />
-        </div>
-        <div style={{ width: "3px", height: "7px", background: "#cfd8e3", borderRadius: "0 2px 2px 0" }} />
-      </div>
-      <div style={{ flex: 1, fontSize: "16px", fontWeight: 600 }}>
-        {text}
-        {b?.discharging && b.watts ? <span style={{ ...C.dim, fontWeight: 400 }}> · {b.watts} Вт</span> : null}
-      </div>
-      <FaLeaf color={eco ? C.ok : "#556070"} size={18} />
     </div>
   );
 }
@@ -1038,14 +1197,24 @@ const GamePicker = memo(function GamePicker() {
       .catch(() => setGames([]));
   }, []);
   const opts = useMemo(() => {
-    const list = games.map((g) => ({ data: g.appid, label: `${g.appid === running ? "▶ " : ""}${g.enabled ? "✓ " : ""}${g.name}` }));
-    if (running !== null && !games.some((g) => g.appid === running)) list.unshift({ data: running, label: `▶ Поточна гра (${running})` });
-    return list;
+    const lbl = (g: Game) => `${g.name}${g.enabled ? " · AutoFPS" : ""}`;
+    const top: PickOpt<number>[] = [];
+    if (running !== null) {
+      const g = games.find((x) => x.appid === running);
+      top.push({ data: running, label: g ? lbl(g) : `Поточна гра (${running})`, group: "Запущена" });
+    }
+    const recent = games
+      .filter((g) => g.seen > 0 && g.appid !== running)
+      .sort((a, b) => b.seen - a.seen)
+      .slice(0, 5);
+    recent.forEach((g) => top.push({ data: g.appid, label: lbl(g), group: "Нещодавні" }));
+    const shown = new Set(top.map((o) => o.data));
+    return [...top, ...games.filter((g) => !shown.has(g.appid)).map((g) => ({ data: g.appid, label: lbl(g), group: "Усі ігри" }))];
   }, [games, running]);
   return (
     <div style={{ margin: "6px 0" }}>
       <Select
-        title="Гра"
+        title="Вибери гру"
         options={opts}
         value={appid}
         placeholder={games.length ? "Вибери гру" : "Завантаження…"}
@@ -1303,10 +1472,9 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       <GameCard appid={appid} running={!!running} enabled={enabled} />
       {!running && <GamePicker />}
       <ProfileCard st={st} />
-      <AdviceCard appid={appid} running={!!running} />
 
       <Label>Ліміт FPS {ac ? "· від зарядки" : "· від батареї"}</Label>
-      {s.stable_mode && mode === "vrr" && <Note>Стабільний режим: замість VRR — рівний ліміт «Авто» й економне живлення</Note>}
+      {s.stable_mode && mode === "vrr" && <Note>Стабільно й економно: замість VRR — рівний ліміт «Авто» й економне живлення</Note>}
       <Pills
         options={[...fpsPills, { id: "custom", label: fpsPills.some((p) => p.id === mode) ? "…" : mode }]}
         value={fpsPills.some((p) => p.id === mode) ? mode : "custom"}
@@ -1318,86 +1486,9 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         </PanelSectionRow>
       )}
 
-      <Label>Графіка · усі ігри</Label>
-      <Pills
-        options={[
-          { id: "on", label: "Авто-підбір" },
-          { id: "off", label: "Не змінювати" },
-        ]}
-        value={s.autotune ? "on" : "off"}
-        onPick={(v) => update("autotune", v === "on")}
-      />
-      {t && (
-        <Note>
-          {[TUNE_STATE[t.state] ?? t.state, t.bound === "cpu" ? "упор у процесор" : t.bound === "gpu" ? "упор у відеокарту" : "", t.summary]
-            .filter(Boolean)
-            .join(" · ")}
-        </Note>
-      )}
-      <PanelSectionRow>
-        <ToggleField
-          label="Чиста картинка"
-          description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпаються. З наступного запуску гри"
-          checked={!!s.clean_picture}
-          onChange={(v: boolean) => update("clean_picture", v)}
-        />
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <ToggleField
-          label="UE5 твік"
-          description="Ігри на Unreal Engine 5: кеш шейдерів, рівніший кадр, дешевші важкі ефекти (Engine.ini). Якщо гра впаде з ним, AutoFPS сам вимкне твік для неї. З наступного запуску гри"
-          checked={s.ue5_tweak !== false && !st.ue5_crashed}
-          onChange={(v: boolean) => update("ue5_tweak", v)}
-        />
-      </PanelSectionRow>
-      <PanelSectionRow>
-        <ToggleField
-          label="Пропуск заставок"
-          description="Без логотипів видавця й рушія на старті. Відомі ігри (Lies of P, Jedi: Survivor, Ghost of Tsushima, God of War, Days Gone, Silent Hill 2, Starfield, Fallout 4, Skyrim…) — перевірений спосіб, інші на Unreal — загальний. Ігри з античитом не чіпаються. Вимкнути — повертає як було"
-          checked={!!s.skip_intros}
-          onChange={(v: boolean) => update("skip_intros", v)}
-        />
-      </PanelSectionRow>
-      {running && <ScalingSection />}
-
-      {appid !== null && audio && (
-        <>
-          <Label>Звук у грі</Label>
-          <Pills
-            small
-            options={(AUDIO_OPTS.some((o) => o.data === audio.latency) ? AUDIO_OPTS : [...AUDIO_OPTS, { data: audio.latency, label: `${audio.latency} мс` }]).map((o) => ({
-              id: String(o.data),
-              label: o.data ? `${o.data}\u00a0мс` : "Звич.",
-            }))}
-            value={String(audio.latency)}
-            onPick={async (id) => {
-              if (audioBusy.current) return;
-              audioBusy.current = true;
-              const ms = Number(id);
-              try {
-                const r = await setAudioLatency(appid, ms);
-                if (r.ok) setAudio({ ...audio, latency: ms });
-                toaster.toast({
-                  title: "AutoFPS",
-                  body: !r.ok ? `Не вдалося: ${r.error}` : ms ? `Буфер звуку ${ms} мс — з наступного запуску гри` : "Звук без змін",
-                });
-              } catch (e) {
-                toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e)}` });
-              } finally {
-                audioBusy.current = false;
-              }
-            }}
-          />
-          <Note>Тріщить звук (напр. при стрільбі)? Більший буфер прибирає тріск ціною невеликої затримки{audio.known ? ". Для цієї гри — увімкнено за замовчуванням" : ""}</Note>
-        </>
-      )}
-
-      <Label>Батарея</Label>
-      <BatteryRow st={st} eco={(s.auto_tdp ?? "off") !== "off"} />
-
       {comboShown && (
         <BigButton onClick={enableAll} disabled={busy}>
-          {busy ? "Вмикаю…" : combo.fsrOk && !combo.fsr ? (makoRun ? "⚡ FSR 4 + MAKO FG" : "⚡ Увімкнути FSR 4") : "⚡ Увімкнути з MAKO FG"}
+          {busy ? "Вмикаю…" : combo.fsrOk && !combo.fsr ? (makoRun ? "FSR 4 + MAKO FG" : "Увімкнути FSR 4") : "Увімкнути з MAKO FG"}
         </BigButton>
       )}
       {appid !== null && combo && (
@@ -1407,14 +1498,60 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       )}
       {action && <BigButton onClick={action.run} disabled={busy}>{action.text}</BigButton>}
       <FooterNote text={footer} ok={!dlo} />
-      {enabled && (
-        <FButton
-          onClick={() => toggleAutofps(false)}
-          disabled={busy}
-          style={{ marginTop: "8px", width: "100%", padding: "6px 0", background: "transparent", color: "#9aa7b8", fontSize: "12px" }}
-        >
-          Вимкнути AutoFPS у цій грі
-        </FButton>
+      {t && s.autotune && (
+        <Note>
+          Графіка: {[TUNE_STATE[t.state] ?? t.state, t.bound === "cpu" ? "упор у процесор" : t.bound === "gpu" ? "упор у відеокарту" : "", t.summary]
+            .filter(Boolean)
+            .join(" · ")}
+        </Note>
+      )}
+      <AdviceCard appid={appid} running={!!running} />
+
+      {appid !== null && (
+        <MoreBlock id="game" title="Додатково для гри">
+          {running && <ScalingSection />}
+          {audio && (
+            <>
+              <Label>Звук у грі</Label>
+              <Pills
+                small
+                options={(AUDIO_OPTS.some((o) => o.data === audio.latency) ? AUDIO_OPTS : [...AUDIO_OPTS, { data: audio.latency, label: `${audio.latency} мс` }]).map((o) => ({
+                  id: String(o.data),
+                  label: o.data ? `${o.data}\u00a0мс` : "Звич.",
+                }))}
+                value={String(audio.latency)}
+                onPick={async (id) => {
+                  if (audioBusy.current) return;
+                  audioBusy.current = true;
+                  const ms = Number(id);
+                  try {
+                    const r = await setAudioLatency(appid, ms);
+                    if (r.ok) setAudio({ ...audio, latency: ms });
+                    toaster.toast({
+                      title: "AutoFPS",
+                      body: !r.ok ? `Не вдалося: ${r.error}` : ms ? `Буфер звуку ${ms} мс — з наступного запуску гри` : "Звук без змін",
+                    });
+                  } catch (e) {
+                    toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e)}` });
+                  } finally {
+                    audioBusy.current = false;
+                  }
+                }}
+              />
+              <Note>Тріщить звук (напр. при стрільбі)? Більший буфер прибирає тріск ціною невеликої затримки{audio.known ? ". Для цієї гри — увімкнено за замовчуванням" : ""}</Note>
+            </>
+          )}
+          <Note>Чиста картинка, UE5 твік і пропуск заставок — для всіх ігор у «Ще» → «Графіка ігор»</Note>
+          {enabled && (
+            <FButton
+              onClick={() => toggleAutofps(false)}
+              disabled={busy}
+              style={{ marginTop: "8px", width: "100%", padding: "6px 0", background: "transparent", color: "#9aa7b8", fontSize: "12px" }}
+            >
+              Вимкнути AutoFPS у цій грі
+            </FButton>
+          )}
+        </MoreBlock>
       )}
     </PanelSection>
   );
@@ -1478,7 +1615,7 @@ function FsrTab() {
   let risky = false;
   if (g) {
     if (g.enabled) {
-      title = `⚡ FSR 4 Lite увімкнено${g.ref ? " + REFramework" : ""}`;
+      title = `FSR 4 Lite увімкнено${g.ref ? " + REFramework" : ""}`;
       desc =
         (g.route === "direct"
           ? "Замість FSR 3.1 гри. У грі вибери AMD FSR."
@@ -1511,9 +1648,6 @@ function FsrTab() {
     } else if (g.anticheat || (!g.route && g.why)) {
       title = g.anticheat ? "Недоступно: античит" : "FSR 4 Lite недоступний";
       desc = g.why;
-    } else if (g.busy) {
-      title = "Зачекай";
-      desc = `${g.busy} — FSR 4 можна буде ввімкнути після цього`;
     } else {
       canEnable = !!g.route;
       title = g.capcom && g.route === "direct" ? "Capcom: FSR 3.1 → FSR 4 Lite + REFramework" : "FSR 4 Lite вимкнено";
@@ -1565,14 +1699,14 @@ function FsrTab() {
                       ? "⚠ Точно? Натисни ще раз — на свій ризик"
                       : "⚠ Увімкнути FSR 4 Lite на свій ризик"
                     : g.ref && g.route === "direct"
-                      ? "⚡ Встановити FSR 4 Lite + REFramework"
-                      : "⚡ Увімкнути FSR 4 Lite")}
+                      ? "Встановити FSR 4 Lite + REFramework"
+                      : "Увімкнути FSR 4 Lite")}
             </ActionButton>
           </PanelSectionRow>
         )}
         {appid !== null && g && g.enabled && g.route === "scaler" && (
           <PanelSectionRow>
-            <ToggleField
+            <AToggle
               label={(g.ratio ?? 0) > 0 && g.ratio !== 2 ? `Рендер ${Math.round(100 / (g.ratio ?? 1))} % (підбирає AutoFPS)` : "Більше FPS: рендер 50 %"}
               description="Гра рендерить удвічі менше пікселів, FSR 4 Lite добудовує до повної роздільності. Для ігор, де графіка вже на мінімумі. Діє з наступного запуску"
               checked={(g.ratio ?? 0) > 0}
@@ -1587,7 +1721,7 @@ function FsrTab() {
         )}
         {appid !== null && g && g.enabled && g.route === "scaler" && (
           <PanelSectionRow>
-            <ToggleField
+            <AToggle
               label="Менша затримка (обмежувач OptiScaler)"
               description={
                 "Експеримент: ліміт кадрів тримає OptiScaler на початку кадру (як NVIDIA Reflex), а не MangoHud у кінці — керування відгукується швидше. " +
@@ -1629,7 +1763,7 @@ function FsrTab() {
                 load();
               }}
             >
-              {busy || `⬆ Оновити до ${st.latest}`}
+              {busy || `Оновити до ${st.latest}`}
             </ActionButton>
           </PanelSectionRow>
         )}
@@ -1699,7 +1833,7 @@ function MakoSettings({
   };
   const T = (key: string, label: string, description?: string, o: { invert?: boolean; patch?: (v: boolean) => MakoCfg; disabled?: boolean } = {}) => (
     <PanelSectionRow>
-      <ToggleField
+      <AToggle
         label={label}
         description={description}
         checked={o.invert ? !cfg[key] : !!cfg[key]}
@@ -1754,7 +1888,7 @@ function MakoSettings({
     <PanelSection title={`Налаштування MAKO · ${profLabel}`}>
       {(
         <PanelSectionRow>
-          <ToggleField
+          <AToggle
             label="Окремо: консоль і док"
             description="Свої налаштування від батареї й від зарядки — MAKO перемикає сам"
             checked={!!resp.separate_power_modes}
@@ -1915,7 +2049,7 @@ function MakoSettings({
         <>
           {(
             <PanelSectionRow>
-              <ToggleField
+              <AToggle
                 label={"Шейдери vkBasalt" + R}
                 description="Ефекти поверх гри (різкість, кольори, згладжування). Вимикає MangoHud від MAKO"
                 checked={layer === "vkbasalt"}
@@ -1969,7 +2103,7 @@ function MakoSettings({
           })}
           {Number(cfg.frame_generation_refresh_threshold ?? 0) > 0 && S("frame_generation_refresh_threshold", "Поріг", 30, 240, 1, { fmt: (v) => `${v} Гц` })}
           <PanelSectionRow>
-            <ToggleField
+            <AToggle
               label={"MangoHud від MAKO" + R}
               description="Видимий оверлей MangoHud через MAKO (AutoFPS і так вантажить невидимий для замірів). Вимикає шейдери vkBasalt"
               checked={layer === "mangohud"}
@@ -2122,7 +2256,7 @@ function MakoTab() {
         {(notInstalled || info?.update) && info?.url && !!info.sha256 && (
           <PanelSectionRow>
             <ActionButton disabled={!!busy} onClick={() => installPlugin(!notInstalled)}>
-              {busy || (notInstalled ? `Встановити MAKO ${info.latest}` : `⬆ Оновити MAKO до ${info.latest}`)}
+              {busy || (notInstalled ? `Встановити MAKO ${info.latest}` : `Оновити MAKO до ${info.latest}`)}
             </ActionButton>
           </PanelSectionRow>
         )}
@@ -2152,7 +2286,7 @@ function MakoTab() {
         <GamePicker />
         {appid !== null && opts !== null && (
           <PanelSectionRow>
-            <ToggleField
+            <AToggle
               label="MAKO + AutoFPS"
               description={hasMako(opts) ? "Параметри: " + opts : "Додасть обидва лаунчери: mako-run → autofps-launch"}
               checked={hasMako(opts)}
@@ -2299,7 +2433,7 @@ function SoundSection() {
       )}
       {awake !== null && (
         <PanelSectionRow>
-          <ToggleField
+          <AToggle
             label="Динаміки без клацань"
             description="Лише динаміки/навушники консолі: не «засинають» у тиші — без клацання на початку звуку. Трохи більше споживання"
             checked={awake}
@@ -2329,6 +2463,77 @@ function SoundSection() {
         </ActionButton>
       </PanelSectionRow>
     </PanelSection>
+  );
+}
+
+const withBuild = (v: string | null | undefined, b?: number | null) => (v && b ? `${v} (збірка ${b})` : v);
+
+/** UE5 твік вимкнено для гри, що з ним падала: пояснення й кнопка «увімкнути лише для неї». */
+function Ue5CrashNote({ st }: { st: Status }) {
+  const [busy, setBusy] = useState(false);
+  const a = st.ue5_crashed_appid;
+  if (!st.ue5_crashed || !a || st.settings.ue5_tweak === false) return null;
+  return (
+    <>
+      <Note>
+        <span style={{ color: C.warn }}>⚠</span> Для {gameTitle(Number(a))} вимкнено після падіння
+      </Note>
+      <PanelSectionRow>
+        <ActionButton
+          disabled={busy}
+          description="Твік знову додасться з наступного запуску цієї гри. Якщо впаде знову — AutoFPS знову вимкне"
+          onClick={async () => {
+            setBusy(true);
+            const r = await ue5EnableGame(a).catch((e) => ({ ok: false, error: String(e) }));
+            toaster.toast({ title: "AutoFPS", body: r.ok ? "UE5 твік для цієї гри — з наступного запуску" : `Не вдалося: ${r.error}` });
+            setBusy(false);
+          }}
+        >
+          Увімкнути для цієї гри
+        </ActionButton>
+      </PanelSectionRow>
+    </>
+  );
+}
+
+/** «Повернути всі ігри як було» — перед видаленням AutoFPS (два натискання). */
+function RevertAllButton() {
+  const [armed, setArmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const t = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(t.current), []);
+  return (
+    <PanelSectionRow>
+      <ActionButton
+        danger
+        disabled={busy}
+        description="Прибирає з усіх ігор FSR 4 Lite, твіки Engine.ini / boot.config, пропуск заставок і «лише читання»; графіка ігор повернеться до оригіналу при наступному запуску кожної гри. Налаштування AutoFPS лишаються"
+        onClick={async () => {
+          if (!armed) {
+            setArmed(true);
+            window.clearTimeout(t.current);
+            t.current = window.setTimeout(() => setArmed(false), 8000);
+            return;
+          }
+          setArmed(false);
+          setBusy(true);
+          try {
+            const r = await revertAll();
+            toaster.toast({
+              title: "AutoFPS: ігри повернуто",
+              body: `Змін прибрано: ${r.done}.` + (r.skipped.length ? ` Пропущено: ${r.skipped.join(", ")}.` : "") +
+                (r.errors.length ? ` Помилки: ${r.errors.join("; ")}` : " Графіка — з наступного запуску кожної гри"),
+            });
+          } catch (e) {
+            toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e)}` });
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        {busy ? "Повертаю…" : armed ? "⚠ Точно? Натисни ще раз" : "Повернути всі ігри як було (перед видаленням)"}
+      </ActionButton>
+    </PanelSectionRow>
   );
 }
 
@@ -2369,7 +2574,7 @@ function UpdatesSection() {
       {info && (
         <div style={C.card}>
           {info.error && <Note>Не вдалося: {info.error}</Note>}
-          {a && row("AutoFPS", a.current, a.latest, a.update, a.error)}
+          {a && row("AutoFPS", withBuild(a.current, a.current_build), withBuild(a.latest, a.latest_build), a.update, a.error)}
           {m && row("MAKO", m.plugin, m.latest, !!m.update, m.check_error)}
           {h && row("FSR 4 Lite + OptiScaler", h.installed ?? "не завантажено", h.latest, !!h.update, h.check_error)}
         </div>
@@ -2377,14 +2582,14 @@ function UpdatesSection() {
       {a?.update && a.url && (
         <PanelSectionRow>
           <ActionButton disabled={!!busy || !a.sha256} onClick={() => deckyInstall(a.url, "AutoFPS", a.latest!, a.sha256)}>
-            ⬆ Оновити AutoFPS до {a.latest}
+            Оновити AutoFPS до {a.latest}
           </ActionButton>
         </PanelSectionRow>
       )}
       {m?.update && m.url && (
         <PanelSectionRow>
           <ActionButton disabled={!!busy || !m.sha256} onClick={() => deckyInstall(m.url, MAKO, m.latest!, m.sha256)}>
-            ⬆ Оновити MAKO до {m.latest}
+            Оновити MAKO до {m.latest}
           </ActionButton>
         </PanelSectionRow>
       )}
@@ -2400,7 +2605,7 @@ function UpdatesSection() {
               check();
             }}
           >
-            ⬆ Оновити FSR 4 Lite до {h.latest}
+            Оновити FSR 4 Lite до {h.latest}
             {h.verified === false ? " (ще не перевірена AutoFPS)" : ""}
           </ActionButton>
         </PanelSectionRow>
@@ -2415,93 +2620,116 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
   const ac = !!st.power?.ac;
   const other: keyof Settings = ac ? "bat_mode" : "ac_mode";
   const cur = !s[other] || s[other] === "same" ? s.mode : (s[other] as string);
+  const stable = !!s.stable_mode;
+  const power = stable ? "stable" : (s.auto_tdp ?? "off") !== "off" ? "battery" : "full";
   return (
     <>
       <PanelSection title="Головне">
+        <Label>Керування</Label>
+        <AToggle
+          label="AutoFPS керує FPS"
+          description="Ліміт FPS і живлення для ігор з AutoFPS. Вимкнено — лише підбір графіки й заміри"
+          checked={s.enabled}
+          onChange={(v) => update("enabled", v)}
+        />
+        <AToggle
+          label="Підбір графіки"
+          description="Знижує налаштування гри, лише якщо FPS не дотягує до цілі (вище твоїх — ніколи). Для всіх ігор"
+          checked={s.autotune}
+          onChange={(v) => update("autotune", v)}
+        />
+        <Label>Живлення</Label>
+        <Pills
+          small
+          options={[
+            { id: "full", label: "Повна" },
+            { id: "battery", label: "Економія від батареї" },
+            { id: "stable", label: "Стабільно й економно" },
+          ]}
+          value={power}
+          onPick={async (v) => {
+            if (v === "stable") {
+              await update("auto_tdp", "battery");
+              await update("stable_mode", true);
+            } else {
+              await update("stable_mode", false);
+              await update("auto_tdp", v === "full" ? "off" : "battery");
+            }
+          }}
+        />
+        <Note>
+          {power === "stable"
+            ? "Замість VRR без ліміту — рівний ліміт, який гра тримає, і найтихіший профіль живлення (з турбо чи без), на якому він тримається — від батареї й від зарядки. Менше Вт і нагріву, рівні кадри. З MAKO на екрані ×2"
+            : power === "battery"
+              ? "Від батареї — найтихіший профіль, на якому гра тримає ліміт FPS. На зарядці профіль не змінюю"
+              : "Профіль живлення не змінюю — його вибираєш ти або Steam (захист від перегріву лишається)"}
+          {!st.power?.tdp_available ? ". Керування живленням на цьому пристрої недоступне" : ""}
+        </Note>
         <PanelSectionRow>
-          <ToggleField label="AutoFPS керує FPS" checked={s.enabled} onChange={(v: boolean) => update("enabled", v)} />
+          <FpsSlider label={ac ? "Ліміт від батареї" : "Ліміт від зарядки"} value={cur} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(other, m)} />
         </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="Підбір графіки"
-            description="Знижує налаштування гри, лише якщо FPS не дотягує до цілі (вище твоїх — ніколи)"
-            checked={s.autotune}
-            onChange={(v: boolean) => update("autotune", v)}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="Економія батареї"
-            description="Від батареї — найтихіший профіль, на якому гра тримає ліміт FPS"
-            checked={(s.auto_tdp ?? "off") !== "off"}
-            disabled={!st.power?.tdp_available}
-            onChange={(v: boolean) => update("auto_tdp", v ? "battery" : "off")}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="Стабільний FPS і економія"
-            description="Замість VRR без ліміту — рівний ліміт, який гра тримає, і найтихіший профіль живлення (з турбо чи без), на якому він тримається — від батареї й від зарядки. Менше Вт і нагріву, рівні кадри. З MAKO на екрані ×2"
-            checked={!!s.stable_mode}
-            onChange={(v: boolean) => update("stable_mode", v)}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
+        <MoreBlock id="main">
+          <AToggle
             label="Турбо CPU: авто (експеримент)"
             description="У іграх, що впираються у відеокарту, порівнює сесії з турбо й без і лишає краще: без турбо відеокарті дістається більше з 23 Вт — холодніше, частота GPU рівніша"
             checked={!!s.boost_ab}
-            onChange={(v: boolean) => update("boost_ab", v)}
+            disabled={stable}
+            why={stable ? "Не діє в режимі «Стабільно й економно»: турбо там вибирає підбір живлення" : undefined}
+            onChange={(v) => update("boost_ab", v)}
           />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
+          <AToggle
             label="Економія від батареї у VRR"
             description="Від батареї з лімітом «VRR»: тихіший профіль, поки гра має запас FPS (у 1,3 раза вище цілі). Без цього у VRR живлення не знижується"
             checked={!!s.vrr_eco}
-            onChange={(v: boolean) => update("vrr_eco", v)}
+            disabled={stable}
+            why={stable ? "Не діє в режимі «Стабільно й економно»: там замість VRR рівний ліміт" : undefined}
+            onChange={(v) => update("vrr_eco", v)}
           />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="Менше FPS, коли не граєш"
-            description="Пауза, меню Steam, ролик чи відійшов — 10 с без геймпада: 30 FPS (менше Вт і тепла). Перший рух — ліміт одразу назад"
-            checked={s.idle_fps ?? true}
-            onChange={(v: boolean) => update("idle_fps", v)}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
+          <AToggle
             label="Вимикати режим Steam Deck в іграх"
             description="Ігри бачать звичайний ПК: усі налаштування графіки, кнопки Xbox, без урізаних пресетів для Deck. Діє з наступного запуску гри"
             checked={s.no_deck_mode ?? true}
-            onChange={(v: boolean) => update("no_deck_mode", v)}
+            onChange={(v) => update("no_deck_mode", v)}
           />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label="Планувальник LAVD (експеримент)"
-            description="Кожна гра по 2 сесії (≥5 хв) з LAVD і без — далі лишається кращий: рівніші просідання FPS або менше ват. Після гри планувальник повертається як був"
-            checked={!!s.lavd_ab}
-            onChange={(v: boolean) => update("lavd_ab", v)}
+          <AToggle
+            label="30 FPS, коли не граєш"
+            description="Пауза, меню Steam, ролик чи відійшов — 10 с без геймпада: 30 FPS (менше Вт і тепла). Перший рух — ліміт одразу назад. В іграх з MAKO не діє: ліміт MAKO посеред гри не чіпаємо"
+            checked={s.idle_fps ?? true}
+            onChange={(v) => update("idle_fps", v)}
           />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <FpsSlider label={ac ? "🔋 Ліміт від батареї" : "🔌 Ліміт від зарядки"} value={cur} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(other, m)} />
-        </PanelSectionRow>
+        </MoreBlock>
+      </PanelSection>
+      <PanelSection title="Графіка ігор">
+        <AToggle
+          label="Чиста картинка"
+          description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпаються. З наступного запуску гри"
+          checked={!!s.clean_picture}
+          onChange={(v) => update("clean_picture", v)}
+        />
+        <AToggle
+          label="UE5 твік"
+          description="Ігри на Unreal Engine 5: кеш шейдерів, рівніший кадр, дешевші важкі ефекти (Engine.ini). Якщо гра впаде з ним, AutoFPS сам вимкне твік для неї. З наступного запуску гри"
+          checked={s.ue5_tweak !== false}
+          onChange={(v) => update("ue5_tweak", v)}
+        />
+        <Ue5CrashNote st={st} />
+        <AToggle
+          label="Пропуск заставок"
+          description="Без логотипів видавця й рушія на старті. Відомі ігри (Lies of P, Jedi: Survivor, Ghost of Tsushima, God of War, Days Gone, Silent Hill 2, Starfield, Fallout 4, Skyrim…) — перевірений спосіб, інші на Unreal — загальний. Ігри з античитом не чіпаються. Вимкнути — повертає як було"
+          checked={!!s.skip_intros}
+          onChange={(v) => update("skip_intros", v)}
+        />
       </PanelSection>
       <PanelSection title="Телевізор">
-        <PanelSectionRow>
-          <ToggleField
-            label="Авто для телевізора"
-            description="При підключенні: картинка 16:9 без смуг і звук на телевізор; при відключенні — назад"
-            checked={(s.dock_auto ?? true) && (s.dock_audio ?? true)}
-            onChange={async (v: boolean) => {
-              await update("dock_auto", v);
-              await update("dock_audio", v);
-            }}
-          />
-        </PanelSectionRow>
+        <AToggle
+          label="Авто для телевізора"
+          description="При підключенні: картинка 16:9 без смуг і звук на телевізор; при відключенні — назад"
+          checked={(s.dock_auto ?? true) && (s.dock_audio ?? true)}
+          onChange={async (v) => {
+            await update("dock_auto", v);
+            await update("dock_audio", v);
+          }}
+        />
         <Label>Роздільність гри на ТВ</Label>
         <Pills
           options={[1080, 1440, 2160].map((h) => ({ id: String(h), label: h === 2160 ? "4K" : `${h}p` }))}
@@ -2547,6 +2775,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
             Зібрати діагностику
           </ActionButton>
         </PanelSectionRow>
+        <RevertAllButton />
       </PanelSection>
       <EnergySection st={st} />
       <NexusSection />

@@ -29,23 +29,23 @@ class AutofpsLatest(unittest.TestCase):
         rels = [{"tag_name": "latest", "assets": [{"name": "AutoFPS.zip", "browser_download_url": "x"}]},
                 {"tag_name": "v9.9.0-b200", "prerelease": True, "assets": [{"name": "AutoFPS.zip", "browser_download_url": "u",
                                                          "digest": "sha256:abc"}]}]
-        orig = main.O.http_get
-        main.O.http_get = lambda *a, **k: json.dumps(rels)
+        orig = main.F.http_get
+        main.F.http_get = lambda *a, **k: json.dumps(rels)
         try:
             p = main.Plugin.__new__(main.Plugin)
             r = p._autofps_latest()
         finally:
-            main.O.http_get = orig
+            main.F.http_get = orig
         self.assertEqual((r["latest"], r["url"], r["sha256"]), ("9.9.0", "u", "abc"))
         self.assertTrue(r["update"])                       # 9.9.0 новіша за поточну з package.json
 
     def test_network_error(self):
-        orig = main.O.http_get
-        main.O.http_get = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline"))
+        orig = main.F.http_get
+        main.F.http_get = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline"))
         try:
             r = main.Plugin.__new__(main.Plugin)._autofps_latest()
         finally:
-            main.O.http_get = orig
+            main.F.http_get = orig
         self.assertFalse(r["update"])
         self.assertIn("offline", r["error"])
 

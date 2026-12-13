@@ -26,7 +26,8 @@ for _p in (os.path.join(_PLUGIN_DIR, "bin"), os.path.join(_PLUGIN_DIR, "defaults
     if os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
 import autofps_common as C  # noqa: E402
-import optiscaler as O  # noqa: E402
+import fsr_common as F  # noqa: E402
+import opti_legacy as LEG  # noqa: E402
 import power as P  # noqa: E402
 import hlx as H  # noqa: E402
 import mako as M  # noqa: E402
@@ -110,12 +111,11 @@ percentile, detect_device, window_stats = C.percentile, C.detect_device, C.windo
 DEFAULT_SETTINGS = {
     "enabled": True,
     "mode": "auto",            # "auto" | "vrr" (VRR, без обмеження до частоти екрана) | фіксований рівень, напр. "60"
-    "auto_tdp": "battery",     # тихіше живлення лише від батареї (на зарядці — повна потужність)
-    "auto_gpu_clock": False,   # фіксована частота GPU — лише за бажанням (може «душити» CPU)    # найнижча фіксована частота GPU, з якою FPS і фреймтайм рівні      # найтихіше живлення, що тримає FPS: always | battery (лише від батареї) | off
+    "auto_tdp": "battery",     # найтихіше живлення, що тримає FPS: battery (лише від батареї) | always | off
+    "auto_gpu_clock": False,   # найнижча фіксована частота GPU з рівним кадром — лише за бажанням (може «душити» CPU)
     "power_profiles": True,    # окремі рівні FPS від батареї й від зарядки
-    "bat_mode": "same",        # FPS від батареї: same (як «mode») | auto | 30 | 40 | …
+    "bat_mode": "same",        # FPS від батареї: same (як «mode») | auto | vrr | 30 | 40 | …
     "ac_mode": "same",         # FPS від зарядки
-    "community_profiles": True,  # готові профілі ігор з бази AutoFPS на GitHub
     "headroom": 0.95,          # p10 FPS має бути >= рівень * headroom
     "drop_ratio": 0.88,        # якщо p10 < рівень * drop_ratio — знижуємо
     "warmup_s": 20,            # пропустити завантаження/шейдери
@@ -123,34 +123,32 @@ DEFAULT_SETTINGS = {
     "start_on_button": True,   # підбір FPS починається лише після кнопки «Почати підбір» (не в меню гри)
     "fg_tool": "mako",         # генерацію кадрів робить MAKO (Lossless/LSFG прибрано в 0.66)
     "fg_mode": "external",     # генерацією керує окремий плагін (MAKO) — AutoFPS лише враховує множник
-    "mango_limiter": True,
+    "mango_limiter": True,     # обмежувач FPS у MangoHud, коли ліміт gamescope не діє (і з MAKO)
     "no_deck_mode": True,      # SteamDeck=0 в іграх: повні налаштування графіки, кнопки Xbox, без урізаних пресетів Deck
-    "lavd_ab": False,          # експеримент: планувальник CPU LAVD — порівняти з ним і без і лишити кращий
-    "vrr_eco": False,
+    "vrr_eco": False,          # від батареї у VRR: тихіший профіль, поки гра має запас FPS (×1.3 від цілі)
     "stable_mode": False,      # «Стабільний FPS і економія»: ліміт «Авто» замість VRR + найдешевше живлення, що його тримає
-    "boost_ab": False,         # турбо CPU: для ігор з упором у GPU — порівняти з ним і без, лишити краще          # від батареї у VRR: тихіший профіль, поки гра має запас FPS (×1.3 від цілі)
-    "lock_config": False,           # файли налаштувань графіки — «лише читання» після запису плагіном
-                                    # (вимкнено: тоді гра не зберігає й керування, звук, мову з того ж файлу)          # обмежувач FPS у MangoHud, коли ліміт gamescope не діє
-    "dock_auto": True,
-    "tv_max_height": 1080,      # телевізор: гра рендерить не вище (1080 / 1440 / 2160)
-    "dock_audio": True,         # телевізор: звук на HDMI/DP, при відключенні — назад          # телевізор (HDMI/DP): роздільність ігор 16:9 замість 16:10
-    "fps_counts_generated": False,  # MangoHud бачить лише справжні кадри гри (перевірено на Legion: 42 у MangoHud = 84 на екрані з Lossless ×2)
-    "autotune": True,          # автопідбір графіки гри (Unreal/Unity)
+    "boost_ab": False,         # турбо CPU: для ігор з упором у GPU — порівняти з ним і без, лишити краще
+    "lock_config": False,      # файли налаштувань графіки — «лише читання» після запису плагіном
+                               # (вимкнено: тоді гра не зберігає й керування, звук, мову з того ж файлу)
+    "dock_auto": True,         # телевізор (HDMI/DP): роздільність ігор 16:9 замість 16:10
+    "tv_max_height": 1080,     # телевізор: гра рендерить не вище (1080 / 1440 / 2160)
+    "dock_audio": True,        # телевізор: звук на HDMI/DP, при відключенні — назад
+    "autotune": True,          # автопідбір графіки гри (Unreal/Unity/…)
     "ue5_tweak": True,         # твік Engine.ini для ігор на Unreal Engine 5
     "clean_picture": False,    # Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки
     "skip_intros": False,      # пропуск вступних заставок (відомі ігри + загальний спосіб Unreal)
     "idle_fps": True,          # немає вводу з геймпада 10 с (пауза, меню Steam, ролик) — 30 FPS до першого руху
     "unity_tweak": True,       # твік boot.config для ігор на Unity
     "quality_target": "auto",  # базовий FPS, під який підбирається графіка
-    "respect_manual_graphics": False,
-    "lowres_for_quality": False,  # екран 1080p+: пробувати рендер ≈HD, якщо так графіка вища  # True — ручні зміни в меню гри зупиняють підбір
-    "opti_upscaler": "auto",   # auto (FSR 4.1) | fsr4 | fsr40 | fsr31 | xess — чим замінювати DLSS
-    "opti_method": "auto",     # auto (гра з FSR 3.1 → «один файл» FSR 4) | direct | optiscaler
-    "opti_gpu_arch": "auto",   # auto | rdna2 | rdna3 | rdna4 — якщо автовизначення помилилось
-    "opti_fg": False,
-    "ref_sharpness": "sharp",
-    "bridge_version": "4",     # міст FSR2→FSR4 (RE4): "4" — FSR 4 (краща картинка) | "3" — FSR 3.1 (+~15% FPS)  # ігри Capcom з REFramework: sharp (рендер 77%) | native (100%) | auto          # генерація кадрів OptiScaler (тоді lsfg-vk у цій грі вимикається)
+    "respect_manual_graphics": False,  # True — ручні зміни в меню гри зупиняють підбір
+    "lowres_for_quality": False,       # екран 1080p+: пробувати рендер ≈HD, якщо так графіка вища
 }
+
+# Ключі прибраних функцій: Lossless (fg_*), профілі спільноти, LAVD, старий OptiScaler / міст FSR2→FSR4.
+# При першому старті 0.87 зникають із settings.json
+REMOVED_SETTINGS = ("fg_min_base", "fg_allow_3x", "fg_flow_scale", "fg_performance_mode", "fg_low_latency",
+                    "fps_counts_generated", "community_profiles", "lavd_ab", "opti_upscaler", "opti_method",
+                    "opti_gpu_arch", "opti_fg", "ref_sharpness", "bridge_version")
 
 
 def best_refresh(device, out_fps):
@@ -238,10 +236,11 @@ def fg_launchers():
     return {"mako": next((tok for tok, path in MAKO_LAUNCHERS if os.path.isfile(path)), "")}
 
 
-def their_multiplier():
-    """Множник MAKO для поточної гри (профіль гри, джерело живлення; 1 — генерацію вимкнено)."""
+def their_multiplier(ac):
+    """Множник MAKO для поточної гри (профіль гри, джерело живлення; 1 — генерацію вимкнено).
+    ac — уже відоме джерело живлення (Plugin.ac): sysfs у циклі подій не читаємо."""
     cur = _load_json(CURRENT_FILE, {}) or {}
-    return M.multiplier(P.on_ac(), cur.get("appid"))
+    return M.multiplier(bool(ac), cur.get("appid"))
 
 
 def _steam_libraries():
@@ -358,24 +357,6 @@ class LogReader:
 
 # ---------------------------------------------------------------- plugin
 
-class LayeredSettings(dict):
-    """Загальні налаштування (їх і зберігаємо у settings.json) + окремі налаштування поточної
-    гри поверх них: читання через [] / get бачить значення гри, запис і json — лише загальні."""
-
-    def __init__(self, *a, **k):
-        super().__init__(*a, **k)
-        self.overlay = {}
-
-    def __getitem__(self, k):
-        return self.overlay[k] if k in self.overlay else super().__getitem__(k)
-
-    def get(self, k, d=None):
-        return self.overlay[k] if k in self.overlay else super().get(k, d)
-
-    def effective(self, overlay=None):
-        return {**dict(self), **(self.overlay if overlay is None else overlay)}
-
-
 # Перше встановлення (settings.json ще немає): набір, перевірений на Legion Go S у грі (12.2026).
 # Наявні налаштування не чіпаємо; одноразові міграції старих версій на чистій установці не потрібні.
 # Зі «Стабільним FPS» VRR стає рівним лімітом «Авто», а vrr_eco і boost_ab чекають: вони діють,
@@ -417,7 +398,7 @@ class Plugin:
             except OSError:
                 pass
         first = first_run_settings(self.device) if fresh else {}
-        self.settings = LayeredSettings({**DEFAULT_SETTINGS, **first, **(saved if not fresh else {})})
+        self.settings = {**DEFAULT_SETTINGS, **first, **(saved if not fresh else {})}
         if fresh:
             _save_json(SETTINGS_FILE, self.settings)
             decky.logger.info(("налаштування пошкоджені (копія .bad) — " if existed else "перше встановлення: ")
@@ -432,100 +413,44 @@ class Plugin:
             _save_json(TUNE_FILE, tune)
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"unlock: {e}")
-        # генерацією кадрів тепер керує окремий плагін Decky LSFG-VK (одноразовий перехід)
-        if not self.settings.get("fg_external_migrated"):
-            self.settings.update(fg_mode="external", fg_external_migrated=True)
+        # 0.87: міграції часів до 0.66 (Lossless, старі режими живлення) прибрано — їхні прапорці
+        # (fg_external_migrated, power_v2, ui_v3, mako_only, vrr_migrated…) лишаються в settings.json.
+        # Ключі прибраних функцій — геть із settings.json (разово, при першому старті 0.87)
+        gone = [k for k in REMOVED_SETTINGS if k in self.settings]
+        if gone:
+            for k in gone:
+                self.settings.pop(k, None)
             _save_json(SETTINGS_FILE, self.settings)
-        # екран з VRR (Legion Go S): за замовчуванням — VRR без обмеження до 120 FPS (одноразово)
-        if not self.settings.get("fps_fix_migrated"):
-            # раніше FPS з MangoHud ділився на множник Lossless — заміри графіки були вдвічі заниженими
-            self.settings.update(fps_counts_generated=False, fps_fix_migrated=True)
-            _save_json(SETTINGS_FILE, self.settings)
-            tune = _load_json(TUNE_FILE, {})
-            for e in tune.values():
-                if isinstance(e, dict) and not e.get("from_community"):
-                    for k in ("last", "history", "failed", "ok", "converged", "ineffective",
-                              "native_result", "lowres_done", "track"):
-                        e.pop(k, None)
-                    e["note"] = "Заміри FPS виправлено — графіку буде підібрано заново"
-            _save_json(TUNE_FILE, tune)
-            games = _load_json(GAMES_FILE, {})
-            for g in games.values():
-                if isinstance(g, dict):
-                    g.pop("tdp", None)
-            _save_json(GAMES_FILE, games)
-        if not self.settings.get("ui_fps_migrated"):
-            # новий інтерфейс: окремо ліміт від батареї й від зарядки; графіка — під ліміт від батареї
-            for k in ("bat_mode", "ac_mode"):
-                if self.settings.get(k, "same") == "same":
-                    self.settings[k] = self.settings.get("mode", "auto")
-            self.settings.update(power_profiles=True, quality_target="auto", ui_fps_migrated=True)
-            _save_json(SETTINGS_FILE, self.settings)
-        if not self.settings.get("power_v2"):
-            # 0.62: «завжди тихіше» і фіксована частота GPU знижували FPS (рев'ю) — повертаємо
-            # повну потужність на зарядці і скидаємо збережені для ігор низькі сходинки/частоти
-            if self.settings.get("auto_tdp", "always") == "always":
-                self.settings["auto_tdp"] = "battery"
-            self.settings["auto_gpu_clock"] = False
-            self.settings.update(power_v2=True, power_migrated=True)
-            _save_json(SETTINGS_FILE, self.settings)
-            games = _load_json(GAMES_FILE, {})
-            for g in games.values():
-                if isinstance(g, dict):
-                    for k in ("tdp", "tdp_ref", "gpu", "gpu_fail"):
-                        g.pop(k, None)
-            _save_json(GAMES_FILE, games)
-            gs = _load_json(C.GAME_SETTINGS_FILE, {})
-            for g in gs.values():
-                if isinstance(g, dict):
-                    if g.get("auto_tdp") == "always":
-                        g["auto_tdp"] = "battery"
-                    if g.get("auto_gpu_clock"):
-                        g["auto_gpu_clock"] = False
-            _save_json(C.GAME_SETTINGS_FILE, gs)
-        if not self.settings.get("ui_v3"):
-            # 0.64: компактне меню без окремих налаштувань ігор і рідкісних опцій — прибрані
-            # опції повертаються до безпечних значень (рев'ю продуктивності)
-            self.settings.update(lowres_for_quality=False, auto_gpu_clock=False, ui_v3=True)
-            _save_json(SETTINGS_FILE, self.settings)
-            gs = _load_json(C.GAME_SETTINGS_FILE, {})
-            if gs:
-                _save_json(C.GAME_SETTINGS_FILE + ".pre064", gs)
-                _save_json(C.GAME_SETTINGS_FILE, {})
-        if not self.settings.get("mako_only"):
-            # 0.66: генерація кадрів — лише MAKO; режими й рішення часів Lossless — прибрати
-            self.settings.update(fg_mode="external", fg_tool="mako", mako_only=True)
-            _save_json(SETTINGS_FILE, self.settings)
-            for fn in glob.glob(os.path.join(CFG_DIR, "mode_*")):
-                if _read(fn).strip() == "nolsfg":
-                    try:
-                        os.remove(fn)
-                    except OSError:
-                        pass
-            for fn in glob.glob(os.path.join(CFG_DIR, "fg_*")):
-                if re.fullmatch(r"fg_\d+", os.path.basename(fn)):
-                    try:
-                        os.remove(fn)
-                    except OSError:
-                        pass
-        if self.device.get("vrr") and not self.settings.get("vrr_migrated"):
-            self.settings.update(mode="vrr", bat_mode="vrr", ac_mode="vrr", vrr_migrated=True)
-            _save_json(SETTINGS_FILE, self.settings)
-        if self.settings.pop("fps_calib", None) is not None:   # автоперевірку MangoHud прибрано
-            _save_json(SETTINGS_FILE, self.settings)
+            decky.logger.info(f"прибрано застарілі налаштування: {gone}")
+        try:
+            os.remove(os.path.join(CACHE_DIR, "steamui_mem.log"))   # постійний журнал пам'яті Steam прибрано в 0.87
+        except OSError:
+            pass
         self.games = _load_json(GAMES_FILE, {})
+        if not self.settings.get("tdp_w_ac_clean"):
+            # до 0.87 вати писались і на зарядці (це не споживання системи) — прибрати ці заміри
+            for g in self.games.values():
+                tw = g.get("tdp_w") if isinstance(g, dict) else None
+                if isinstance(tw, dict):
+                    for k in [k for k in tw if ":ac:" in str(k)]:
+                        tw.pop(k, None)
+            _save_json(GAMES_FILE, self.games)
+            self.settings["tdp_w_ac_clean"] = True
+            _save_json(SETTINGS_FILE, self.settings)
         self.reader = LogReader()
-        self.ac = P.on_ac()
         self.ac_checked = 0.0
-        self.pw = P.PowerCtl(self.device, decky.logger.info)
-        P.PowerCtl.spl = _load_json(os.path.join(CFG_DIR, "spl.json"), {}) or {}
-        self.sched = P.CpuSched(self.pw.tdp)
-        self.gc = P.GpuClock(self.pw.tdp, decky.logger.info)
         self.gpu_orig = None
-        decky.logger.info(f"частота GPU: {'%s–%s МГц' % (self.gc.min, self.gc.max) if self.gc.available else self.gc.error}")
-        self.started_t = time.time()
         self.tdp_orig = None
-        self._restore_after_restart()
+        self.started_t = time.time()
+
+        def init_power():                        # steamosctl і sysfs — не в циклі подій Decky
+            self.ac = P.on_ac()
+            self.pw = P.PowerCtl(self.device, decky.logger.info)
+            P.PowerCtl.spl = _load_json(os.path.join(CFG_DIR, "spl.json"), {}) or {}
+            self.gc = P.GpuClock(self.pw.tdp, decky.logger.info)
+            self._restore_after_restart()
+        await asyncio.get_event_loop().run_in_executor(None, init_power)
+        decky.logger.info(f"частота GPU: {'%s–%s МГц' % (self.gc.min, self.gc.max) if self.gc.available else self.gc.error}")
         self.telemetry = {}
         decky.logger.info(f"живлення: {self.pw.kind or 'немає керування'} "
                           f"[{', '.join(self.pw.label(i) for i in range(len(self.pw.levels)))}] {self.pw.error}")
@@ -543,11 +468,6 @@ class Plugin:
             install_launcher()
         except Exception as e:  # noqa: BLE001
             decky.logger.error(f"launcher install failed: {e}")
-        for old in ("lsfg-vk.toml", "lsfg_version", "fg_mode"):
-            try:
-                os.remove(os.path.join(CFG_DIR, old))      # залишки Lossless (до 0.66)
-            except OSError:
-                pass
         if getattr(self, "disp_orig", None) is not None and not self._detect_game():
             # плагін перезапустився вже після гри — наш ліміт ще стоїть у меню Steam: повернути
             cur = get_root_atoms("GAMESCOPE_FPS_LIMIT", "GAMESCOPE_VRR_ENABLED")
@@ -555,7 +475,8 @@ class Plugin:
             self.applied_vrr = cur.get("GAMESCOPE_VRR_ENABLED")
             self._restore_display()
         self._write_flags()
-        # плагіни HelixSR / Decky LSFG-VK видалено — прибрати їхні залишки (у фоні, раз на старт)
+        # плагіни HelixSR / Decky LSFG-VK видалено — прибрати їхні залишки; старий OptiScaler AutoFPS
+        # (до 0.87) — повернути оригінали ігор (у фоні, раз на старт)
         self.loop.call_later(10, lambda: None if getattr(self, "stopping", False)
                              else self._cleanup_pool.submit(self._cleanup_leftovers))
         decky.logger.info(f"AutoFPS started on {self.device['label']}")
@@ -573,8 +494,7 @@ class Plugin:
         io, self.io = getattr(self, "io", None), None
         if io is not None:
             io.shutdown(wait=True)              # спершу — усе з черги (порядок FIFO)
-        self._sched_end()                       # тепер синхронно (Decky дає ~5 с до SIGKILL)
-        self._boost_end()
+        self._boost_end()                       # тепер синхронно (Decky дає ~5 с до SIGKILL)
         self._restore_display()
         self._tdp_restore()
         self._gpu_restore()
@@ -604,8 +524,6 @@ class Plugin:
         self.limit_live = None
         self.limit_note = ""
         self.power_user = False
-        if isinstance(getattr(self, "settings", None), LayeredSettings):
-            self.settings.overlay = {}
         self.appid = None
         self.pid = None
         self.game_started = 0.0
@@ -632,7 +550,6 @@ class Plugin:
             self.idle_in.touch()
         self.adv_t = self.adv_mako_t = self.adv_pd_t = 0.0
         self.energy_last = None
-        self.sched_variant = None
         self.boost_variant = None
         self.last_apply = 0.0
         self.tuning = False       # цей запуск — крок автопідбору графіки
@@ -686,10 +603,13 @@ class Plugin:
         self.disp_orig = self.applied_limit = self.applied_vrr = None
         if orig is None:
             return                              # у цій грі атомів не писали (напр. MAKO)
-        self._forget_orig("display")
         dev = dict(self.device)
 
         def job():
+            nonlocal orig
+            orig = getattr(self, "_disp_snap", None) or orig    # знімок «як було» — з потоку io
+            self._disp_snap = None
+            self._forget_orig("display")
             try:
                 cur = get_root_atoms("GAMESCOPE_FPS_LIMIT", "GAMESCOPE_VRR_ENABLED")
                 if lim is not None and cur.get("GAMESCOPE_FPS_LIMIT") in (lim, None):
@@ -743,11 +663,11 @@ class Plugin:
             if quiet < self.IDLE_S or not cap or now - self.game_started < 120:
                 return False
             self.idle, self.idle_t = True, now
-            try:
+
+            def job():                           # xprop — у потоці io (FIFO: повернення — після)
                 self.idle_prev = get_root_atoms("GAMESCOPE_FPS_LIMIT").get("GAMESCOPE_FPS_LIMIT")
                 set_root_atom("GAMESCOPE_FPS_LIMIT", cap)
-            except Exception as e:  # noqa: BLE001
-                decky.logger.warning(f"пауза: {e!r}")
+            self._run_io(job)
             decky.logger.info(f"гравець не грає {int(quiet)} с — {cap} FPS до першого руху")
         for _ in self.reader.read(self.game_started):
             pass                                 # кадри паузи не міряємо
@@ -762,12 +682,12 @@ class Plugin:
         if getattr(self, "idle", False):
             self.idle = False
             self.idle_back_t = now
-            try:
+
+            def job():
                 cur = get_root_atoms("GAMESCOPE_FPS_LIMIT").get("GAMESCOPE_FPS_LIMIT")
                 if cur == self.IDLE_FPS:                       # ніхто не міняв за паузу — повертаємо як було
                     set_root_atom("GAMESCOPE_FPS_LIMIT", getattr(self, "idle_prev", None) or 0)
-            except Exception as e:  # noqa: BLE001
-                decky.logger.warning(f"пауза: {e!r}")
+            self._run_io(job)
             decky.logger.info(f"гравець повернувся після {int(now - getattr(self, 'idle_t', now))} с — ліміт як був")
         return False
 
@@ -806,7 +726,7 @@ class Plugin:
             decky.logger.error(f"hlx crash cleanup: {e!r}")
 
     def _opti_selfcheck(self, now):
-        """Після виходу з гри: перевірити журнал OptiScaler і, якщо треба, змінити назву DLL."""
+        """Після виходу з гри: FSR 4 Lite і гра впала на старті — прибрати HLX з гри."""
         method = str(self.cur_info.get("opti_method") or "")
         crash = _load_json(os.path.join(CACHE_DIR, "last_crash.json"), None) or {}
         crashed = (str(crash.get("appid")) == str(self.appid)
@@ -818,16 +738,6 @@ class Plugin:
                 self._notify("AutoFPS: FSR 4 Lite вимкнено",
                              "Гра закрилась одразу після старту з HLX FSR 4 — повернув оригінальні файли гри")
             return
-        if not (self.cur_info.get("opti") or method == "direct"):
-            return
-        try:
-            res = O.analyze(self.appid, self.game_started, now - self.game_started, crashed,
-                            decky.logger.info)
-        except Exception as e:  # noqa: BLE001
-            decky.logger.error(f"OptiScaler self-check failed: {e}")
-            return
-        if res:
-            self._notify(f"AutoFPS: {res['title']}", res["message"])
 
     def _crash_check(self):
         """Гра впала (сигнал, systemd-coredump) — сказати; з обмежувачем OptiScaler — вимкнути його."""
@@ -848,7 +758,7 @@ class Plugin:
             if UE.crash_check(appid, started, log=decky.logger.info):
                 self._notify("AutoFPS: UE5 твік вимкнено для цієї гри",
                              "Гра впала з ним (звіт у Saved/Crashes). Наступний запуск — без твіку. "
-                             "Увімкнути знову: меню «Гра» → «UE5 твік»")
+                             "Увімкнути знову: «Ще» → «Графіка ігор» → «Увімкнути для цієї гри»")
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"ue crash check: {e!r}")
 
@@ -885,7 +795,7 @@ class Plugin:
         self._notify("AutoFPS: гра закрилась одразу",
                      f"Гра працювала {crash.get('dur')} с (код {crash.get('rc')}). "
                      + (f"Наступний запуск — {nxt}. " if nxt else "")
-                     + "Збери діагностику й надішли Claude")
+                     + "Збери діагностику й додай у GitHub Issues")
 
     def _version_health(self):
         """Після гри: чи не з'явились нові проблеми після оновлення плагіна."""
@@ -916,16 +826,10 @@ class Plugin:
             parts.append("Безпечний режим: AutoFPS нічого не змінює (гра падала на старті)")
         elif cur.get("ext_fg"):
             parts.append(f"Генерація кадрів MAKO ×{max(1, self.sfg)}")
-        if cur.get("opti_method") == "bridge":
-            parts.append("FSR 4 через міст (інтерфейс чіткий): у налаштуваннях гри має бути FSR 2")
-        elif cur.get("opti_method") == "direct":
-            g = O.load_game(self.appid)
-            parts.append("FSR 4 → " + (g.get("upscaler_label") or "один файл") +
-                         ": у налаштуваннях гри вибери FSR"
-                         + ("" if g.get("direct_confirmed") else " — у кутку має з'явитися напис AMD «FSR 4»"))
-        elif cur.get("opti"):
-            parts.append("DLSS → " + (O.load_game(self.appid).get("upscaler_label") or "FSR") +
-                         " (OptiScaler): у налаштуваннях гри вибери DLSS")
+        if cur.get("opti_method") == "hlx-direct":
+            parts.append("FSR 4 Lite замість FSR 3.1 гри: у налаштуваннях гри вибери AMD FSR")
+        elif cur.get("opti_method") == "hlx-scaler":
+            parts.append("FSR 4 Lite через OptiScaler: у налаштуваннях гри вибери DLSS (або FSR)")
         if cur.get("mangohud") == 0 and mode != "safe":
             parts.append("MangoHud недоступний — FPS не вимірюється")
         return parts
@@ -1056,13 +960,28 @@ class Plugin:
             return                                  # pending: MAKO ще перечитує профіль
         self._mako_cap_fail(hard, st)
 
-    def _ue5_crashed(self):
+    def _ue5_crashed(self, appid=None):
         """UE5 твік вимкнено для гри з меню, бо вона з ним падала."""
         try:
             import ue_tweaks as UE
-            return bool((_load_json(UE.STATE_FILE, {}).get(str(self._profile_app() or "")) or {}).get("crashed"))
+            a = str(self._profile_app(appid) or "")
+            return bool(a and (_load_json(UE.STATE_FILE, {}).get(a) or {}).get("crashed"))
         except Exception:  # noqa: BLE001
             return False
+
+    async def ue5_enable_game(self, appid):
+        """«Увімкнути для цієї гри»: зняти позначку «падала з UE5 твіком» лише для цієї гри."""
+        try:
+            import ue_tweaks as UE
+            st = _load_json(UE.STATE_FILE, {})
+            e = st.get(str(appid))
+            if isinstance(e, dict) and e.pop("crashed", None):
+                e.pop("crash_dir", None)
+                _save_json(UE.STATE_FILE, st)
+                decky.logger.info(f"UE5 твік знову дозволено для {appid}")
+            return {"ok": True}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
 
     def _mako_active(self):
         """У цій грі працює MAKO: VRR, частоту екрана й подачу кадрів веде він, не AutoFPS."""
@@ -1088,7 +1007,10 @@ class Plugin:
     def _on_loop(self, fn):
         loop = getattr(self, "loop", None)
         if getattr(self, "io", None) is not None and loop:
-            loop.call_soon_threadsafe(fn)
+            try:
+                loop.call_soon_threadsafe(fn)
+            except RuntimeError:                # цикл подій уже закрито (вивантаження) — відповідь не потрібна
+                pass
         else:
             fn()
 
@@ -1097,15 +1019,19 @@ class Plugin:
         self.applied_limit = None
 
     def _write_display(self, limit, refresh, vrr):
-        if getattr(self, "disp_orig", None) is None:
-            # як було до нас — щоб після гри повернути саме це (і лише якщо ніхто не змінив)
-            self.disp_orig = get_root_atoms("GAMESCOPE_FPS_LIMIT", "GAMESCOPE_VRR_ENABLED") or {}
-            self._remember_orig("display", self.disp_orig)
+        first = getattr(self, "disp_orig", None) is None
+        if first:
+            self.disp_orig = {}                 # «писали»; сам знімок — першою задачею в потоці io
         self.applied_limit = int(limit)
         self.applied_vrr = (1 if vrr else 0) if vrr is not None and self.device.get("vrr") else None
         dev = dict(self.device)
 
         def job():
+            if first:
+                # як було до нас — щоб після гри повернути саме це (і лише якщо ніхто не змінив)
+                snap = get_root_atoms("GAMESCOPE_FPS_LIMIT", "GAMESCOPE_VRR_ENABLED") or {}
+                self._disp_snap = snap
+                self._remember_orig("display", snap)
             if apply_display(dev, limit, refresh, vrr=vrr) is False:
                 self._on_loop(self._display_failed)
         self._run_io(job)
@@ -1144,27 +1070,48 @@ class Plugin:
             return
         if key == getattr(self, "applied_key", None) and now - getattr(self, "applied_t", 0) < 300:
             want = getattr(self, "applied_limit", None)
-            cur = get_root_atoms("GAMESCOPE_FPS_LIMIT").get("GAMESCOPE_FPS_LIMIT") if want is not None else None
-            if want is None or cur is None or cur == want:
-                self.last_apply = now
-                return                      # те саме вже стоїть — нічого не пишемо
-            seen, self.limit_seen = getattr(self, "limit_seen", None), cur
-            # події кнопок Steam ще жодного разу не приходили — запасний спосіб: те саме значення
-            # двічі поспіль (Steam сам переписує ліміт рідко й одразу)
-            by_key = now - getattr(self, "qam_t", 0) < 90
-            fallback = not getattr(self, "keys_ok", False) and seen == cur
-            late = self.phase in ("locked", "manual") and now - getattr(self, "game_started", now) > 30 \
-                and not self._just_resumed(now)
-            if late and not by_key and not getattr(self, "keys_ok", False) and seen != cur:
-                self.last_apply = now
-                return                          # перевіримо ще раз: те саме значення — це гравець
-            if late and (by_key or fallback):
-                # гравець щойно відкривав меню Steam — це його ліміт, не перебиваємо до кінця гри
-                self.limit_user, self.last_apply = cur, now
-                self.message = f"Ліміт {cur or 'вимкнено'} — твій зі швидкого меню Steam; AutoFPS його не чіпає"
-                decky.logger.info(f"ліміт {cur} поставив гравець (меню Steam відкривали) — не перебиваю")
+            self.last_apply = now
+            if want is None or getattr(self, "_limit_check_pending", False):
                 return
-            decky.logger.info(f"ліміт gamescope змінено ззовні ({cur} замість {want}) — відновлюю")
+            self._limit_check_pending = True
+
+            def job():
+                cur = get_root_atoms("GAMESCOPE_FPS_LIMIT").get("GAMESCOPE_FPS_LIMIT")   # xprop — у потоці io
+                self._on_loop(lambda: self._limit_checked(cur, want, key))
+            self._run_io(job)
+            return
+        self._apply_write(key, out, now)
+
+    def _limit_checked(self, cur, want, key):
+        """Відповідь xprop про поточний ліміт gamescope: стоїть наше — нічого; змінив гравець у
+        швидкому меню Steam — його вибір; змінив хтось інший — повертаємо своє."""
+        self._limit_check_pending = False
+        now = time.time()
+        if key != getattr(self, "applied_key", None) or want != getattr(self, "applied_limit", None) \
+                or getattr(self, "limit_user", None) is not None:
+            return                          # за цей час усе змінилось — відповідь застаріла
+        if cur is None or cur == want:
+            return                          # те саме вже стоїть — нічого не пишемо
+        seen, self.limit_seen = getattr(self, "limit_seen", None), cur
+        # події кнопок Steam ще жодного разу не приходили — запасний спосіб: те саме значення
+        # двічі поспіль (Steam сам переписує ліміт рідко й одразу)
+        by_key = now - getattr(self, "qam_t", 0) < 90
+        fallback = not getattr(self, "keys_ok", False) and seen == cur
+        late = self.phase in ("locked", "manual") and now - getattr(self, "game_started", now) > 30 \
+            and not self._just_resumed(now)
+        if late and not by_key and not getattr(self, "keys_ok", False) and seen != cur:
+            self.last_apply = now
+            return                          # перевіримо ще раз: те саме значення — це гравець
+        if late and (by_key or fallback):
+            # гравець щойно відкривав меню Steam — це його ліміт, не перебиваємо до кінця гри
+            self.limit_user, self.last_apply = cur, now
+            self.message = f"Ліміт {cur or 'вимкнено'} — твій зі швидкого меню Steam; AutoFPS його не чіпає"
+            decky.logger.info(f"ліміт {cur} поставив гравець (меню Steam відкривали) — не перебиваю")
+            return
+        decky.logger.info(f"ліміт gamescope змінено ззовні ({cur} замість {want}) — відновлюю")
+        self._apply_write(key, self._out_fps(), now)
+
+    def _apply_write(self, key, out, now):
         self.applied_key, self.applied_t = key, now
         write_mango_limit(self._mango_cap_value())         # посеред гри MangoHud не чіпаємо (None)
         if self._vrr():
@@ -1181,6 +1128,17 @@ class Plugin:
 
     def _cleanup_leftovers(self):
         try:
+            if LEG.enabled_games():
+                done, left = LEG.migrate(decky.logger.info, running=self.appid or (self._detect_game() or {}).get("appid"))
+                if done:
+                    self._notify("AutoFPS: старий OptiScaler прибрано",
+                                 f"FSR 4 / OptiScaler попередніх версій AutoFPS прибрано з {len(done)} ігор, оригінальні "
+                                 "файли повернуто. FSR 4 Lite вмикається у вкладці FSR 4")
+                if left:
+                    decky.logger.info(f"старий OptiScaler: відкат відкладено для {left}")
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"старий OptiScaler: {e!r}")
+        try:
             gone = H.cleanup_leftovers(decky.logger.info,
                                        game_running=self.appid is not None or self._detect_game() is not None)
             if gone:
@@ -1191,10 +1149,6 @@ class Plugin:
 
     def _write_flags(self):
         """Прапорці для обгортки запуску (bash не читає JSON): ~/.config/autofps/no_deck_mode."""
-        try:                                   # 0.75.1: «менша затримка» прибрано — і її прапорець
-            os.remove(os.path.join(CFG_DIR, "fg_low_latency"))
-        except OSError:
-            pass
         for name in ("no_deck_mode",):
             path = os.path.join(CFG_DIR, name)
             try:
@@ -1220,31 +1174,14 @@ class Plugin:
             pass
 
     def _start_notes(self, now):
-        """Що обгортка зробила перед стартом: оновлення гри, профіль з бази."""
+        """Що обгортка зробила перед стартом: оновлення гри."""
         notes = []
         upd = _load_json(os.path.join(CACHE_DIR, "game_updated.json"), None)
         if upd and str(upd.get("appid")) == str(self.appid) and int(upd.get("t", 0)) >= self.game_started - 300:
             self.game_update = upd
             notes.append("Гру оновлено — FSR 4 і твіки перевірено/відновлено"
                          + (", графіку перевірю на цьому запуску" if upd.get("retune") else ""))
-        com = _load_json(os.path.join(CACHE_DIR, "community_applied.json"), None)
-        if com and str(com.get("appid")) == str(self.appid) and int(com.get("t", 0)) >= self.game_started - 300:
-            notes.append("Застосовано готовий профіль з бази AutoFPS" +
-                         (f": {com['summary']}" if com.get("summary") else ""))
         return notes
-
-    async def share_profile(self, appid=None):
-        """Профіль гри для бази: зберігає локально і повертає посилання на GitHub."""
-        import profiles_db as PDB
-        appid = str(appid or self.appid or getattr(self, "last_appid", "") or "")
-        if not appid:
-            return {"ok": False, "error": "Немає гри"}
-        prof = PDB.export(appid, self.device)
-        if not prof:
-            return {"ok": False, "error": "Гра ще не підібрана — зіграй кілька разів"}
-        os.makedirs(os.path.join(CFG_DIR, "shared"), exist_ok=True)
-        _save_json(os.path.join(CFG_DIR, "shared", f"{appid}.json"), prof)
-        return {"ok": True, "url": PDB.share_url(prof), "profile": prof}
 
     # ---------------- живлення: профілі батарея/зарядка, автопідбір TDP
 
@@ -1336,14 +1273,17 @@ class Plugin:
         # «лише від батареї»: на зарядці профіль не чіпаємо (вибір гравця / Steam)
         return "off" if self.ac else "auto"
 
-    # ---------------- статистика сесії, LAVD, справжні вати
+    # ---------------- статистика сесії, справжні вати
 
     def _sess_record(self, ws):
-        w, _wh, dis = P.battery_power()
+        # на зарядці power_now батареї — не споживання системи (зарядка / недобір від блока): ват не пишемо
+        w, dis = (None, False) if getattr(self, "ac", False) else P.battery_power()[::2]
         self.sess_win = (getattr(self, "sess_win", []) + [(ws["avg"], ws["p5"], w if dis else None)])[-720:]
 
     def _tdp_watts_record(self):
         """Скільки реально споживає система (з батареї) на цій сходинці — для вибору найдешевшої."""
+        if getattr(self, "ac", False):
+            return                              # на зарядці батарея не показує споживання системи
         w, _wh, dis = P.battery_power()
         if not dis or w is None or self.tdp_cur is None or not self.tdp_key or \
                 time.time() - self.tdp_last < 15:
@@ -1414,10 +1354,13 @@ class Plugin:
             te = {}
         advisor_has_it = getattr(self, "sess", None) is not None and not int(te.get("mem_drop") or 0) \
             and str(te.get("engine") or "").startswith(("unreal", "swarm"))
-        if not hungry and not drop and spk_mem >= 5 and spk_mem >= spk * 0.3 and not advisor_has_it:
+        if not hungry and not drop and spk_mem >= 5 and spk_mem >= spk * 0.3 and not advisor_has_it \
+                and self._mem_toast_due(self.appid):
+            ours = str(te.get("engine") or "").startswith(("unreal", "swarm")) and self.settings.get("autotune", True)
             self._notify("AutoFPS: ривки через нестачу пам'яті",
-                         f"{spk_mem} з {spk} ривків збіглися з підкачкою. Знизь у грі текстури на рівень — "
-                         "так вони зникнуть (якщо повториться, AutoFPS зробить це сам)")
+                         f"{spk_mem} з {spk} ривків збіглися з підкачкою. " +
+                         ("Знизь у грі текстури на рівень — так вони зникнуть (якщо повториться, AutoFPS зробить це сам)"
+                          if ours else "Текстури вже мінімальні — причина в обсязі RAM, не в налаштуваннях"))
         decky.logger.info(f"пам'ять: підкачка +{grew:.1f} ГБ (пік {r.swap_peak:.1f}, медіана {med:.1f}), простій {stall:.1f} с, "
                           f"ривки {spk} (через пам'ять {spk_mem})"
                           f" — mem_drop={drop.get('n', '-')}")
@@ -1425,6 +1368,22 @@ class Plugin:
             self._notify("AutoFPS: гра вичерпала пам'ять",
                          f"Підкачка доходила до {r.swap_peak:.1f} ГБ (зазвичай {med:.1f} ГБ), {spk_mem} ривків через це — "
                          "з наступного запуску текстури на рівень нижче")
+
+    MEM_TOAST_GAP_S = 7 * 86400
+
+    def _mem_toast_due(self, appid):
+        """Тост «ривки через пам'ять» — не частіше разу на 7 днів на гру (advice_state.json)."""
+        try:
+            st = _load_json(self.ADVICE_FILE, {})
+            gst = st.setdefault("games", {}).setdefault(str(appid), {}).setdefault("st", {})
+            now = time.time()
+            if now - float(gst.get("_mem_toast_t", 0) or 0) < self.MEM_TOAST_GAP_S:
+                return False
+            gst["_mem_toast_t"] = now
+            _save_json(self.ADVICE_FILE, st)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     UI_MEM_WARN_MB = 3000     # інтерфейс Steam сумарно більший — попередити
     UI_MAIN_GROW_MB = 2048    # або один процес понад 2 ГБ і росте >100 МБ/хв
@@ -1452,47 +1411,28 @@ class Plugin:
                 continue
         return sorted(out, key=lambda x: -(x[2] + x[3]))
 
-    @staticmethod
-    def _meminfo():
-        d = {}
-        try:
-            with open("/proc/meminfo") as f:
-                for ln in f:
-                    k, v = ln.split(":", 1)
-                    d[k] = int(v.split()[0]) // 1024
-        except (OSError, ValueError):
-            pass
-        return d
-
-    def _steamui_mb(self):
-        procs = self._steamui_procs()
-        return sum(r + s for _p, _t, r, s in procs)
+    UI_CHECK_S = 300          # інтерфейс Steam перевіряємо раз на 5 хв (обхід /proc — у потоці io)
 
     def _steamui_watch(self, now):
-        """Журнал пам'яті інтерфейсу Steam (усі процеси, з підкачкою): перші 15 хв після гри — раз
-        на 10 с (тоді він і роздувався), інакше раз на хвилину. Попередження й знімок для розбору."""
-        after_game = now - getattr(self, "game_end_t", 0) < 900
-        if now - getattr(self, "ui_mem_t", 0) < (10 if after_game else 60):
+        """Порогове попередження про роздутий інтерфейс Steam (усі процеси, з підкачкою): раз на 5 хв,
+        у потоці io. У файл — лише знімок інциденту (steamui_incident-*.txt), постійного журналу немає."""
+        if now - getattr(self, "ui_mem_t", 0) < self.UI_CHECK_S or getattr(self, "_ui_pending", False):
             return
         self.ui_mem_t = now
+        self._ui_pending = True
+
+        def job():
+            try:
+                self._steamui_check(now)
+            finally:
+                self._ui_pending = False
+        self._run_io(job)
+
+    def _steamui_check(self, now):
         procs = self._steamui_procs()
         if not procs:
             return
         total = sum(r + s for _p, _t, r, s in procs)
-        mi = self._meminfo()
-        top = " ".join(f"{t}:{p}={r}+{s}" for p, t, r, s in procs[:3])
-        path = os.path.join(CACHE_DIR, "steamui_mem.log")
-        try:
-            if os.path.exists(path) and os.path.getsize(path) > 300000:
-                with open(path, encoding="utf-8") as f:
-                    tail = f.readlines()[-800:]
-                with open(path, "w", encoding="utf-8") as f:
-                    f.writelines(tail)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(f"{time.strftime('%F %T')} всього={total}МБ [{top}] вільно={mi.get('MemAvailable', '?')}МБ "
-                        f"swap_вільно={mi.get('SwapFree', '?')}МБ гра={self.appid or '-'}\n")
-        except OSError:
-            pass
         biggest = procs[0][2] + procs[0][3]
         prev = getattr(self, "ui_big_prev", None)
         rate = (biggest - prev[1]) / ((now - prev[0]) / 60) if prev and now - prev[0] >= 60 else 0
@@ -1515,7 +1455,16 @@ class Plugin:
         """Знімок для розбору: smaps_rollup найбільшого процесу і хвіст журналу Steam UI."""
         try:
             pid = procs[0][0]
-            parts = [f"{time.strftime('%F %T')} гра={self.appid or '-'} процеси={procs[:5]}"]
+            mi = {}
+            try:
+                with open("/proc/meminfo") as f:
+                    for ln in f:
+                        k, v = ln.split(":", 1)
+                        mi[k] = int(v.split()[0]) // 1024
+            except (OSError, ValueError):
+                pass
+            parts = [f"{time.strftime('%F %T')} гра={self.appid or '-'} процеси={procs[:5]} "
+                     f"вільно={mi.get('MemAvailable', '?')}МБ swap_вільно={mi.get('SwapFree', '?')}МБ"]
             for name in ("smaps_rollup",):
                 try:
                     with open(f"/proc/{pid}/{name}") as f:
@@ -1544,27 +1493,6 @@ class Plugin:
         wc = ws.get(self.pw.key(self.tdp_cur)) if self.tdp_cur is not None else None
         wn = ws.get(self.pw.key(nxt)) if nxt >= 0 else None
         return bool(wc and wn and wn >= wc - 0.5)
-
-    def _sched_begin(self, mode="full"):
-        """Експеримент LAVD: по черзі сесії з LAVD і без, потім — кращий для цієї гри."""
-        self.sched_variant = None
-        sch = getattr(self, "sched", None)
-        if not self.settings.get("lavd_ab") or not sch or not sch.available or mode == "safe":
-            return
-        ab = self.games.setdefault(str(self.appid), {}).setdefault("sched", {"lavd": [], "none": []})
-        want = ab.get("pick") or ("lavd" if len(ab["lavd"]) <= len(ab["none"]) else "none")
-        self.sched_variant = want
-
-        def job():
-            cur = sch.get()
-            if cur and cur != want:
-                self._remember_orig("sched", cur)        # на диск ДО зміни (страховка після падіння)
-                if sch.set(want):
-                    self._sched_io = (want, cur)
-                    decky.logger.info(f"планувальник CPU: {cur} → {want} (експеримент LAVD)")
-                else:
-                    self._forget_orig("sched")
-        self._run_io(job)
 
     def _boost_begin(self, mode="full"):
         """Турбо CPU A/B: лише у грі з упором у GPU (за підбором графіки), коли живленням не керуємо.
@@ -1650,77 +1578,6 @@ class Plugin:
             return "off"
         return "on"
 
-    def _sched_restore_job(self):
-        """У потоці io (після job початку — черга FIFO): повернути планувальник і лише тоді забути запис."""
-        sch = getattr(self, "sched", None)
-        st, self._sched_io = getattr(self, "_sched_io", None), None
-        if not st or not sch:
-            return
-        want, orig = st
-        try:
-            cur = sch.get()
-            if cur is None:
-                return                          # стан невідомий — запис лишаємо для старту плагіна
-            if cur != want or sch.set(orig):
-                self._forget_orig("sched")
-        except Exception as e:  # noqa: BLE001
-            decky.logger.warning(f"повернення планувальника: {e!r}")
-
-    def _sched_end(self, crashed=False):
-        """Після гри: повернути планувальник; оцінка сесії; рішення після 2+2 сесій за однакових умов."""
-        var = getattr(self, "sched_variant", None)
-        if var:
-            self._run_io(self._sched_restore_job)
-        self.sched_variant = None
-        if not var:
-            return
-        ab = self.games.setdefault(str(self.appid), {}).setdefault("sched", {"lavd": [], "none": []})
-        if crashed and var == "lavd" and not ab.get("pick"):
-            ab["pick"] = "none"                     # гра впала на старті з LAVD — більше не пробуємо
-            _save_json(GAMES_FILE, self.games)
-            return
-        win = getattr(self, "sess_win", [])
-        if len(win) < 30:                           # < 5 хв гри — не оцінка
-            return
-        ws = [w for _a, _p, w in win if w]
-        score = {"avg": round(sum(a for a, _p, _w in win) / len(win), 1),
-                 "p5": round(sum(p for _a, p, _w in win) / len(win), 1),
-                 "w": round(sum(ws) / len(ws), 2) if ws else None, "t": int(time.time()),
-                 "cond": f"{'ac' if self.ac else 'bat'}:{self._out_fps()}:{max(1, self.mult)}"}
-        ab[var] = (ab.get(var, []) + [score])[-4:]
-        if not ab.get("pick"):
-            pick = self._sched_decide(ab)
-            if pick:
-                ab["pick"] = pick
-                self._notify("AutoFPS: планувальник CPU",
-                             ("LAVD кращий для цієї гри — лишаю його" if pick == "lavd" else
-                              "LAVD не дав виграшу в цій грі — лишаю звичайний планувальник"))
-        _save_json(GAMES_FILE, self.games)
-
-    @staticmethod
-    def _sched_decide(ab):
-        a, b = ab.get("lavd", []), ab.get("none", [])
-        # порівнюємо лише сесії за однакових умов (живлення, ліміт, множник FG)
-        conds = {x.get("cond") for x in a} & {x.get("cond") for x in b}
-        best = max(conds, key=lambda c: min(sum(1 for x in a if x.get("cond") == c),
-                                            sum(1 for x in b if x.get("cond") == c)), default=None)
-        a = [x for x in a if x.get("cond") == best]
-        b = [x for x in b if x.get("cond") == best]
-        if len(a) < 2 or len(b) < 2:
-            return None
-
-        def m(xs, k):
-            v = [x[k] for x in xs if x.get(k) is not None]
-            return sum(v) / len(v) if v else None
-        if m(a, "p5") > m(b, "p5") * 1.03:
-            return "lavd"                        # рівніші просідання
-        if m(b, "p5") > m(a, "p5") * 1.03:
-            return "none"
-        wa, wb = m(a, "w"), m(b, "w")
-        if wa and wb and wa < wb * 0.95:
-            return "lavd"                        # той самий FPS, менше ват
-        return "none"
-
     def _tdp_label(self):
         return self.pw.label(self.tdp_cur)
 
@@ -1757,51 +1614,101 @@ class Plugin:
                 self.gc.restore(d["gpu"])
             if d.get("boost") and self.pw.available:
                 self.pw.tdp._run("set-cpu-boost-state", d["boost"])   # плагін упав посеред A/B турбо
-            sch = getattr(self, "sched", None)
-            if d.get("sched") and sch and sch.available and sch.get() != d["sched"]:
-                sch.set(d["sched"])           # плагін упав посеред гри з LAVD — повертаємо як було
+            if d.get("sched") and self.pw.tdp.cli:
+                # плагін упав посеред гри з LAVD (експеримент до 0.87) — повертаємо як було
+                self.pw.tdp._run("set-cpu-scheduler", d["sched"])
             decky.logger.info(f"після перезапуску плагіна повернуто: {d}")
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"відновлення після перезапуску: {e}")
         _save_json(self.RESTORE_FILE, {"display": disp} if disp is not None else {})
 
+    # Живлення (steamosctl) — лише в потоці self.io, по черзі (FIFO): «як було» знімається першою
+    # задачею сесії і живе в потоці io (self._tdp_snap); цикл подій бачить лише свої наміри
+    # (tdp_cur / tdp_state). Повільний steamos-manager після сну не «підвішує» меню Decky.
+
     def _tdp_set(self, i, why=""):
-        if self.tdp_orig is None:
-            snap = self.pw.snapshot() or {}
-            if self.pw.kind == "profiles" and not snap.get("profile"):
-                snap = self.pw.snapshot() or {}
-            if self.pw.kind == "profiles" and not snap.get("profile"):
-                self.tdp_state = "off"
-                decky.logger.warning("живлення: поточний профіль не прочитано — не керую (щоб повернути як було)")
-                return
-            o = _load_json(self.RESTORE_FILE, {}).get("boost")
-            if o and isinstance(snap, dict) and "boost" in snap:
-                snap["boost"] = o                # A/B турбо вже змінив його — «як було» = до A/B
-            self.tdp_orig = snap
-            self._remember_orig("power", self.tdp_orig)
         i = max(0, min(len(self.pw.levels) - 1, int(i)))
-        if i != self.tdp_cur and self.pw.apply(i):
-            decky.logger.info(f"живлення → {self.pw.label(i)} {why}")
-        self.tdp_cur = i
-        self.tdp_last = time.time()
+        first = self.tdp_orig is None
+        if not first and i == self.tdp_cur:
+            self.tdp_last = time.time()
+            return
+        if first:
+            self.tdp_orig = {}                      # «керуємо»; сам знімок — у потоці io
+            self._tdp_gen = getattr(self, "_tdp_gen", 0) + 1
+        gen, pw = getattr(self, "_tdp_gen", 0), self.pw
+        self.tdp_cur, self.tdp_last = i, time.time()
+
+        def give_up(why_log, power_user=False):
+            (decky.logger.info if power_user else decky.logger.warning)(why_log)
+
+            def back():
+                if getattr(self, "_tdp_gen", 0) != gen:
+                    return                          # уже інша сесія керування
+                self.tdp_state, self.tdp_orig, self.tdp_cur = "off", None, None
+                if power_user:
+                    self.power_user = True
+            self._on_loop(back)
+
+        def job():
+            if first:
+                self._tdp_snap = None
+                snap = pw.snapshot() or {}
+                if pw.kind == "profiles" and not snap.get("profile"):
+                    snap = pw.snapshot() or {}
+                if pw.kind == "profiles" and not snap.get("profile"):
+                    give_up("живлення: поточний профіль не прочитано — не керую (щоб повернути як було)")
+                    return
+                if snap.get("profile") == "custom":
+                    # гравець виставив власний TDP у швидкому меню Steam — не перебиваємо
+                    give_up("профіль custom (TDP гравця) — живленням не керую", power_user=True)
+                    return
+                o = _load_json(self.RESTORE_FILE, {}).get("boost")
+                if o and isinstance(snap, dict) and "boost" in snap:
+                    snap["boost"] = o                # A/B турбо вже змінив його — «як було» = до A/B
+                self._tdp_snap = snap
+                self._remember_orig("power", snap)   # на диск ДО зміни (страховка після падіння)
+            elif getattr(self, "_tdp_snap", None) is None:
+                return                              # знімка немає (не прочитано) — без відкату не міняємо
+            if pw.apply(i):
+                decky.logger.info(f"живлення → {pw.label(i)} {why}")
+        self._run_io(job)
 
     def _tdp_restore(self):
-        if getattr(self, "tdp_orig", None) is not None and self.pw.available:
+        orig = getattr(self, "tdp_orig", None)
+        if orig is not None and self.pw.available:
             lv = self.pw.levels[self.tdp_cur] if self.tdp_cur is not None and \
                 0 <= self.tdp_cur < len(self.pw.levels) else {}
-            ours = lv.get("profile")
-            try:
-                cur = self.pw.current_profile() if ours else None
-            except Exception:  # noqa: BLE001
-                cur = None
-            if ours and cur not in (None, ours):
-                # профіль уже змінив Steam (профіль гри / глобальний) чи гравець — не перебиваємо
-                decky.logger.info(f"живлення змінено ззовні ({cur}) — не повертаю {self.tdp_orig}")
-            else:
-                self.pw.restore(self.tdp_orig)
-                decky.logger.info(f"живлення повернуто: {self.tdp_orig}")
+            ours, pw = lv.get("profile"), self.pw
+
+            def job():
+                snap = getattr(self, "_tdp_snap", None) or orig or None
+                self._tdp_snap = None
+                if not snap:
+                    return                          # знімка не було — нічого й не міняли
+                try:
+                    cur = pw.current_profile() if ours else None
+                except Exception:  # noqa: BLE001
+                    cur = None
+                if ours and cur not in (None, ours):
+                    # профіль уже змінив Steam (профіль гри / глобальний) чи гравець — не перебиваємо
+                    decky.logger.info(f"живлення змінено ззовні ({cur}) — не повертаю {snap}")
+                else:
+                    pw.restore(snap)
+                    decky.logger.info(f"живлення повернуто: {snap}")
+                self._forget_orig("power")
+            self._run_io(job)
+        elif orig is not None:
+            self._tdp_drop()
         self.tdp_orig = None
-        self._forget_orig("power")
+
+    def _tdp_drop(self):
+        """Живлення змінив гравець — наш знімок «як було» більше не повертаємо."""
+        self.tdp_orig = None
+
+        def job():
+            self._tdp_snap = None
+            self._forget_orig("power")
+        self._run_io(job)
 
     def _tdp_current_index(self):
         """Сходинка, що стоїть зараз (профіль Lenovo + турбо) — коли живленням керував не AutoFPS."""
@@ -1845,17 +1752,7 @@ class Plugin:
         self.tdp_floor = -1
         self.tdp_ref = None
         self.tdp_good = 0
-        if want != "off" and self.tdp_state == "off" and self.tdp_orig is None:
-            try:
-                prof = self.pw.current_profile()
-            except Exception:  # noqa: BLE001
-                prof = None
-            if prof == "custom":
-                # гравець виставив власний TDP у швидкому меню Steam — не перебиваємо
-                self.power_user = True
-                self.tdp_state = "off"
-                decky.logger.info("профіль custom (TDP гравця) — живленням не керую")
-                return
+        # профіль custom (TDP гравця) перевіряє перша задача _tdp_set у потоці io (знімок)
         if want == "off":
             if self.tdp_state != "off":
                 self._tdp_restore()
@@ -1917,7 +1814,10 @@ class Plugin:
         return True
 
     def _fps_goal_text(self):
-        return f"VRR ~{self.tdp_ref:.0f} FPS" if self._vrr() and self.tdp_ref else f"{self._out_fps()} FPS"
+        """Що саме тримає гра: кадри гри, а не кадри на екрані (з MAKO ×2 на екрані вдвічі більше)."""
+        if self._vrr() and self.tdp_ref:
+            return f"VRR ~{self.tdp_ref:.0f} FPS"
+        return f"{self.base} FPS гри" + (f" ({self._out_fps()} на екрані з ×{self.mult})" if self.mult > 1 else "")
 
     def _tdp_threshold(self):
         """Нижче цього p10 вважаємо, що живлення замало."""
@@ -1956,12 +1856,23 @@ class Plugin:
                 self.tdp_state == "off" and self.pw.available and not getattr(self, "power_user", False) \
                 and getattr(self, "appid", None):
             # живленням не керуємо (VRR / зарядка), але гаряче — беремо крок униз, після гри повернемо
-            idx = self._tdp_current_index()
             self.hot_since = now                 # наступна спроба — не раніше ніж за 30 с
-            if idx:
-                self._tdp_set(idx - 1, f"(перегрів {t} °C)")
-                self.tdp_state, self.thermal_owned = "settled", True
-                self._hot_notify(t)
+            if not getattr(self, "_thermal_pending", False):
+                self._thermal_pending = True
+                appid = self.appid
+
+                def job():
+                    idx = self._tdp_current_index()          # pw.snapshot (steamosctl) — у потоці io
+
+                    def back():
+                        self._thermal_pending = False
+                        if idx and self.tdp_state == "off" and self.appid == appid \
+                                and not getattr(self, "power_user", False):
+                            self._tdp_set(idx - 1, f"(перегрів {t} °C)")
+                            self.tdp_state, self.thermal_owned = "settled", True
+                            self._hot_notify(t)
+                    self._on_loop(back)
+                self._run_io(job)
         elif self.hot and t >= 90 and self.hot_since and now - self.hot_since >= 30 and \
                 self.tdp_state in ("descending", "settled") and self.tdp_cur:
             self._tdp_set(self.tdp_cur - 1, f"(перегрів {t} °C)")
@@ -1973,6 +1884,18 @@ class Plugin:
             self.thermal_owned = False
             self._tdp_restore()
             self.tdp_cur, self.tdp_state = None, "off"
+
+    def _power_user_took(self, cur_prof, gen):
+        """Профіль змінив гравець (швидке меню Steam) — його вибір, не перебиваємо до кінця гри."""
+        if getattr(self, "_tdp_gen", 0) != gen or self.tdp_state == "off":
+            return
+        self.tdp_state = "off"
+        self.power_user = True
+        self._tdp_drop()
+        if self.gpu_cur is not None:
+            self._gpu_set(None, "(профіль живлення змінено вручну)")
+        self.gpu_state = "off"
+        decky.logger.info(f"профіль змінено вручну ({cur_prof}) — не керую живленням до кінця гри")
 
     def _hot_notify(self, t):
         if not getattr(self, "hot_warned", False):
@@ -1988,18 +1911,16 @@ class Plugin:
             # Steam (або гравець у швидкому меню) міг змінити профіль — повертаємо наш рівень
             self.tdp_check_t = now
             lv = self.pw.levels[self.tdp_cur]
-            cur_prof = self.pw.current_profile() if "profile" in lv else None
-            if cur_prof not in (None, lv.get("profile")):
-                # профіль змінив гравець (швидке меню Steam) — його вибір, не перебиваємо
-                self.tdp_state = "off"
-                self.power_user = True
-                self.tdp_orig = None
-                self._forget_orig("power")
-                if self.gpu_cur is not None:
-                    self._gpu_set(None, "(профіль живлення змінено вручну)")
-                self.gpu_state = "off"
-                decky.logger.info(f"профіль змінено вручну ({cur_prof}) — не керую живленням до кінця гри")
-                return
+            if "profile" in lv:
+                want, gen, pw = lv["profile"], getattr(self, "_tdp_gen", 0), self.pw
+
+                def job():
+                    cur_prof = pw.current_profile()           # steamosctl — лише в потоці io
+                    if cur_prof not in (None, want):
+                        self._on_loop(lambda: self._power_user_took(cur_prof, gen))
+                self._run_io(job)
+                if self.tdp_state == "off":
+                    return                              # (без потоку io перевірка вже відпрацювала)
         if self.tdp_state == "max":
             return
         self.tdp_samples = [x for x in self.tdp_samples if now - x[0] <= 12]
@@ -2050,20 +1971,26 @@ class Plugin:
 
     def _power_retry(self, now):
         """steamos-manager після завантаження системи може відповісти не одразу — тоді плагін
-        лишався без керування живленням до перезапуску. Пробуємо ще раз (перші 10 хв)."""
+        лишався без керування живленням до перезапуску. Пробуємо ще раз (перші 10 хв) — у потоці io."""
         if (self.pw.available and self.gc.available) or now - self.started_t > 600 \
-                or now - getattr(self, "pw_retry_t", 0) < 30:
+                or now - getattr(self, "pw_retry_t", 0) < 30 or getattr(self, "_pw_retry_pending", False):
             return
         self.pw_retry_t = now
-        if not self.gc.available:
-            gc = P.GpuClock(self.pw.tdp, decky.logger.info)
-            if gc.available:
-                self.gc = gc
-                decky.logger.info(f"частота GPU (повторна спроба): {gc.min}–{gc.max} МГц")
-        if self.pw.available:
-            return
-        pw = P.PowerCtl(self.device, decky.logger.info)
-        if not pw.available:
+        self._pw_retry_pending = True
+        need_gc, need_pw, device = not self.gc.available, not self.pw.available, dict(self.device)
+
+        def job():
+            gc = P.GpuClock(self.pw.tdp, decky.logger.info) if need_gc else None
+            pw = P.PowerCtl(device, decky.logger.info) if need_pw else None
+            self._on_loop(lambda: self._power_retry_done(gc, pw))
+        self._run_io(job)
+
+    def _power_retry_done(self, gc, pw):
+        self._pw_retry_pending = False
+        if gc is not None and gc.available and not self.gc.available:
+            self.gc = gc
+            decky.logger.info(f"частота GPU (повторна спроба): {gc.min}–{gc.max} МГц")
+        if pw is None or not pw.available or self.pw.available:
             return
         self.pw = pw
         decky.logger.info(f"живлення (повторна спроба): {pw.kind} "
@@ -2073,11 +2000,22 @@ class Plugin:
 
     def _power_tick(self, now):
         self._power_retry(now)
-        if now - self.ac_checked < 5:
+        if now - self.ac_checked < 5 or getattr(self, "_ac_pending", False):
             return
         self.ac_checked = now
-        ac = P.on_ac()
-        if ac == self.ac:
+        self._ac_pending = True
+
+        def job():
+            try:
+                ac = P.on_ac()                      # sysfs (може «висіти» на EC) — у потоці io
+            except Exception:  # noqa: BLE001
+                ac = None
+            self._on_loop(lambda: self._ac_result(ac))
+        self._run_io(job)
+
+    def _ac_result(self, ac):
+        self._ac_pending = False
+        if ac is None or ac == self.ac:
             return
         self.ac = ac
         if self.appid is None:
@@ -2091,10 +2029,10 @@ class Plugin:
             self._tdp_begin()   # ручний рівень FPS перезастосується в _tick сам
 
     def _reset_measurements(self, note):
-        """Заміри FPS були хибні — скидаємо підбір графіки й живлення (крім профілів з бази)."""
+        """Заміри FPS були хибні — скидаємо підбір графіки й живлення."""
         tune = _load_json(TUNE_FILE, {})
         for e in tune.values():
-            if isinstance(e, dict) and not e.get("from_community"):
+            if isinstance(e, dict):
                 for k in ("last", "history", "failed", "ok", "converged", "ineffective",
                           "native_result", "lowres_done", "track", "unreachable"):
                     e.pop(k, None)
@@ -2106,10 +2044,6 @@ class Plugin:
         _save_json(GAMES_FILE, self.games)
         self.tdp_key = None
         decky.logger.info(f"заміри скинуто: {note}")
-
-    def _counts_generated(self):
-        """True — FPS з MangoHud треба ділити на множник (налаштування fps_counts_generated)."""
-        return self.sfg >= 2 and bool(self.settings["fps_counts_generated"])
 
     # ---------------- частота GPU: найнижча фіксована, з якою FPS і кадри рівні
     #
@@ -2152,31 +2086,51 @@ class Plugin:
         return f"{self._tdp_saved_key()}|{lvl}"
 
     def _gpu_set(self, mhz, why=""):
-        if self.gpu_orig is None:
-            self.gpu_orig = self.gc.snapshot()
-            self._remember_orig("gpu", self.gpu_orig)
-        if mhz is None:
-            self.gc.set_auto()
-            decky.logger.info(f"GPU → авто {why}")
-        elif mhz != self.gpu_cur and self.gc.set_clock(mhz):
-            decky.logger.info(f"GPU → {mhz} МГц {why}")
+        """Частота GPU (steamosctl) — у потоці io; «як було» знімає перша задача (self._gpu_snap)."""
+        first = self.gpu_orig is None
+        if first:
+            self.gpu_orig = {}
+        gc, prev = self.gc, self.gpu_cur
+
+        def job():
+            if first:
+                snap = gc.snapshot()
+                self._gpu_snap = snap
+                self._remember_orig("gpu", snap)
+            elif getattr(self, "_gpu_snap", None) is None:
+                return
+            if mhz is None:
+                gc.set_auto()
+                decky.logger.info(f"GPU → авто {why}")
+            elif mhz != prev and gc.set_clock(mhz):
+                decky.logger.info(f"GPU → {mhz} МГц {why}")
+        self._run_io(job)
         self.gpu_cur = mhz
         self.gpu_samples, self.gpu_t, self.gpu_bad = [], time.time(), 0
 
     def _gpu_restore(self):
-        if self.gpu_orig is not None and self.gc.available:
-            ours = getattr(self, "gpu_cur", None)
-            try:
-                mine = ours is None or (self.gc.level() == "manual" and self.gc.clock() == ours)
-            except Exception:  # noqa: BLE001
-                mine = True
-            if mine:
-                self.gc.restore(self.gpu_orig)
-                decky.logger.info(f"частоту GPU повернуто: {self.gpu_orig}")
-            else:
-                decky.logger.info("частоту GPU змінено ззовні — не повертаю")
+        orig = self.gpu_orig
+        if orig is not None and self.gc.available:
+            ours, gc = getattr(self, "gpu_cur", None), self.gc
+
+            def job():
+                snap = getattr(self, "_gpu_snap", None) or orig or None
+                self._gpu_snap = None
+                if snap:
+                    try:
+                        mine = ours is None or (gc.level() == "manual" and gc.clock() == ours)
+                    except Exception:  # noqa: BLE001
+                        mine = True
+                    if mine:
+                        gc.restore(snap)
+                        decky.logger.info(f"частоту GPU повернуто: {snap}")
+                    else:
+                        decky.logger.info("частоту GPU змінено ззовні — не повертаю")
+                self._forget_orig("gpu")
+            self._run_io(job)
+        elif orig is not None:
+            self._run_io(lambda: self._forget_orig("gpu"))
         self.gpu_orig = None
-        self._forget_orig("gpu")
         self.gpu_cur = None
         self.gpu_state = "off"
 
@@ -2392,7 +2346,7 @@ class Plugin:
                     "Engine.ini — так гра не зможе її перекрити")
         else:
             body = ("Гра відновила графіку з іншого місця, і я його не знайшов. "
-                    "Збери діагностику й надішли Claude")
+                    "Збери діагностику й додай у GitHub Issues")
         self._notify("AutoFPS: гра перезаписала графіку при запуску",
                      body + ". Замір графіки в цій сесії зупинено")
 
@@ -2477,7 +2431,7 @@ class Plugin:
         elif not found:
             self._notify("AutoFPS: гра перекриває графіку",
                          f"Гра застосувала не ту графіку ({self._ue_diff_text(diff)}), а звідки — не знайшов. "
-                         "Збери діагностику й надішли Claude")
+                         "Збери діагностику й додай у GitHub Issues")
 
     def _ue_diff_text(self, diff):
         names = {"ShadowQuality": "тіні", "PostProcessQuality": "постобробка", "EffectsQuality": "ефекти",
@@ -2870,14 +2824,7 @@ class Plugin:
     # ---------------- main loop
 
     async def _loop(self):
-        last_check = 0.0
         while True:
-            if time.time() - last_check > O.UPDATE_TTL and self.appid is None:
-                last_check = time.time()
-                try:
-                    await self._blocking(self._opti_check_bg, False)
-                except Exception as e:  # noqa: BLE001
-                    decky.logger.warning(f"OptiScaler check failed: {e}")
             # сон: різниця BOOTTIME − monotonic росте на тривалість сну (без root і DBus)
             try:
                 slept = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
@@ -2893,10 +2840,7 @@ class Plugin:
                 continue
             if getattr(self, "resume_reapply", False):
                 self.resume_reapply = False
-                try:
-                    await self._blocking(self._reapply_after_resume)
-                except Exception as e:  # noqa: BLE001
-                    decky.logger.warning(f"після сну: {e!r}")
+                self._run_io(self._reapply_after_resume)      # та сама черга, що й решта steamosctl
             t0 = time.monotonic()
             try:
                 self._tick()
@@ -2983,7 +2927,7 @@ class Plugin:
         if not self.cur_info.get("ext_fg") or now - getattr(self, "fg_watch_t", 0) < 3:
             return
         self.fg_watch_t = now
-        m = their_multiplier()
+        m = their_multiplier(self.ac)
         old = max(1, self.sfg)
         if max(1, m) == old:
             return
@@ -3048,11 +2992,23 @@ class Plugin:
             return cur
         return None
 
+    SLOW_STEP_S = 0.3      # крок tick довший — у журнал: цикл подій Decky не має «висіти»
+
+    def _timed(self, name, fn, *args):
+        t0 = time.monotonic()
+        try:
+            return fn(*args)
+        finally:
+            dt = time.monotonic() - t0
+            if dt > self.SLOW_STEP_S:
+                decky.logger.warning(f"повільно: {name} {dt:.2f} с")
+
     def _tick(self):
         now = time.time()
-        cur = self._detect_game()
+        T = self._timed
+        cur = T("гра запущена?", self._detect_game)
 
-        self._steamui_watch(now)
+        T("пам'ять Steam", self._steamui_watch, now)
         if not cur:
             self._report_rollback()         # журнал пише звіт уже після виходу з гри
             if self.appid is not None:
@@ -3068,10 +3024,6 @@ class Plugin:
                 self._crash_check()
                 self._advisor_end()
                 self._hlx_risk_check()
-                self.game_end_t = time.time()
-                crash = _load_json(os.path.join(CACHE_DIR, "last_crash.json"), None) or {}
-                self._sched_end(crashed=str(crash.get("appid")) == str(self.appid)
-                                and int(crash.get("t", 0)) >= int(self.game_started))
                 self._boost_end()
                 self._restore_display()
                 self._tdp_restore()
@@ -3080,15 +3032,15 @@ class Plugin:
                     self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))
                 self._reset_game_state()
                 self.reader.reset()
-            self._power_tick(now)
+            T("живлення", self._power_tick, now)
             return
-        self._power_tick(now)
+        T("живлення", self._power_tick, now)
         try:
-            self._mako_cap_check(now)
+            T("ліміт MAKO", self._mako_cap_check, now)
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"mako cap check: {e!r}")
         try:
-            self._advisor_tick(now)
+            T("радник", self._advisor_tick, now)
         except Exception:  # noqa: BLE001
             decky.logger.exception("радник: зразок")
 
@@ -3096,7 +3048,6 @@ class Plugin:
             if self.appid is not None:
                 # гра перезапустила себе / лаунчер змінив процес — повернути все від попередньої сесії
                 self._advisor_end()
-                self._sched_end()
                 self._boost_end()
                 self._restore_display()
                 self._tdp_restore()
@@ -3109,10 +3060,7 @@ class Plugin:
             self.phase, self.phase_t = "warmup", now
             self.last_appid = self.appid
             self.cur_info = cur
-            self.settings.overlay = C.game_profile(self.appid) or {}
-            if self.settings.overlay:
-                decky.logger.info(f"окремі налаштування гри: {self.settings.overlay}")
-            self.sfg = their_multiplier() if cur.get("ext_fg") else 0     # множник MAKO
+            self.sfg = their_multiplier(self.ac) if cur.get("ext_fg") else 0     # множник MAKO
             decky.logger.info(f"game start: {json.dumps(cur)}")
             self.psi0 = self._psi_full_s()
             _mango_lock[0] = self.game_started + MANGO_LIVE_S
@@ -3140,7 +3088,6 @@ class Plugin:
                 self._notify("AutoFPS: Battle.net уже працював",
                              "Battle.net запущено раніше без MAKO — генерація кадрів не потрапить у гру. "
                              "Закрий Battle.net повністю (меню Battle.net → Вихід) і запусти ярлик знову")
-            self._sched_begin(cur.get("mode", "full"))
             self._boost_begin(cur.get("mode", "full"))
             if self.sfg >= 2:
                 self.mult = self.sfg
@@ -3190,7 +3137,7 @@ class Plugin:
         if self.phase == "disabled":
             self.phase, self.phase_t = "warmup", now
         try:
-            if self._idle_tick(now):
+            if T("пауза", self._idle_tick, now):
                 return
         except Exception:  # noqa: BLE001
             decky.logger.exception("бездіяльність")
@@ -3239,12 +3186,10 @@ class Plugin:
             return
 
         idle_tail = now - getattr(self, "idle_back_t", 0) < 3
-        for fps, gpu in self.reader.read(self.game_started):
+        for fps, gpu in T("журнал MangoHud", self.reader.read, self.game_started):
             self.frames_ok += fps >= 15
             if idle_tail:
                 continue                       # кадри ще з паузи (30 FPS) — не в заміри
-            if self._counts_generated():
-                fps = fps / max(2, self.mult)  # MangoHud бачить і згенеровані кадри
             self.samples.append((now, fps, gpu))
             self.tdp_samples.append((now, fps))
             self.gpu_samples.append((now, fps))
@@ -3254,11 +3199,11 @@ class Plugin:
             self.gpu_hw.append((now, clk, cpu, load))
         self.reader.hw = []
         self._trim(now)
-        self._fg_watch(now)
-        self._cap_check(now)
-        self._tdp_tick(now)
-        self._gpu_tick(now)
-        self._menu_tick(now)
+        T("множник MAKO", self._fg_watch, now)
+        T("обмежувач", self._cap_check, now)
+        T("підбір живлення", self._tdp_tick, now)
+        T("частота GPU", self._gpu_tick, now)
+        T("меню гри", self._menu_tick, now)
         if self.appid and not getattr(self, "ue_checked", True) and now - self.game_started > 45:
             self.ue_checked = True
             try:
@@ -3267,7 +3212,7 @@ class Plugin:
                     self.loop.run_in_executor(None, self._ue_verify_safe, e, self.appid, self.game_started)
             except Exception as ex:  # noqa: BLE001
                 decky.logger.warning(f"перевірка Unreal: {ex}")
-        self._tm_tick(now)
+        T("замір графіки", self._tm_tick, now)
 
         # фіксований рівень вибрано вручну
         mode = self._mode()
@@ -3276,27 +3221,6 @@ class Plugin:
         if mode != "auto":
             vrr = mode == "vrr"
             base = self.device["max_hz"] if vrr else int(mode)
-            # Крок автопідбору графіки при фіксованому FPS: спершу ~20 с замір без обмеження
-            # (з обмеженням не видно запасу), потім — вибраний рівень. Без цього підбір стояв.
-            if False and self.tuning and not self.manual_measured:   # замінено фоновим заміром (_tm_tick)
-                if self.phase not in ("warmup", "probe"):
-                    self.phase, self.phase_t = "warmup", now
-                if self.phase == "warmup":
-                    self.samples = []
-                    self.message = "Розігрів перед заміром графіки…"
-                    if now - self.phase_t >= float(self.settings["warmup_s"]):
-                        self._start_probe(now)
-                    return
-                if now - self.phase_t < float(self.settings["probe_s"]):
-                    return
-                fps = [x[1] for x in self.samples]
-                self.manual_measured = True
-                if len(fps) >= 10:
-                    p10 = percentile(fps, 0.10)
-                    self._record_tune(p10)
-                    self._notify("AutoFPS: графіку заміряно",
-                                 f"Гра тримає щонайменше {p10:.0f} FPS на цих налаштуваннях. "
-                                 f"Наступного запуску підберу графіку; зараз — фіксовано {base} FPS")
             if self.phase != "manual" or getattr(self, "manual_key", None) != (mode, self.sfg):
                 self.manual_key = (mode, self.sfg)
                 self.base, self.mult = base, (self.sfg if self.sfg >= 2 else 1)
@@ -3383,7 +3307,7 @@ class Plugin:
             return
 
         if self.phase == "locked":
-            self._monitor_locked(now)
+            T("стеження за FPS", self._monitor_locked, now)
 
     def _gameplay_window(self, vals, gpu, now):
         """Чи 10-секундне вікно — справжня гра (а не завантаження / катсцена / меню)."""
@@ -3478,17 +3402,10 @@ class Plugin:
     async def get_status(self, appid=None):
         last = [s[1] for s in self.samples[-20:]]
         prof_app = self._profile_app(appid)
-        prof = C.game_profile(prof_app) if prof_app else None
-        if self.appid and prof_app == str(self.appid):
-            prof = self.settings.overlay or None
-        eff = self.settings.effective(prof or {})
+        eff = dict(self.settings)
         return {
             "device": self.device,
             "settings": eff,
-            "profile": {"appid": int(prof_app) if prof_app else None,
-                        "name": self._game_name(prof_app) if prof_app else "",
-                        "enabled": bool(prof), "running": bool(self.appid) and prof_app == str(self.appid),
-                        "keys": list(C.PER_GAME_KEYS)},
             "appid": self.appid,
             "phase": self.phase,
             "base": self.base,
@@ -3497,10 +3414,12 @@ class Plugin:
             "mango_cap": self._mango_cap_value() if self.appid else 0,
             "fps_now": round(sum(last) / len(last), 1) if last else None,
             "native_p10": round(self.native_p10, 1),
-            "message": self.message + (f" · {self.limit_note}" if getattr(self, "limit_note", "") else ""),
+            "message": self.message,
             "limit_live": getattr(self, "limit_live", None),
+            "limit_note": getattr(self, "limit_note", "") or "",
             "limit_via": ("mako" if self._use_mako_cap() else "mango" if self._mako_active() else "gamescope") if self.appid else None,
-            "ue5_crashed": self._ue5_crashed(),
+            "ue5_crashed": self._ue5_crashed(appid),
+            "ue5_crashed_appid": self._profile_app(appid) if self._ue5_crashed(appid) else None,
             "tune": self._tune_status(),
             "events": list(reversed(getattr(self, "events", []))),
             "launch_option": LAUNCH_OPTION,
@@ -3622,6 +3541,93 @@ class Plugin:
             e["note"] = "Оригінал буде повернуто при наступному запуску"
         return self._modify_tune(appid, fn)
 
+    def _revert_all_sync(self):
+        """«Повернути всі ігри як було (перед видаленням)»: прибрати з ігор усе, що AutoFPS у них
+        поклав (FSR 4 Lite, твіки Engine.ini / boot.config, пропуск заставок, «лише читання»),
+        а графіку — повернути з наступного запуску. ~/.config/autofps не видаляємо."""
+        import intro as IN
+        import ue_tweaks as UE
+        log = decky.logger.info
+        running = str(self.appid or (self._detect_game() or {}).get("appid") or "")
+        done, skipped, errors = [], [], []
+
+        def safe(what, fn):
+            try:
+                if fn() is not False:
+                    done.append(what)
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{what}: {e}")
+                decky.logger.warning(f"повернути все — {what}: {e!r}")
+
+        # FSR 4 Lite (HLX): оригінальні файли гри назад
+        for fn in sorted(glob.glob(os.path.join(os.path.dirname(H.game_file("0")), "*.json"))):
+            appid = os.path.splitext(os.path.basename(fn))[0]
+            g = _load_json(fn, {})
+            if not g.get("files"):
+                continue
+            if appid == running:
+                skipped.append(f"FSR 4 {g.get('name') or appid} (гра запущена)")
+                continue
+            self._preset_hlx_off(appid)
+            safe(f"FSR 4 {g.get('name') or appid}", lambda a=appid: H.remove(a, log) and None)
+        # твіки Unreal (UE5 + «чиста картинка») — блоки з Engine.ini, «лише читання» знято
+        st = _load_json(UE.STATE_FILE, {})
+        for appid, e in st.items():
+            path = (e or {}).get("path") if isinstance(e, dict) else None
+            if path and os.path.isfile(path):
+                def ue(p=path):
+                    a = UE.remove_from(p)
+                    b = UE.remove_from(p, UE.CLEAN_BEGIN, UE.CLEAN_END)
+                    C.unlock_files([p])
+                    return None if (a or b) else False
+                safe(f"UE5 твік {appid}", ue)
+            if isinstance(e, dict):
+                e.update(applied=False, locked=False, restore_pending=True)
+        if st:
+            _save_json(UE.STATE_FILE, st)
+        # твік Unity (boot.config)
+        ust = _load_json(UE.UNITY_STATE, {})
+        for appid, e in ust.items():
+            for path, saved in ((e or {}).get("files") or {}).items():
+                safe(f"Unity {appid}", lambda p=path, sv=saved: None if UE.unity_restore(p, sv) else False)
+            if isinstance(e, dict):
+                e.update(files={}, applied=False, restore_pending=True)
+        if ust:
+            _save_json(UE.UNITY_STATE, ust)
+        # пропуск заставок
+        for appid in list(_load_json(IN.STATE_FILE, {})):
+            if appid == running:
+                skipped.append(f"заставки {appid} (гра запущена)")
+                continue
+            safe(f"заставки {appid}", lambda a=appid: IN.remove(a, log))
+        # «лише читання» на файлах налаштувань + графіка гри — оригінал з наступного запуску
+        tune = _load_json(TUNE_FILE, {})
+        for k, e in tune.items():
+            if not isinstance(e, dict):
+                continue
+            if e.get("locked"):
+                C.unlock_files(e.pop("locked"))
+                done.append(f"запис дозволено {k.split(':')[0]}")
+            if e.get("applied_values") and not e.get("disabled"):
+                e["restore_pending"] = True
+                e["note"] = "Оригінал буде повернуто при наступному запуску"
+        _save_json(TUNE_FILE, tune)
+        # старий OptiScaler AutoFPS (до 0.87), якщо ще лишився
+        for appid in LEG.enabled_games():
+            if appid == running:
+                skipped.append(f"OptiScaler {appid} (гра запущена)")
+                continue
+            safe(f"OptiScaler {appid}", lambda a=appid: LEG.uninstall(a, log) and None)
+        decky.logger.info(f"повернути все: {len(done)} змін, пропущено {skipped}, помилки {errors}")
+        return {"ok": not errors, "done": len(done), "skipped": skipped, "errors": errors[:5]}
+
+    async def revert_all(self):
+        try:
+            return await self._blocking(self._revert_all_sync)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.exception("повернути все")
+            return {"ok": False, "done": 0, "skipped": [], "errors": [str(e)]}
+
     async def qam_seen(self, key=None):
         """Фронтенд: гравець натиснув кнопку Steam / «…» (меню Steam) — наступна зміна ліміту FPS
         протягом ~1,5 хв вважається його вибором."""
@@ -3703,51 +3709,8 @@ class Plugin:
         a = self.appid or (str(appid) if appid else None) or self._last_app()
         return str(a) if a and str(a) != "0" else None
 
-    def _game_settings_changed(self, appid):
-        if self.appid and str(self.appid) == str(appid):
-            before = dict(self.settings.overlay)
-            self.settings.overlay = C.game_profile(appid) or {}
-            for k in C.PER_GAME_KEYS:
-                if before.get(k, dict.get(self.settings, k)) != self.settings.get(k):
-                    self._after_setting(k, self.settings.get(k))
-
-    async def set_game_profile(self, appid, enabled):
-        """Увімкнути/вимкнути окремі налаштування гри. Увімкнення бере поточні загальні значення."""
-        if not appid or str(appid) == "0":
-            return False
-        a = str(appid)
-        gs = _load_json(C.GAME_SETTINGS_FILE, {})
-        e = gs.get(a) if isinstance(gs.get(a), dict) else {}
-        if enabled and not any(k in e for k in C.PER_GAME_KEYS):
-            e.update({k: dict.get(self.settings, k) for k in C.PER_GAME_KEYS})
-        e["enabled"] = bool(enabled)
-        gs[a] = e
-        _save_json(C.GAME_SETTINGS_FILE, gs)
-        self._game_settings_changed(a)
-        return True
-
-    async def set_game_setting(self, appid, key, value):
-        if key not in C.PER_GAME_KEYS or not appid or str(appid) == "0":
-            return False
-        a = str(appid)
-        gs = _load_json(C.GAME_SETTINGS_FILE, {})
-        e = gs.setdefault(a, {"enabled": True})
-        e[key] = value
-        _save_json(C.GAME_SETTINGS_FILE, gs)
-        self._game_settings_changed(a)
-        return True
-
     def _after_setting(self, key, value):
-        if key == "ue5_tweak" and value:
-            # гравець свідомо вмикає твік знову — знімаємо позначку «гра падала з ним»
-            try:
-                import ue_tweaks as UE
-                st = _load_json(UE.STATE_FILE, {})
-                e = st.get(str(self._profile_app() or ""))
-                if isinstance(e, dict) and e.pop("crashed", None):
-                    _save_json(UE.STATE_FILE, st)
-            except Exception as e:  # noqa: BLE001
-                decky.logger.warning(f"ue5_tweak reset: {e!r}")
+        # ue5_tweak — загальний; позначку «гра падала з твіком» знімає лише ue5_enable_game для своєї гри
         if key == "no_deck_mode":
             self._write_flags()
         if key == "stable_mode":
@@ -3768,14 +3731,6 @@ class Plugin:
             elif self.cur_info.get("ext_fg"):
                 self.mango_cap = True
             write_mango_limit(self._mango_cap_value())
-        if key == "bridge_version":   # застосувати одразу, навіть посеред гри (міст перечитує ini)
-            for fn in glob.glob(os.path.join(O.games_dir(), "*.json")):
-                g = _load_json(fn, {})
-                if g.get("enabled") and g.get("method") == "bridge" and g.get("target"):
-                    try:
-                        O.bridge_set_version(g["target"], self.settings)
-                    except Exception as e:  # noqa: BLE001
-                        decky.logger.warning(f"bridge version: {e}")
 
     async def set_game_resolution(self, appid, res):
         """Вибрана в AutoFPS роздільність гри (Steam ставить її сам; тут — для підбору графіки)."""
@@ -4041,142 +3996,21 @@ class Plugin:
         out = []
         for a, g in self._installed_games().items():
             info = apps.get(a, {})
-            opti = O.load_game(a)
             out.append({"appid": int(a), "name": g["name"],
                         "enabled": bool(info.get("enabled")),
                         "seen": int(info.get("seen", 0)),
-                        "opti": bool(opti.get("enabled")),
                         "shortcut": bool(g.get("shortcut")), "launcher": g.get("launcher", "")})
         return sorted(out, key=lambda g: g["name"].lower())
-
-    # ---------------- OptiScaler («DLSS» для AMD)
 
     async def _blocking(self, fn, *args):
         return await asyncio.get_event_loop().run_in_executor(None, fn, *args)
 
-    def _opti_check_bg(self, force=False):
-        st = O.check_latest(force)
-        tag = st.get("latest_tag")
-        if tag and O.installed_tag() and O.update_available(st) and st.get("notified_tag") != tag:
-            st["notified_tag"] = tag
-            O.save_state(st)
-            self._notify("AutoFPS: оновлення OptiScaler",
-                         f"Доступна версія {tag} (зараз {O.installed_tag()}). "
-                         "Онови в меню AutoFPS → DLSS (OptiScaler)")
-        return st
-
-    async def opti_status(self, appid=None):
-        st = O.load_state()
-        tool, _ = O.extractor()
-        gpu = O.effective_gpu(self.settings)
-        res = {
-            "gpu": gpu, "installed": O.installed_tag(), "latest": st.get("latest_tag"),
-            "latest_name": st.get("latest_name"), "published": st.get("latest_published", ""),
-            "update": O.update_available(st), "check_error": st.get("check_error", ""),
-            "checked_at": st.get("checked_at", 0), "extractor": tool or "",
-            "upscaler_auto": (O.game_upscaler(appid, self.settings, gpu)[1] if appid
-                              else O.resolve_upscaler("auto", gpu)[1]),
-            "current": O.resolve_upscaler(self.settings.get("opti_upscaler", "auto"), gpu)[1],
-            "detected_arch": O.detect_gpu().get("arch"), "game": None,
-            "helixsr": O.helixsr_hlx(),
-        }
-        if appid:
-            a = str(appid)
-            g = O.load_game(a)
-            info = self._installed_games().get(a, {})
-            install = g.get("install") or info.get("install", "")
-            prof = O.GAME_PROFILES.get(a, {})
-            engine = O.detect_engine(install) if install and os.path.isdir(install) else "generic"
-            has_dir = bool(install and os.path.isdir(install))
-            ffx = O.find_ffx(install) if has_dir else []
-            res["game"] = {
-                "method": g.get("method", "optiscaler") if g.get("enabled") else "",
-                "planned": O.choose_method(a, install, self.settings, gpu) if has_dir else "",
-                "native_fsr31": bool(ffx),
-                "direct_variant": g.get("direct_variant", ""),
-                "direct_confirmed": bool(g.get("direct_confirmed")),
-                "direct_tried": g.get("direct_tried", []),
-                "enabled": bool(g.get("enabled")), "tag": g.get("tag"), "dll": g.get("dll"),
-                "upscaler": g.get("upscaler_label"), "error": g.get("error", ""),
-                "target": (g.get("target", "") or "").replace(install, "").lstrip("/") or "корінь гри",
-                "engine": O.ENGINE_PROFILES[engine]["label"],
-                "unsupported": prof.get("unsupported", ""),
-                "anticheat": ((O.has_anticheat(install) if install and os.path.isdir(install) else "")
-                              or C.game_facts(a).get("ac") or ""),
-                "check": g.get("check") or None,
-                "dll_tried": g.get("dll_tried", []), "dll_ok": g.get("dll_ok", ""),
-                "disabled_reason": g.get("disabled_reason", ""),
-                "ref": prof.get("ref", ""), "ref_tag": g.get("ref_tag", ""),
-                "pd": O.pd_status() if prof.get("ref") == "pd" else None,
-                "found": bool(install and os.path.isdir(install)),
-                "manual": bool(g.get("manual")),
-                "manual_dll": g.get("manual_dll", ""),
-                "methods": O.method_options(a, install) if has_dir else [],
-                "dlls": list(O.DLL_CHAIN),
-            }
-        return res
-
-    async def opti_check(self):
-        await self._blocking(self._opti_check_bg, True)
-        return await self.opti_status()
-
-    async def opti_update(self):
-        try:
-            tag = await self._blocking(O.download_latest, decky.logger.info)
-            self._notify("AutoFPS: OptiScaler оновлено",
-                         f"Версія {tag}. Ігри з OptiScaler оновляться самі при наступному запуску")
-            return {"ok": True, "tag": tag}
-        except Exception as e:  # noqa: BLE001
-            decky.logger.error(f"OptiScaler update failed: {e}")
-            return {"ok": False, "error": str(e)}
-
-    def _opti_enable_sync(self, appid, method=None, dll=None):
-        a = str(appid)
-        info = self._installed_games().get(a)
-        if not info or not info.get("install"):
-            raise RuntimeError("гру не знайдено серед встановлених")
-        return O.enable(a, info["install"], info["name"], settings=self.settings,
-                        log=decky.logger.info, reset=True, method=method or None, dll=dll or None)
-
-    async def opti_enable(self, appid, method=None, dll=None):
-        """method/dll — вибір користувача повзунками (без автоматичного перебору)."""
-        try:
-            g = await self._blocking(self._opti_enable_sync, appid, method, dll)
-            return {"ok": True, "upscaler": g.get("upscaler_label"), "dll": g.get("dll"),
-                    "tag": g.get("tag"), "ref": g.get("ref", ""),
-                    "method": g.get("method", "optiscaler")}
-        except O.NeedPdPlugin as e:
-            return {"ok": False, "need_pd": True, "error": str(e)}
-        except Exception as e:  # noqa: BLE001
-            decky.logger.error(f"OptiScaler enable failed: {e}")
-            return {"ok": False, "error": str(e)}
-
-    async def opti_direct_feedback(self, appid, ok):
-        """«Напис FSR 4 був / не було» після гри з «одним файлом»."""
-        try:
-            g = await self._blocking(O.direct_feedback, str(appid), bool(ok), decky.logger.info)
-            return {"ok": True, "method": g.get("method", ""), "upscaler": g.get("upscaler_label", "")}
-        except Exception as e:  # noqa: BLE001
-            decky.logger.error(f"FSR4 feedback failed: {e}")
-            return {"ok": False, "error": str(e)}
-
-    async def opti_pd_scan(self):
-        """Пошук PDPerfPlugin.dll у Завантаженнях / на картках пам'яті."""
-        try:
-            return await self._blocking(O.find_pd_plugin)
-        except Exception as e:  # noqa: BLE001
-            return {"present": False, "error": str(e)}
-
-    async def opti_pd_import(self, path):
-        """Файл, вибраний у Decky (DLL або архів з ним)."""
-        try:
-            return await self._blocking(O.import_pd_plugin, path)
-        except Exception as e:  # noqa: BLE001
-            return {"present": False, "error": str(e)}
-
     async def opti_disable(self, appid):
+        """Старий FSR 4 / OptiScaler AutoFPS (до 0.87), якщо автоматичний відкат ще не встиг."""
+        if str(self.appid) == str(appid):
+            return {"ok": False, "error": "гра зараз запущена — закрий її й спробуй ще раз"}
         try:
-            await self._blocking(O.uninstall, str(appid), decky.logger.info)
+            await self._blocking(LEG.uninstall, str(appid), decky.logger.info)
             return {"ok": True}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
@@ -4209,7 +4043,7 @@ class Plugin:
                 a, inst, name = self._game_info(appid)
                 st = H.status(a, inst, name)
                 if st["game"] is not None:
-                    st["game"]["old_opti"] = bool(O.load_game(a).get("enabled"))
+                    st["game"]["old_opti"] = bool(LEG.load_game(a).get("enabled"))
                     if getattr(self, "_hlx_bg", None) == a and not st["game"].get("enabled"):
                         st["game"]["busy"] = "FSR 4 Lite ставиться у фоні (перевірений набір)"
                     ng = self._nexus_game(a) if SC.is_shortcut(a) else None
@@ -4638,24 +4472,47 @@ class Plugin:
 
     def _autofps_latest(self):
         """Останній версійний реліз AutoFPS (теги v<версія>-b<збірка>) з AutoFPS.zip і sha256."""
-        cur = _load_json(os.path.join(_PLUGIN_DIR, "package.json"), {}).get("version", "?")
-        out = {"current": cur, "latest": None, "url": "", "sha256": "", "update": False, "error": ""}
+        meta = _load_json(os.path.join(_PLUGIN_DIR, "package.json"), {})
+        cur = meta.get("version", "?")
         try:
-            rels = json.loads(O.http_get(self.AFPS_RELEASES, timeout=20))
+            cur_b = int(meta["build"]) if meta.get("build") is not None else None   # CI пише номер збірки
+        except (TypeError, ValueError):
+            cur_b = None
+        out = {"current": cur, "current_build": cur_b, "latest": None, "latest_build": None,
+               "url": "", "sha256": "", "update": False, "error": ""}
+        try:
+            rels = json.loads(F.http_get(self.AFPS_RELEASES, timeout=20))
+            best = None
             for rel in rels:
-                m = re.fullmatch(r"v(\d+\.\d+\.\d+)-b\d+", rel.get("tag_name", ""))
+                m = re.fullmatch(r"v(\d+\.\d+\.\d+)-b(\d+)", rel.get("tag_name", ""))
                 asset = next((a for a in rel.get("assets", []) if a.get("name") == "AutoFPS.zip"), None)
                 if not m or not asset or rel.get("draft"):     # CI публікує v*-b* як pre-release
                     continue
+                key = (self._ver_tuple(m.group(1)), int(m.group(2)))
+                if best is None or key > best[0]:
+                    best = (key, m, asset)
+            if best:
+                _key, m, asset = best
                 d = str(asset.get("digest") or "")
-                out.update(latest=m.group(1), url=asset["browser_download_url"],
+                out.update(latest=m.group(1), latest_build=int(m.group(2)), url=asset["browser_download_url"],
                            sha256=d.split(":", 1)[1] if d.startswith("sha256:") else "")
-                break
-            vt = lambda v: tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])   # noqa: E731
-            out["update"] = bool(out["latest"]) and vt(out["latest"]) > vt(cur)
+            out["update"] = bool(out["latest"]) and self._newer(out["latest"], out["latest_build"], cur, cur_b)
         except Exception as e:  # noqa: BLE001
             out["error"] = str(e)[:200]
         return out
+
+    @staticmethod
+    def _ver_tuple(v):
+        return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])
+
+    @classmethod
+    def _newer(cls, latest, latest_b, cur, cur_b):
+        """Пара (версія, збірка) з тегу vX.Y.Z-bN новіша за встановлену? Без номера збірки (зібрано
+        вручну) — лише за версією: інакше та сама версія з CI здавалась би оновленням."""
+        lv, cv = cls._ver_tuple(latest), cls._ver_tuple(cur)
+        if cur_b is None or latest_b is None:
+            return lv > cv
+        return (lv, int(latest_b)) > (cv, int(cur_b))
 
     async def check_updates(self):
         """Кнопка «Перевірити оновлення»: усе одразу, свіжо (без кешу)."""
@@ -4808,7 +4665,7 @@ class Plugin:
 
         sec("Фрейм-генерація (MAKO)")
         add(M.status())
-        add("множник MAKO для поточної гри: " + str(their_multiplier()))
+        add("множник MAKO для поточної гри: " + str(their_multiplier(self.ac)))
         add("Vulkan implicit layers:")
         for d in _layer_dirs():
             try:
@@ -4873,35 +4730,14 @@ class Plugin:
         if not found:
             add("  (не знайдено; Steam може записати зміни у файл пізніше)")
 
-        sec("OptiScaler")
-        add({"state": O.load_state(), "gpu": O.detect_gpu(), "extractor": O.extractor()[0]})
-        for fn in sorted(glob.glob(os.path.join(O.games_dir(), "*.json"))):
+        sec("FSR 4 Lite (HLX)")
+        for fn in sorted(glob.glob(os.path.join(os.path.dirname(H.game_file("0")), "*.json"))):
             g = _load_json(fn, {})
-            add(f"  {os.path.basename(fn)}: enabled={g.get('enabled')} tag={g.get('tag')} "
-                f"dll={g.get('dll')} engine={g.get('engine')} upscaler={g.get('upscaler')} "
-                f"target={g.get('target')} error={g.get('error', '')}")
-            chk = g.get("check") or {}
-            if chk:
-                add(f"     перевірка: {chk.get('status')} — {chk.get('message', '')} | proxy={chk.get('proxy')} "
-                    f"fsr={chk.get('fsr_version')} upscalers={chk.get('upscalers')} errors={chk.get('errors')}")
-            if g.get("dll_tried") or g.get("disabled_reason"):
-                add(f"     спробувано: {g.get('dll_tried')} {g.get('disabled_reason', '')}")
-            log_tail = _read(os.path.join(g.get("target", ""), "OptiScaler.log")).splitlines()[-25:]
-            if log_tail:
-                add("     OptiScaler.log (кінець):\n       " + "\n       ".join(log_tail))
-            if g.get("method") == "direct":
-                add(f"     FSR 4 «один файл»: {g.get('direct_variant')} файли={g.get('direct_files')} "
-                    f"спробувано={g.get('direct_tried', [])} підтверджено={g.get('direct_confirmed')}")
-            if g.get("ref"):
-                tgt = g.get("target", "")
-                add(f"     REFramework: {g.get('ref')} {g.get('ref_tag')} pd_verified={g.get('pd_verified')} "
-                    f"файли={sorted(os.listdir(tgt)) if os.path.isdir(tgt) else '-'}"[:1500])
-                for rlog in glob.glob(os.path.join(tgt, "*framework_log.txt"))[:1]:
-                    rt = _read(rlog).splitlines()[-40:]
-                    add(f"     {os.path.basename(rlog)} (кінець):\n       " + "\n       ".join(rt))
-                for plog in glob.glob(os.path.join(tgt, "reframework", "plugins", "*.log"))[:2]:
-                    add(f"     {os.path.basename(plog)}:\n       " +
-                        "\n       ".join(_read(plog).splitlines()[-20:]))
+            add(f"  {os.path.basename(fn)}: enabled={g.get('enabled')} route={g.get('route')} ver={g.get('version')} "
+                f"files={len(g.get('files') or [])} dir={g.get('dir')} error={g.get('error', '')}")
+        left = LEG.enabled_games()
+        if left:
+            add(f"  старий OptiScaler AutoFPS ще в іграх (відкат чекає на теку гри): {left}")
 
         sec("Режими запуску й падіння")
         for fn in sorted(glob.glob(os.path.join(CFG_DIR, "fg_*"))):
@@ -4946,10 +4782,14 @@ class Plugin:
 
     async def collect_diagnostics(self):
         path = os.path.join(HOME, "autofps-diagnostics.txt")
-        try:
-            text = self._diagnostics_text()
+
+        def run():
+            text = self._diagnostics_text()          # xprop, steamosctl, журнали — не в циклі подій
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text + "\n")
+            return text
+        try:
+            text = await self._blocking(run)
             return {"ok": True, "path": "~/autofps-diagnostics.txt",
                     "size": len(text.encode("utf-8"))}
         except Exception as e:  # noqa: BLE001
@@ -4967,18 +4807,6 @@ class Plugin:
             return [{"id": "health", "level": "error", "title": "Самоперевірка не вдалася",
                      "detail": str(e)[:300], "fix": None}]
 
-    async def health_report(self, appid=None):
-        """Посилання на готовий звіт про проблему (GitHub issue) — «чорна скринька»."""
-        try:
-            import doctor
-            a = appid or self._last_app()
-            url = await self._blocking(doctor.report, str(a) if a else None,
-                                       (self.device or {}).get("id"))
-            return {"ok": True, "url": url}
-        except Exception as e:  # noqa: BLE001
-            decky.logger.error(f"health_report failed: {e!r}")
-            return {"ok": False, "message": str(e)[:300]}
-
     async def health_fix(self, fix_id):
         if fix_id == "enable_fps":         # налаштування живуть у пам'яті плагіна — міняємо тут
             await self.set_setting("enabled", True)
@@ -4991,8 +4819,3 @@ class Plugin:
         except Exception as e:  # noqa: BLE001
             decky.logger.error(f"health_fix failed: {e!r}")
             return {"ok": False, "message": str(e)[:300]}
-
-    async def forget_all(self):
-        self.games = {}
-        _save_json(GAMES_FILE, self.games)
-        return True

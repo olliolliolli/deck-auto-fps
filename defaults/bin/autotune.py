@@ -982,11 +982,6 @@ class REEngineAdapter:
     def detect(install):
         return bool(glob.glob(os.path.join(install, "re_chunk_000.pak*")))
 
-    def fsr4_bridge(self):
-        """У грі стоїть наш міст FSR2→FSR4 — тоді першим знижуємо роздільність (режим FSR 2)."""
-        g = C.load_json(os.path.join(C.CFG_DIR, "optiscaler_games", f"{self.appid}.json"), {})
-        return bool(g.get("enabled") and g.get("method") == "bridge")
-
     def _inis(self, default):
         out = []
         for p in sorted(glob.glob(os.path.join(self.install, "*.ini"))):
@@ -1057,16 +1052,6 @@ class REEngineAdapter:
                     break
                 ladder.append(dict(cur))
             return [{k: str(v) for k, v in st.items()} for st in ladder]
-        if self.fsr4_bridge():
-            # З FSR 4 роздільність — найдешевший важіль: спершу «Якість» → «Баланс» →
-            # «Продуктивність» за повних налаштувань, і лише потім — графіка (на «Продуктивності»).
-            # режими FSR, що не опускають рендер нижче ~520p (інакше навіть FSR 4 «мило»)
-            out_h = int((self.device or {}).get("res", [0, 1200])[1])
-            modes = [m for m, ratio in ((1, 1.5), (2, 1.7), (3, 2.0)) if out_h / ratio >= 520] or [1]
-            res_steps = [dict(cur, **{RE_FSR2_KEY: m}) for m in modes]
-            cur = dict(cur, **{RE_FSR2_KEY: modes[-1]})
-            rest = self._settings_steps(cur)
-            return [{k: str(v) for k, v in st.items()} for st in res_steps + rest[1:]]
         return [{k: str(v) for k, v in st.items()} for st in self._settings_steps(cur)]
 
     def _settings_steps(self, cur):
