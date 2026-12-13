@@ -22,6 +22,7 @@ import {
   writeLaunchOptions,
 } from "./launchOptions";
 import { fpsSpan, fpsToMode, fpsToPos, gamePickerOptions, hasMako, hhmm, withBuild } from "./format";
+import { registerSleep } from "./sleep";
 import { gameImage, gameNames, gameTitle, runningAppId } from "./steamApps";
 import type { Energy, Game, Settings, Status } from "./types";
 import { ProfileCard } from "./ui/ProfileCard";
@@ -288,6 +289,8 @@ const setAudioLatency = callable<[appid: number, ms: number], { ok: boolean; err
 const setSpeakersAwake = callable<[on: boolean], { ok: boolean; on?: boolean; error?: string }>("set_speakers_awake");
 const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audio");
 const qamSeen = callable<[key?: number], boolean>("qam_seen");
+const onSuspendCall = callable<[], boolean>("on_suspend");
+const onResumeCall = callable<[], boolean>("on_resume");
 type RevertResp = { ok: boolean; done: number; skipped: string[]; errors: string[] };
 const revertAll = callable<[], RevertResp>("revert_all");
 type UpdInfo = {
@@ -2423,6 +2426,13 @@ export default definePlugin(() => {
     /* старий Steam без цієї події */
   }
 
+  // Сон і пробудження: ранній сигнал бекенду (FPS перед сном — не заміри; повтор живлення після)
+  const [, sleepOff] = registerSleep(
+    SteamClient,
+    () => void onSuspendCall().catch(() => false),
+    () => void onResumeCall().catch(() => false),
+  );
+
   // Гра запущена без AutoFPS — підказуємо один раз за запуск
   const warned = new Set<number>();
   const makoTried = new Set<number>();
@@ -2547,6 +2557,7 @@ export default definePlugin(() => {
       } catch {
         /* уже знято */
       }
+      sleepOff();
     },
   };
 });

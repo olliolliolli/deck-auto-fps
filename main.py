@@ -1912,12 +1912,19 @@ class Plugin:
             self.tdp_check_t = now
             lv = self.pw.levels[self.tdp_cur]
             if "profile" in lv:
-                want, gen, pw = lv["profile"], getattr(self, "_tdp_gen", 0), self.pw
+                want, gen, pw, idx = lv["profile"], getattr(self, "_tdp_gen", 0), self.pw, self.tdp_cur
+                after_sleep = now - getattr(self, "resume_t", 0) < self.RESUME_GUARD_S
 
                 def job():
                     cur_prof = pw.current_profile()           # steamosctl — лише в потоці io
-                    if cur_prof not in (None, want):
-                        self._on_loop(lambda: self._power_user_took(cur_prof, gen))
+                    if cur_prof in (None, want):
+                        return
+                    if after_sleep:
+                        # одразу після сну профіль міняє система (steamos-manager / Steam), не гравець
+                        if getattr(self, "_tdp_gen", 0) == gen and pw.apply(idx):
+                            decky.logger.info(f"після сну профіль {cur_prof} замість {want} — повернув наш")
+                        return
+                    self._on_loop(lambda: self._power_user_took(cur_prof, gen))
                 self._run_io(job)
                 if self.tdp_state == "off":
                     return                              # (без потоку io перевірка вже відпрацювала)
@@ -2016,7 +2023,15 @@ class Plugin:
     def _ac_result(self, ac):
         self._ac_pending = False
         if ac is None or ac == self.ac:
+            self._ac_seen = None
             return
+        if getattr(self, "_ac_seen", None) != ac:
+            # перше читання нового стану: роз'єм USB-C при під'єднанні / після сну «тремтить» —
+            # підтверджуємо ще одним читанням за ~2 с, а не перемикаємо живлення й не шлемо тост
+            self._ac_seen = ac
+            self.ac_checked = time.time() - 3
+            return
+        self._ac_seen = None
         self.ac = ac
         if self.appid is None:
             return
@@ -2855,10 +2870,17 @@ class Plugin:
     SETTLE_S = 45          # перші секунди після старту — логотипи/меню/завантаження, не міряємо
     RESUME_HOLD_S = 8      # після пробудження — пауза плагіна, поки система прокидається
     RESUME_QUIET_S = 20    # і ще стільки FPS не беремо до рішень (ривки після сну)
+    RESUME_GUARD_S = 60    # профіль, змінений у цей час після сну, — система, а не вибір гравця
+    REAPPLY_DELAYS = (4.0, 8.0)   # повтори, якщо steamos-manager після сну ще не прийняв налаштування
+    SUSPEND_QUIET_S = 60   # після «Steam готує до сну» FPS не беремо (якщо сон скасовано — не довше)
 
-    def _on_resume(self, gap):
-        """Пробудження після сну: лише прапорці й очищення буферів (без викликів процесів)."""
-        decky.logger.info(f"пробудження після сну ({gap:.0f} с)")
+    def _on_resume(self, gap, source="BOOTTIME"):
+        """Пробудження після сну: лише прапорці й очищення буферів (без викликів процесів).
+        Два джерела (BOOTTIME у _loop і подія Steam) — той самий сон обробляємо один раз."""
+        self.suspend_t = None
+        if time.time() - getattr(self, "resume_t", 0) < 30:
+            return
+        decky.logger.info(f"пробудження після сну ({gap:.0f} с, {source})")
         self.resume_hold = time.monotonic() + self.RESUME_HOLD_S
         self.resume_reapply = True
         self.resume_t = time.time()
@@ -2879,20 +2901,69 @@ class Plugin:
         except RuntimeError:
             pass
 
-    def _reapply_after_resume(self):
+    def _reapply_after_resume(self, attempt=1):
         """Через кілька секунд після пробудження — повернути наші налаштування, якщо система
-        їх скинула (SteamOS відомо скидала ліміти живлення після сну). Виконується в потоці."""
+        їх скинула (SteamOS відомо скидала ліміти живлення після сну). Виконується в потоці.
+        Після запису читаємо назад; steamos-manager ще не готовий — ще дві спроби (4 і 8 с)."""
         if self.appid is None:
             return
         tdp, gpu, pw, gc = self.tdp_cur, self.gpu_cur, self.pw, self.gc
+        ok = True
         if pw.available and tdp is not None and self.tdp_state != "off":
-            pw.apply(tdp)
+            if pw.matches(tdp) is not True:
+                pw.apply(tdp)
+                ok = pw.matches(tdp) is True
         if gc.available and gpu is not None and (gc.level() != "manual" or gc.clock() != gpu):
             gc.set_clock(gpu)
-        decky.logger.info("після сну: налаштування живлення перевірено")
+            ok = ok and gc.level() == "manual" and gc.clock() == gpu
+        if ok:
+            decky.logger.info("після сну: налаштування живлення перевірено"
+                              + (f" (спроба {attempt})" if attempt > 1 else ""))
+            return
+        if attempt > len(self.REAPPLY_DELAYS):
+            decky.logger.warning("після сну: steamos-manager не прийняв налаштування живлення — "
+                                 "лишаю як є, наступна зміна сходинки запише знову")
+            return
+        delay, gen = self.REAPPLY_DELAYS[attempt - 1], getattr(self, "_tdp_gen", 0)
+
+        def again():
+            if getattr(self, "_tdp_gen", 0) == gen:          # та сама сесія керування
+                self._run_io(lambda: self._reapply_after_resume(attempt + 1))
+        self._on_loop(lambda: self._later(delay, again))
+
+    def _later(self, delay, fn):
+        loop = getattr(self, "loop", None)
+        if loop is not None:
+            try:
+                loop.call_later(delay, fn)
+            except RuntimeError:                 # цикл подій уже закрито (вивантаження)
+                pass
+
+    async def on_suspend(self):
+        """Steam готує систему до сну (подія з інтерфейсу): останні секунди перед сном FPS
+        падає — це не заміри і не причина міняти живлення чи графіку."""
+        self.suspend_t = time.time()
+        for k in ("samples", "tdp_samples", "gpu_samples", "gpu_hw", "tm_raw"):
+            if isinstance(getattr(self, k, None), list):
+                setattr(self, k, [])
+        decky.logger.info("Steam готує систему до сну")
+        return True
+
+    async def on_resume(self):
+        """Steam повідомив про пробудження — запасний шлях, якщо BOOTTIME у _loop не помітив сну.
+        Без попереднього on_suspend нічого не робимо (подію Steam шле й без сну)."""
+        st = getattr(self, "suspend_t", None)
+        if not st:
+            return False
+        self._on_resume(max(0.0, time.time() - st), "Steam")
+        return True
 
     def _just_resumed(self, now=None):
-        return (now or time.time()) - getattr(self, "resume_t", 0) < self.RESUME_QUIET_S
+        now = now or time.time()
+        st = getattr(self, "suspend_t", None)
+        if st and 0 <= now - st < self.SUSPEND_QUIET_S:
+            return True                          # система засинає — FPS не показовий
+        return now - getattr(self, "resume_t", 0) < self.RESUME_QUIET_S
 
     def _perf_window(self, now, span=12.0):
         """Чи останні span с — «чиста гра», придатна для рішень про живлення / частоту GPU.
@@ -3446,9 +3517,11 @@ class Plugin:
 
     def _battery_info(self):
         """Вати системи (згладжено ~1 хв) і скільки ще протримається батарея при такому споживанні."""
-        w, wh, dis = P.battery_power()
+        w, wh, raw_dis = P.battery_power()
         if w is None:
             return None
+        ac = bool(getattr(self, "ac", False))
+        dis = raw_dis and not ac                 # Long_Life: на зарядці батарея звітує Discharging
         now = time.time()
         ema, t = getattr(self, "bat_ema", None), getattr(self, "bat_ema_t", 0)
         if not dis or ema is None or now - t > 120:
@@ -3459,7 +3532,7 @@ class Plugin:
         self.bat_ema, self.bat_ema_t = ema, now
         est = int(wh / ema * 60) if dis and ema and ema > 1.0 else None
         out = {"watts": round(ema, 1), "wh": round(wh, 1), "discharging": dis, "minutes": est}
-        if not dis and getattr(self, "ac", False) and w >= 0.5:
+        if ac and not raw_dis and w >= 0.5:
             out["charge_w"] = round(w, 1)          # скільки зараз іде в батарею
         return out
 
@@ -4208,11 +4281,12 @@ class Plugin:
             return
         if getattr(self, "sess", None) is None or self.sess.appid != str(self.appid):
             self.sess = ADV.SessAgg(self.appid, self.game_started)
-        w, _wh, dis = P.battery_power()
+        w, _wh, raw_dis = P.battery_power()
+        dis = raw_dis and not self.ac            # Long_Life: на зарядці — не споживання системи
         s = EN.snapshot(w, dis)
         prof = self.pw.key(self.tdp_cur) if self.tdp_cur is not None and self.pw.levels else "?"
         s.update(prof=prof, ac=bool(self.ac), dis=dis, fps=med, gpu=gpu,
-                 charge_w=(w if self.ac and not dis else None))
+                 charge_w=(w if self.ac and not raw_dis else None))
         self.sess.add(s, now)
         self.energy_last = dict(s, t=now, mako=(self.energy_last or {}).get("mako"))
         if self.ac and now - getattr(self, "adv_pd_t", 0) > 60:

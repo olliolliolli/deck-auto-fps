@@ -7,8 +7,14 @@ describe("плагін", () => {
   it("створюється, малює заголовок і прибирає за собою", async () => {
     vi.useFakeTimers();
     const unregister = vi.fn();
+    const sleepUnreg = vi.fn();
+    let suspendCb: (() => void) | null = null;
     (globalThis as Record<string, unknown>).SteamClient = {
       System: { UI: { RegisterForSystemKeyEvents: vi.fn(() => ({ unregister })) }, DisplayManager: {} },
+      User: {
+        RegisterForPrepareForSystemSuspendProgress: vi.fn((cb: () => void) => ((suspendCb = cb), { unregister: sleepUnreg })),
+        RegisterForResumeSuspendedGamesProgress: vi.fn(() => ({ unregister: sleepUnreg })),
+      },
       Apps: { SetAppResolutionOverride: vi.fn() },
     };
     onCall("display_state", () => ({ enabled: false, external: null, games: {}, handheld: {} }));
@@ -27,12 +33,16 @@ describe("плагін", () => {
     expect(events).toEqual(["autofps_display", "autofps_mako_cap", "autofps_mako_cap_restore", "autofps_toast"]);
     expect(callsOf("display_state")).toHaveLength(1);
 
+    suspendCb!();                                            // Steam: «готую до сну» → бекенд on_suspend
+    expect(callsOf("on_suspend")).toHaveLength(1);
+
     render(plugin.titleView);
     expect(screen.getByText("AutoFPS")).toBeTruthy();
 
     plugin.onDismount();
     expect(removeEventListener.mock.calls.map((c) => c[0]).sort()).toEqual(events);
     expect(unregister).toHaveBeenCalledTimes(1);
+    expect(sleepUnreg).toHaveBeenCalledTimes(2);
     vi.useRealTimers();
   });
 });
