@@ -84,9 +84,10 @@ class Apply(unittest.TestCase):
     def test_no_rewrite_without_change(self):
         p = plugin()
         calls = []
-        orig = (main.write_mango_limit, main.apply_display)
+        orig = (main.write_mango_limit, main.apply_display, main.get_root_atoms)
         main.write_mango_limit = lambda v: calls.append(("m", v))
         main.apply_display = lambda *a, **k: calls.append(("d", a))
+        main.get_root_atoms = lambda *n: {"GAMESCOPE_FPS_LIMIT": 120}   # без справжнього xprop (на пристрої він є)
         try:
             p.phase, p.sfg, p.mult, p.base = "locked", 0, 1, 60
             p._vrr = lambda: True
@@ -101,7 +102,7 @@ class Apply(unittest.TestCase):
             p._apply()
             self.assertGreater(len(calls), n)        # змінилося — пишемо
         finally:
-            main.write_mango_limit, main.apply_display = orig
+            main.write_mango_limit, main.apply_display, main.get_root_atoms = orig
 
 
 
