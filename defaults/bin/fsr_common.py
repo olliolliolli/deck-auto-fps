@@ -71,6 +71,90 @@ def sha256(path):
     return h.hexdigest()
 
 
+# ------------------------------------------------------------------ надійне завантаження
+# Прийоми з dawoodtogoo2020-code/HelixSR-Decky (MIT): спершу розмір, потім SHA-256, і лише тоді
+# розпакування; тимчасовий файл + os.replace. Чого в них немає, а тут є: докачка обірваного
+# завантаження (HTTP Range, curl -C -) — 300 МБ не качаються з нуля після обриву Wi-Fi чи сну.
+
+def _curl_resume(url, part, timeout):
+    """Дописує part з місця обриву. Повертає (код curl, помилка)."""
+    curl = shutil.which("curl") or "/usr/bin/curl"
+    cmd = [curl, "-fsSL", "-A", "AutoFPS-Decky", "--max-time", str(timeout),
+           "--speed-limit", "1024", "--speed-time", "60", "-C", "-", "-o", part, url]
+    try:
+        r = subprocess.run(cmd, env=_env(), capture_output=True, timeout=timeout + 10)
+    except subprocess.TimeoutExpired:
+        return 28, "тайм-аут"
+    return r.returncode, r.stderr.decode(errors="ignore").strip()[:200]
+
+
+def download_verified(url, dest, size, sha, timeout=3600, log=print, tries=3):
+    """Завантаження з докачкою: <dest>.part лишається після обриву (наступна спроба дописує),
+    розмір звіряється до хешу, SHA-256 — до перейменування в dest. Неправильний хеш — part
+    видаляється (наступного разу з нуля). size=0 — розмір невідомий (лише хеш)."""
+    part = dest + ".part"
+    if os.path.lexists(dest):
+        os.remove(dest)                       # готовий файл без перевірки (старий формат) — не довіряємо
+    have = 0
+    for attempt in range(1, tries + 1):
+        have = os.path.getsize(part) if os.path.isfile(part) else 0
+        if size and have > size:
+            os.remove(part)                   # більше, ніж має бути, — зіпсований
+            have = 0
+        if not size or have < size:
+            if have:
+                log(f"докачую з {have / 2**20:.0f} МБ")
+            rc, err = _curl_resume(url, part, timeout)
+            have = os.path.getsize(part) if os.path.isfile(part) else 0
+            if rc == 33 and os.path.isfile(part):
+                os.remove(part)               # сервер не вміє докачку — наступна спроба з нуля
+                have = 0
+            if rc != 0 and not (size and have == size):
+                log(f"завантаження обірвалось на {have / 2**20:.0f} МБ ({err or rc}), спроба {attempt}/{tries}")
+                continue
+        if size and have != size:
+            log(f"завантажено {have} з {size} Б, спроба {attempt}/{tries}")
+            continue
+        if sha256(part) != sha:
+            os.remove(part)
+            raise RuntimeError("контрольна сума завантаження не збігається — відкинуто")
+        os.replace(part, dest)
+        return dest
+    raise RuntimeError(f"завантаження не завершено ({have} з {size or '?'} Б) — наступна спроба докачає")
+
+
+ZIP_MAX_MEMBERS = 30000
+ZIP_MAX_TOTAL = 2 << 30
+ZIP_MAX_RATIO = 1000
+
+
+def zip_members(z, wanted, max_file=256 << 20):
+    """Перевірені члени архіву (rel без кореневої теки, info): без zip-slip, симлінків, дублікатів,
+    zip-бомб (загальний розмір і стиснення) — як safe_extract у HelixSR-Decky."""
+    infos = z.infolist()
+    if len(infos) > ZIP_MAX_MEMBERS:
+        raise RuntimeError("в архіві забагато файлів")
+    seen, total, out = set(), 0, []
+    for info in infos:
+        parts = info.filename.replace("\\", "/").split("/", 1)
+        if len(parts) < 2 or info.is_dir():
+            continue
+        rel = parts[1]
+        if not wanted(rel):
+            continue
+        if not rel or rel.startswith("/") or ".." in rel.split("/") or ":" in rel \
+                or (info.external_attr >> 16) & 0o170000 == 0o120000 or info.file_size > max_file:
+            raise RuntimeError(f"небезпечний файл в архіві: {rel}")
+        if rel.lower() in seen:
+            raise RuntimeError(f"файл двічі в архіві: {rel}")
+        seen.add(rel.lower())
+        total += info.file_size
+        if total > ZIP_MAX_TOTAL or (info.compress_size and info.file_size / info.compress_size > ZIP_MAX_RATIO):
+            raise RuntimeError("архів розпаковується в підозріло великий обсяг — відкинуто")
+        out.append((rel, info))
+    return out
+
+
 def detect_engine(install):
     if glob.glob(os.path.join(install, "*", "Binaries", "Win64", "*Shipping*.exe")) or \
             glob.glob(os.path.join(install, "*", "Binaries", "WinGDK", "*Shipping*.exe")) or \
@@ -207,15 +291,23 @@ def fetch_reframework(kind, asset, log=print):
     os.makedirs(cache, exist_ok=True)
     arc = os.path.join(cache, "REFramework.zip")
     log(f"завантажую REFramework {info['tag']}")
-    http_get(info["url"], arc, timeout=300)
-    if info.get("sha256") and sha256(arc) != info["sha256"]:
-        os.remove(arc)
-        raise RuntimeError("контрольна сума REFramework не збігається — завантаження відкинуто")
-    with zipfile.ZipFile(arc) as z:
-        names = [n for n in z.namelist() if os.path.basename(n).lower() == "dinput8.dll"]
-        if not names:
-            raise RuntimeError("в архіві REFramework немає dinput8.dll")
-        with z.open(names[0]) as src, open(dll, "wb") as out:
-            shutil.copyfileobj(src, out)
-    os.remove(arc)
+    if info.get("sha256"):
+        download_verified(info["url"], arc, int(info.get("size") or 0), info["sha256"], timeout=300, log=log)
+    else:
+        http_get(info["url"], arc, timeout=300)
+    tmp = dll + ".tmp"
+    try:
+        with zipfile.ZipFile(arc) as z:
+            names = [n for n in z.namelist() if os.path.basename(n).lower() == "dinput8.dll"]
+            if not names:
+                raise RuntimeError("в архіві REFramework немає dinput8.dll")
+            if z.getinfo(names[0]).file_size > 256 << 20:
+                raise RuntimeError("dinput8.dll в архіві REFramework підозріло великий")
+            with z.open(names[0]) as src, open(tmp, "wb") as out:   # CRC перевіряє zipfile
+                shutil.copyfileobj(src, out)
+        os.replace(tmp, dll)               # кеш бачить dll лише цілим
+    finally:
+        for p in (tmp, arc):
+            if os.path.exists(p):
+                os.remove(p)
     return dll, info["tag"]
