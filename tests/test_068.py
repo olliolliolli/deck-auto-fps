@@ -60,8 +60,19 @@ class MemoryCheck(unittest.TestCase):
         self.assertEqual(len(p.notes), 1)
         p._memory_check()
         p._memory_check()
-        self.assertEqual(p.entry["mem_drop"], 2)                 # максимум на 2 рівні
-        self.assertEqual(len(p.notes), 2)                        # тост лише коли рівень змінився
+        self.assertEqual(p.entry["mem_drop"], 1)                 # 0.89: максимум на 1 рівень
+        self.assertEqual(len(p.notes), 1)                        # тост лише коли рівень змінився
+
+    def test_long_swap_without_stall_ignored(self):
+        # 0.89: zram довго тримав підкачку, але система не простоювала — текстури не чіпаємо (Stellar Blade)
+        p = self.plugin(1.5, 6.3)
+        p.psi_now = 102.6
+        p._memory_check()
+        self.assertNotIn("mem_drop", p.entry)
+
+    def test_mem_limited_floor_medium(self):
+        out = A.mem_limited({"sg.TextureQuality": "2", "sg.StreamingQuality": "1", "x.CharacterTextures": "0"}, 1)
+        self.assertEqual(out, {"sg.TextureQuality": "1", "sg.StreamingQuality": "1", "x.CharacterTextures": "0"})
 
     def test_swap_without_stall_ignored(self):
         p = self.plugin(0.0, 6.1)

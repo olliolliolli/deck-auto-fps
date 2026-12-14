@@ -1490,7 +1490,8 @@ def decide(entry, target, n, floor=0):
 
 
 def mem_limited(values, drop):
-    """Гра вичерпувала пам'ять (підкачка): текстури й стрімінг на drop рівнів нижче (не нижче 0)."""
+    """Гра вичерпувала пам'ять (підкачка): текстури й стрімінг на drop рівнів нижче, але не нижче
+    «середніх» (1): «низькі» в UE — малий пул стрімінгу, текстури довантажуються пізно й розмито."""
     if not drop:
         return values
     out = dict(values)
@@ -1498,7 +1499,8 @@ def mem_limited(values, drop):
         name = k.split(".", 1)[-1].lower()
         if "texture" in name or name == "streamingquality":
             try:
-                out[k] = str(max(0, int(float(v)) - drop))
+                n = int(float(v))
+                out[k] = str(max(min(1, n), n - drop))
             except (TypeError, ValueError):
                 pass
     return out
