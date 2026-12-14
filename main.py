@@ -416,6 +416,19 @@ class Plugin:
         # 0.87: міграції часів до 0.66 (Lossless, старі режими живлення) прибрано — їхні прапорці
         # (fg_external_migrated, power_v2, ui_v3, mako_only, vrr_migrated…) лишаються в settings.json.
         # Ключі прибраних функцій — геть із settings.json (разово, при першому старті 0.87)
+        if not self.settings.get("mem_v2"):
+            try:
+                tune = _load_json(TUNE_FILE, {})
+                back = [k for k, e in tune.items() if isinstance(e, dict) and int(e.get("mem_drop") or 0)]
+                for k in back:
+                    tune[k]["mem_drop"], tune[k]["mem_ok"] = 0, 0
+                if back:
+                    _save_json(TUNE_FILE, tune)
+                    decky.logger.info(f"текстури повернуто (захист пам'яті до 0.89 спрацьовував без простою): {back}")
+                self.settings["mem_v2"] = True
+                _save_json(SETTINGS_FILE, self.settings)
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"mem_v2: {e}")
         gone = [k for k in REMOVED_SETTINGS if k in self.settings]
         if gone:
             for k in gone:
@@ -1329,8 +1342,10 @@ class Plugin:
         dur = max(1.0, time.time() - self.game_started)
         vals = sorted(getattr(r, "swap_vals", []) or [])
         med = vals[len(vals) // 2] if vals else 0.0
-        hungry = (grew >= self.MEM_SWAP_GB and stall >= max(self.MEM_STALL_S, 0.005 * dur)) or \
-            ((med - r.swap_min) >= self.MEM_SWAP_GB and dur >= 600)   # гра довго тримала підкачку
+        # zram на Legion Go S тримає гігабайти неактивних сторінок і без шкоди для гри — сама підкачка
+        # ще не нестача пам'яті. Знижуємо текстури лише коли система справді простоювала (PSI full).
+        hungry = stall >= max(self.MEM_STALL_S, 0.005 * dur) and \
+            (grew >= self.MEM_SWAP_GB or ((med - r.swap_min) >= self.MEM_SWAP_GB and dur >= 600))
         drop = {}
 
         def upd(e):
@@ -1339,7 +1354,7 @@ class Plugin:
             old = int(e.get("mem_drop", 0))
             if hungry:
                 e["mem_ok"] = 0
-                if old < 2:
+                if old < 1:                     # не більше ніж на рівень (2 рівні — «мило» в Stellar Blade)
                     e["mem_drop"] = old + 1
                     drop["n"] = old + 1
             elif old and dur >= 600:
@@ -1959,6 +1974,13 @@ class Plugin:
         if self.tdp_state == "descending" and self.tdp_good < 3:
             return                              # тихіше — лише після 3 рівних вікон поспіль
         if getattr(self, "hot", False):
+            return
+        if self.tdp_state == "descending" and getattr(self, "sfg", 0) >= 2 and not self._vrr() \
+                and p10 < self.base - 0.5:
+            # генерація кадрів MAKO підсилює кожне просідання гри (29 замість 30 → рвані кадри):
+            # тихіше живлення лише з повним запасом, інакше лишаємось тут
+            self.tdp_state = "settled"
+            self._tdp_save()
             return
         if self.tdp_state == "descending":
             self.tdp_good = 0
