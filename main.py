@@ -280,6 +280,9 @@ class LogReader:
         self.spikes = 0       # кадри >50 мс за сесію
         self.spikes_mem = 0   # …з них — коли гра вже сиділа в підкачці (>1 ГБ понад старт)
         self.recent = []      # останні ~20 кадрів — чи це гра, а не завантаження
+        self.frames = []      # [(час кадру мс, підкачка?, повтор?, навантаження GPU)] — забирає _tick (плавність)
+        self.last_raw = None  # сирий frametime попереднього рядка: те саме значення — нового кадру не було
+        self.swap_recent = [] # підкачка за ~2 с — сплеск (ривок через пам'ять, не через «не тягне»)
 
     def reset(self):
         self.__init__()
@@ -348,6 +351,16 @@ class LogReader:
                         self.spikes_mem += 1
                 if 0 < fps < 1000:
                     out.append((fps, gpu))
+                    raw = parts[self.cols["frametime"]] if "frametime" in self.cols else None
+                    mem = False
+                    if "swap_used" in self.cols:
+                        sw = float(parts[self.cols["swap_used"]])
+                        self.swap_recent = (self.swap_recent + [sw])[-8:]
+                        # як spikes_mem: гра сидить у підкачці (>1 ГБ понад старт) або підкачка росте зараз
+                        mem = (self.swap_min is not None and sw - self.swap_min > 1.0) or \
+                            sw - min(self.swap_recent) > 0.05
+                    self.frames.append((1000.0 / fps, mem, raw is not None and raw == self.last_raw, gpu))
+                    self.last_raw = raw
                     clk = float(parts[self.cols["gpu_core_clock"]]) if "gpu_core_clock" in self.cols else None
                     cpu = float(parts[self.cols["cpu_mhz"]]) if "cpu_mhz" in self.cols else None
                     self.hw.append((clk, cpu, gpu))
@@ -601,6 +614,10 @@ class Plugin:
         self.gpu_ref_clk = None   # частота, яку GPU сам тримав під навантаженням на «авто»
         self.perf_typical, self.tdp_bad = None, 0
         self.gpu_ref_w = []
+        self._sm_reset()          # плавність кадрів (1% low, ривки) — 0.90
+        self.sm_t = self.sm_level_t = self.sm_power_t = self.fg_adv_t = 0.0
+        self.sm_drops = 0
+        self.fg_advised, self.fg_advice_text = set(), ""
 
     def _restore_display(self):
         """Ліміт FPS / VRR — як було до гри, але лише якщо там і досі наше значення (Steam чи
@@ -685,7 +702,7 @@ class Plugin:
             decky.logger.info(f"гравець не грає {int(quiet)} с — {cap} FPS до першого руху")
         for _ in self.reader.read(self.game_started):
             pass                                 # кадри паузи не міряємо
-        self.reader.hw = []
+        self.reader.hw, self.reader.frames = [], []
         self.samples, self.tdp_samples, self.gpu_samples = [], [], []
         if quiet < 2:
             return self._idle_end(now)
@@ -1271,7 +1288,14 @@ class Plugin:
                          f"({', '.join(map(str, self.device['tiers']))}), щоб картинка йшла плавно")
 
     def _tdp_wanted(self):
-        """off — не керуємо; max — повна потужність; auto — шукаємо найтихішу сходинку, що тримає FPS."""
+        """off — не керуємо; max — повна потужність; auto — шукаємо найтихішу сходинку, що тримає FPS.
+        0.90: з MAKO при базі < 40 (без VRR) замість тихішої сходинки — повна: базу тримаємо ідеально рівно."""
+        want = self._tdp_wanted_raw()
+        if want == "auto" and self._fg_strict():
+            return "max"
+        return want
+
+    def _tdp_wanted_raw(self):
         if not self.pw.available:
             return "off"
         a = self.settings.get("auto_tdp", "off")
@@ -1652,6 +1676,8 @@ class Plugin:
             self.tdp_orig = {}                      # «керуємо»; сам знімок — у потоці io
             self._tdp_gen = getattr(self, "_tdp_gen", 0) + 1
         gen, pw = getattr(self, "_tdp_gen", 0), self.pw
+        if i != self.tdp_cur:
+            self._sm_mark("power")              # плавність на новій сходинці — з цієї миті
         self.tdp_cur, self.tdp_last = i, time.time()
 
         def give_up(why_log, power_user=False):
@@ -1767,7 +1793,7 @@ class Plugin:
         self.tdp_samples = []
         self.tdp_floor = -1
         self.tdp_ref = None
-        self.tdp_good = 0
+        self.tdp_good = self.tdp_edge = 0
         # профіль custom (TDP гравця) перевіряє перша задача _tdp_set у потоці io (знімок)
         if want == "off":
             if self.tdp_state != "off":
@@ -1781,6 +1807,7 @@ class Plugin:
         if want == "max":
             self.tdp_state = "max"
             self._tdp_set(top, "(підбір графіки — повна потужність)" if self.tuning
+                          else "(MAKO, база < 40 — повна потужність для рівних кадрів)" if self._fg_strict()
                           else "(зарядка — повна потужність)")
             return
         self.tdp_key = self._tdp_saved_key()
@@ -1890,7 +1917,8 @@ class Plugin:
                     self._on_loop(back)
                 self._run_io(job)
         elif self.hot and t >= 90 and self.hot_since and now - self.hot_since >= 30 and \
-                self.tdp_state in ("descending", "settled") and self.tdp_cur:
+                self.tdp_state in ("descending", "settled", "max") and self.tdp_cur:
+            # "max" (0.90: MAKO, база < 40 — повна потужність і від батареї) теж поступається перегріву
             self._tdp_set(self.tdp_cur - 1, f"(перегрів {t} °C)")
             self.tdp_state = "settled"           # без _tdp_save: перегрів — не властивість гри
             self.hot_since = now
@@ -1961,13 +1989,19 @@ class Plugin:
         if self.gpu_state in ("ref", "descending"):
             return                             # зараз підбирається частота GPU
         thr = self._tdp_threshold()
-        if thr and p10 < thr:
-            self.tdp_good = 0
+        sv = self._smooth_power()               # 0.90: плавність на цій сходинці (1% low, ривки)
+        rough = sv == "bad" and not (thr and p10 < thr)
+        if rough:
+            since = max(getattr(self, "sm_level_t", 0.0), getattr(self, "sm_power_t", 0.0))
+            decky.logger.info(f"живлення {self._tdp_label()}: p10 {p10:.0f} тримає, але кадри нерівні "
+                              f"({C.smooth_text(self._smooth(since))})")
+        if (thr and p10 < thr) or sv == "bad":
+            self.tdp_good = self.tdp_edge = 0
             self.tdp_bad = getattr(self, "tdp_bad", 0) + 1
             sharp = not self._vrr() and _med is not None and _med < self.base * 0.9
             if self.tdp_bad >= 2 or sharp:      # явне просідання — одразу, інакше два вікна
                 self.tdp_bad = 0
-                if not self._gpu_rescue("FPS просів"):
+                if not self._gpu_rescue("кадри нерівні" if rough else "FPS просів"):
                     self._tdp_rescue()
             return
         self.tdp_bad = 0
@@ -1976,13 +2010,23 @@ class Plugin:
             return                              # тихіше — лише після 3 рівних вікон поспіль
         if getattr(self, "hot", False):
             return
-        if self.tdp_state == "descending" and getattr(self, "sfg", 0) >= 2 and not self._vrr() \
-                and p10 < self.base - 0.5:
-            # генерація кадрів MAKO підсилює кожне просідання гри (29 замість 30 → рвані кадри):
-            # тихіше живлення лише з повним запасом, інакше лишаємось тут
+        if self.tdp_state == "descending" and sv is None and now - getattr(self, "sm_power_t", 0.0) < 90:
+            return                              # плавність на цій сходинці ще не заміряна — чекаємо (≤ 90 с)
+        # «на межі»: генерація кадрів MAKO підсилює кожне просідання гри (p10 29 при 30 → рвані кадри)
+        # або плавність не з запасом (0.90). Тихіше не йдемо; лишаємось тут лише після 2 вікон поспіль
+        # і без запису в пам'ять гри — одна важка сцена не фіксує рівень назавжди, наступна сесія спробує знову
+        fg_edge = getattr(self, "sfg", 0) >= 2 and not self._vrr() and p10 < self.base - 0.5
+        if self.tdp_state == "descending" and (fg_edge or sv == "mid"):
+            self.tdp_edge = getattr(self, "tdp_edge", 0) + 1
+            if self.tdp_edge < 2:
+                return
+            self.tdp_edge = 0
+            decky.logger.info(f"живлення {self._tdp_label()}: " +
+                              ("p10 нижче ліміту з MAKO" if fg_edge else "плавність на межі") +
+                              " — тихіше не йду (лише в цій сесії)")
             self.tdp_state = "settled"
-            self._tdp_save()
             return
+        self.tdp_edge = 0
         if self.tdp_state == "descending":
             self.tdp_good = 0
             nxt = self.tdp_cur - 1
@@ -2116,6 +2160,7 @@ class Plugin:
     def _gpu_wanted(self):
         return (self.gc.available and self.settings.get("auto_gpu_clock", True)
                 and self.phase in ("locked", "manual") and not self.tuning
+                and not self._fg_strict()           # MAKO, база < 40: повна частота — рівна база
                 and self.calib is None and self.tdp_state != "descending"
                 and not getattr(self, "power_user", False))
 
@@ -2143,6 +2188,8 @@ class Plugin:
             elif mhz != prev and gc.set_clock(mhz):
                 decky.logger.info(f"GPU → {mhz} МГц {why}")
         self._run_io(job)
+        if mhz != prev:
+            self._sm_mark("power")
         self.gpu_cur = mhz
         self.gpu_samples, self.gpu_t, self.gpu_bad = [], time.time(), 0
 
@@ -2238,16 +2285,18 @@ class Plugin:
         fps = [x[1] for x in self.gpu_samples]
         clk, cpu, load = self._gpu_hw(now)
         self.gpu_samples, self.gpu_t = [], now
+        ok, _med, _g = self._perf_window(now, self.GPU_WIN_S)
+        if not ok:
+            return                              # меню, завантаження, перші секунди — пропускаємо
         if self.gpu_cur is not None and cpu and cpu <= self.GPU_CPU_STARVED and load is not None and 30 <= load < 85:
-            # фіксована частота GPU «задушила» процесор (FPS падає, GPU простоює) — назад на авто
+            # фіксована частота GPU «задушила» процесор (FPS падає, GPU простоює) — назад на авто.
+            # 0.90: лише в чистій грі (після _perf_window) — меню, заставка чи пробудження після сну
+            # більше не вимикають ручну частоту для гри назавжди
             self.games.setdefault(str(self.appid), {})["gpu_starved"] = True
             self._gpu_set(None, f"(CPU {cpu:.0f} МГц — процесор задушено)")
             self.gpu_state = "settled"
             self._gpu_save()
             return
-        ok, _med, _g = self._perf_window(now, self.GPU_WIN_S)
-        if not ok:
-            return                              # меню, завантаження, перші секунди — пропускаємо
         p10, p5 = percentile(fps, 0.10), percentile(fps, 0.05)
         if self.gpu_state == "ref":
             if load is None or load < 80 or not clk:
@@ -2273,7 +2322,20 @@ class Plugin:
         starved = bool(cpu and cpu <= self.GPU_CPU_STARVED and (load is None or load < 85))
         if starved:
             holds = False
-        detail = f"p10 {p10:.0f}, p5 {p5:.0f}" + (f", CPU {cpu:.0f} МГц" if cpu else "")
+        sv = self._smooth_power()               # 0.90: нижча частота — лише з рівними кадрами
+        if sv == "bad":
+            holds = False
+        detail = f"p10 {p10:.0f}, p5 {p5:.0f}" + (f", CPU {cpu:.0f} МГц" if cpu else "") + \
+            (", кадри нерівні" if sv == "bad" else "")
+        if self.gpu_state == "descending" and holds and sv != "good" and self.gpu_cur is not None:
+            if sv is None and now - getattr(self, "sm_power_t", 0.0) < 90:
+                return                          # плавність на цій частоті ще не заміряна — чекаємо
+            if sv == "mid":
+                self.gpu_ok = self.gpu_cur      # тримає, але плавність на межі — нижче не йдемо
+                self.gpu_state = "settled"
+                self._gpu_save()
+                decky.logger.info(f"GPU {self.gpu_cur} МГц: плавність на межі — нижче не йду")
+                return
         if self.gpu_state == "descending":
             if not holds and self.gpu_bad < 1:
                 # одне погане вікно — може бути важча сцена; перевіряємо ще раз на тій самій частоті
@@ -2753,6 +2815,17 @@ class Plugin:
             return
         entry["last"] = {"level": entry["applied_level"], "p10": round(p10, 1),
                          "target": target, "t": int(time.time())}
+        if not lower_only:
+            # 0.90: сходинка проходить, лише якщо й кадри рівні — 1% low і ривки за всю чисту гру сесії
+            # (графіка за сесію не змінюється; ривки через підкачку не враховуються)
+            st = self._smooth(getattr(self, "game_started", 0.0), span=self.SM_KEEP_S)
+            v = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S)
+            if v is not None:
+                entry["last"].update(low1=round(st["low1"], 1), stut=round(st["stutters_min"], 1),
+                                     smooth=v != "bad")
+                if v == "bad":
+                    decky.logger.info(f"замір графіки: середнє тримає, але кадри нерівні ({C.smooth_text(st)}) "
+                                      f"при цілі {target}")
         g = getattr(self, "tm_gpu", [])
         if len(g) >= 3:
             entry["last"]["gpu"] = round(percentile(g, 0.5), 1)
@@ -2777,7 +2850,7 @@ class Plugin:
         old = self.games.get(key) or {}
         self.games[key] = {
             **{k: old[k] for k in ("tdp", "tdp_w", "tdp_fps", "eco", "gpu", "gpu_fail", "gpu_starved",
-                                   "drop_pending") if k in old},
+                                   "drop_pending", "fg_advice") if k in old},
             "base": base, "mult": mult,
             "native_p10": round(self.native_p10, 1),
             "device": self.device["id"], "updated": int(time.time()),
@@ -2798,6 +2871,7 @@ class Plugin:
 
     def _lock(self, base, mult, now, why, detail="", save=True):
         self.mon_avgs = []          # новий рівень — середнє рахуємо заново
+        self._sm_mark("level")      # і плавність теж
         old_out = self._out_fps() if self.phase == "locked" else 0
         self.base, self.mult = base, mult
         self.phase, self.phase_t, self.samples = "locked", now, []
@@ -2817,9 +2891,10 @@ class Plugin:
                 body = f"{detail}. {body}"
             self._notify(f"AutoFPS: {base * mult} FPS", body)
 
-    def _step_down(self, now, p10):
-        """Середнє за хвилину гри нижче цілі: на ОДИН рівень нижче. У пам'ять гри — лише якщо
-        таке саме зниження було і в попередній сесії (одна важка сцена не псує гру назавжди)."""
+    def _step_down(self, now, p10, why=None):
+        """Середнє за хвилину гри нижче цілі (або кадри стабільно нерівні — why): на ОДИН рівень нижче.
+        У пам'ять гри — лише якщо таке саме зниження було і в попередній сесії (одна важка сцена не
+        псує гру назавжди)."""
         tiers = self.device["tiers"]
         lower = [t for t in tiers if t < self.base]
         if self.device.get("tv") and not self.device.get("vrr"):
@@ -2830,7 +2905,7 @@ class Plugin:
         if self.session_drops >= 1 and p10 >= self.base * 0.75:
             self.message = f"Середнє {p10:.0f} FPS — трохи нижче {self.base}, рівень не міняю"
             return
-        why = f"Гра не тримала {self.base} FPS (у середньому {p10:.0f})"
+        why = why or f"Гра не тримала {self.base} FPS (у середньому {p10:.0f})"
         new = lower[-1]
         key = self._level_key()
         g = self.games.get(key) or {}
@@ -2994,12 +3069,14 @@ class Plugin:
         секунди після старту, меню без обмеження FPS (вище ліміту), завантаження (GPU не
         завантажений і FPS у рази нижчий за звичний)."""
         w = [x for x in self.samples if now - x[0] <= span]
+        return self._perf_check([x[1] for x in w], [x[2] for x in w if x[2] is not None], now)
+
+    def _perf_check(self, fps, gpus, now, learn=True):
+        """Тіло _perf_window для готового набору FPS / навантажень GPU (і для вікон плавності)."""
         if self._just_resumed(now) or now - getattr(self, "idle_back_t", 0) < 5:
             return False, 0.0, None
-        if now - self.game_started < self.SETTLE_S or len(w) < 10:
+        if now - self.game_started < self.SETTLE_S or len(fps) < 10:
             return False, None, None
-        fps = [x[1] for x in w]
-        gpus = [x[2] for x in w if x[2] is not None]
         med = percentile(fps, 0.5)
         gpu = sum(gpus) / len(gpus) if gpus else None
         cap = self._tm_cap()
@@ -3010,7 +3087,7 @@ class Plugin:
         typical = getattr(self, "perf_typical", None)
         if gpu is not None and gpu < 70 and typical and med < typical * 0.6:
             return False, med, gpu                       # завантаження / заставка
-        if gpu is not None and gpu >= 80:
+        if learn and gpu is not None and gpu >= 80:
             self.perf_typical = med if not typical else 0.8 * typical + 0.2 * med
         return True, med, gpu
 
@@ -3032,6 +3109,7 @@ class Plugin:
         # заміри зі старим множником — у смітник; замір графіки починається наново
         self.samples, self.tm_raw, self.tm_windows, self.tm_over = [], [], [], []
         self.tm_pending, self.cap_over = None, 0
+        self._sm_reset()
         self.manual_key = None
         target = C.quality_target(self.settings, self.device)
         self._modify_tune(self.appid, lambda x: x.update(target=target))
@@ -3242,7 +3320,7 @@ class Plugin:
                 self.frames_ok += fps >= 15
                 if self.tuning:
                     self.tm_raw.append((now, fps, gpu))
-            self.reader.hw = []
+            self.reader.hw, self.reader.frames = [], []
             self._tm_tick(now)
             self.message = "Керування FPS вимкнено" + (" · графіка підбирається" if self.tuning else "")
             return
@@ -3266,7 +3344,7 @@ class Plugin:
             for fps, gpu in self.reader.read(self.game_started):
                 self.frames_ok += fps >= 15
                 pass                      # вичитуємо лог, щоб не накопичувати кадри меню
-            self.reader.hw = []
+            self.reader.hw, self.reader.frames = [], []
             self.samples = []
             if self.phase != "waiting":
                 self.phase, self.phase_t = "waiting", now
@@ -3310,11 +3388,19 @@ class Plugin:
         for clk, cpu, load in self.reader.hw:
             self.gpu_hw.append((now, clk, cpu, load))
         self.reader.hw = []
+        if not idle_tail:
+            self.sm_frames = getattr(self, "sm_frames", []) + [(now, *f) for f in getattr(self.reader, "frames", [])]
+        self.reader.frames = []
         self._trim(now)
         T("множник MAKO", self._fg_watch, now)
         T("обмежувач", self._cap_check, now)
+        T("плавність", self._smooth_tick, now)
         T("підбір живлення", self._tdp_tick, now)
         T("частота GPU", self._gpu_tick, now)
+        try:
+            T("генерація кадрів", self._fg_advice_tick, now)
+        except Exception:  # noqa: BLE001
+            decky.logger.exception("порада про генерацію кадрів")
         T("меню гри", self._menu_tick, now)
         if self.appid and not getattr(self, "ue_checked", True) and now - self.game_started > 45:
             self.ue_checked = True
@@ -3335,6 +3421,7 @@ class Plugin:
             base = self.device["max_hz"] if vrr else int(mode)
             if self.phase != "manual" or getattr(self, "manual_key", None) != (mode, self.sfg):
                 self.manual_key = (mode, self.sfg)
+                self._sm_mark("level")
                 self.base, self.mult = base, (self.sfg if self.sfg >= 2 else 1)
                 # рівень — справжні кадри гри (генерацію ігноруємо); на екрані = рівень × множник
                 self.base = max(1, min(base, int(self.device["max_hz"]) // self.mult))
@@ -3496,6 +3583,11 @@ class Plugin:
             self.mon_avgs = []
             self._step_down(now, minute)
             return
+        # 0.90: середнє тримає, а кадри стабільно нерівні (1% low / ривки) кілька вікон поспіль
+        if self._smooth_monitor(now, minute):
+            self.samples = [s for s in self.samples if now - s[0] <= 1]
+            return
+        rough = getattr(self, "sm_bad", 0) > 0
 
         # Запас по GPU — пробуємо вищий рівень (не частіше ніж раз на 3 хв)
         if gpu_avg is not None and gpu_avg < 55 and \
@@ -3503,11 +3595,222 @@ class Plugin:
             self.idle_windows += 1
         else:
             self.idle_windows = 0
-        if self.idle_windows >= 6 and self.up_tries < 3 and \
+        if self.idle_windows >= 6 and self.up_tries < 3 and not rough and \
                 now - self.last_probe > 180 * (2 ** self.up_tries) and self.sfg < 2:
             self.up_tries += 1
             self._start_probe(now, upgrade=True)
         self.samples = [s for s in self.samples if now - s[0] <= 1]
+
+    # ---------------- плавність кадрів (0.90): 1% low і ривки, а не лише середній FPS
+    # Скарга Stellar Blade (30 FPS + MAKO ×2): середнє 29 при цілі 30 вважалось «тримає», живлення
+    # знижувалось, а генерація підсилювала кожне просідання гри. Тепер рішення зважають і на плавність.
+    SM_WIN_S = 10          # вікно: «чиста гра» чи ні (меню, завантаження, пауза — геть)
+    SM_KEEP_S = 600        # чисті кадри — до 10 хв (замір сходинки графіки — за всю сесію)
+    SM_SPAN_S = 120        # плавність для рішень — за останні 2 хв чистої гри
+    SM_MIN_S = 30          # менше чистої гри на цьому рівні — за плавністю не вирішуємо
+    SM_EVAL_S = 30         # моніторинг і поради: оцінка раз на 30 с…
+    SM_EVAL_SPAN = 60      # …за останню хвилину (1-ше і 3-тє вікна поспіль не перетинаються: одна важка
+    SM_EVAL_MIN = 40       #   сцена не дає трьох «нерівно» поспіль); у хвилині — щонайменше 40 с чистої гри
+    SM_BAD_WINDOWS = 3     # стільки вікон поспіль «нерівно» — діємо («на межі» лічильник не скидає)
+    SM_TUNE_MIN_S = 60     # вирок плавності сходинці графіки — лише за ≥ 1 хв чистої гри
+    FG_ADVICE_MIN_S = 90   # порада про генерацію кадрів — після ≥ 1,5 хв чистої гри на цьому рівні
+    FG_ADVICE_DAYS = 3     # та сама порада для гри — не частіше
+    FG_TRY40_GPU = 60      # при 30 + MAKO GPU завантажений не більше — схоже, потягне 40 (з запасом на MAKO)
+
+    def _sm_mark(self, kind="level"):
+        """Ліміт (level) або живлення / частота GPU (power) змінились — плавність міряємо з цієї миті."""
+        now = time.time()
+        if kind == "level":
+            self.sm_level_t = now
+            self.sm_bad = self.fg_bad = 0
+        self.sm_power_t = now
+
+    def _sm_reset(self):
+        self.sm_frames, self.sm_clean, self.sm_gpu = [], [], []
+        self.sm_bad = self.fg_bad = 0
+
+    def _smooth_tick(self, now):
+        """Раз на 10 с: кадри вікна — у «чисту гру», якщо це гра (той самий фільтр, що й для рішень про
+        живлення: не меню без ліміту, не завантаження, не перші секунди, не після сну), інакше геть.
+        Фаза probe (без ліміту), очікування кнопки, пауза, ліміт гравця зі швидкого меню — не рахуються."""
+        if now - getattr(self, "sm_t", 0.0) < self.SM_WIN_S:
+            return
+        self.sm_t = now
+        fr, self.sm_frames = getattr(self, "sm_frames", []), []
+        clean = [x for x in getattr(self, "sm_clean", []) if now - x[0] <= self.SM_KEEP_S]
+        self.sm_gpu = [x for x in getattr(self, "sm_gpu", []) if now - x[0] <= self.SM_KEEP_S]
+        if self.phase in ("locked", "manual") and len(fr) >= 20 and not getattr(self, "idle", False) \
+                and getattr(self, "limit_user", None) is None:
+            fps = [1000.0 / x[1] for x in fr]
+            gpus = [x[4] for x in fr if x[4] is not None]
+            ok, med, gpu = self._perf_check(fps, gpus, now, learn=False)
+            if ok:
+                clean.extend(fr)
+                self.sm_gpu.append((now, gpu, med))
+        self.sm_clean = clean
+
+    def _smooth(self, since=0.0, span=None, now=None):
+        """Метрики плавності чистої гри з моменту since (не довше span с)."""
+        now = time.time() if now is None else now
+        span = span or self.SM_SPAN_S
+        fr = [x[1:4] for x in getattr(self, "sm_clean", []) if x[0] >= since and now - x[0] <= span]
+        return C.smooth_stats(fr, getattr(self, "base", 0))
+
+    def _fg_strict(self, base=None):
+        """MAKO генерує кадри, а база нижча за 40 (без VRR): базу тримаємо ідеально рівно — повне
+        живлення замість тихішого, суворіший поріг 1% low (кожен довгий кадр генерація розтягує)."""
+        b = int(base if base is not None else (getattr(self, "base", 0) or 0))
+        return getattr(self, "sfg", 0) >= 2 and 0 < b < C.FG_MIN_BASE and not self._vrr()
+
+    def _smooth_power(self):
+        """Плавність на поточних ліміті, живленні й частоті GPU: None | good | mid | bad.
+        У VRR (без ліміту) 1% low з лімітом не порівнюємо — частота екрана йде за грою, лише ривки."""
+        since = max(getattr(self, "sm_level_t", 0.0), getattr(self, "sm_power_t", 0.0))
+        st = self._smooth(since)
+        if self._vrr():
+            return C.smooth_verdict(st, self.base, use_low=False, min_secs=self.SM_MIN_S)
+        return C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_MIN_S)
+
+    def _smooth_monitor(self, now, minute):
+        """Моніторинг «Авто»: середнє тримає, а кадри нерівні кілька вікон поспіль — спершу повертаємо
+        потужність, потім рівень нижче (раз за сесію). True — діяли."""
+        if now - getattr(self, "sm_mon_t", 0.0) < self.SM_EVAL_S:
+            return False
+        self.sm_mon_t = now
+        st = self._smooth(max(getattr(self, "sm_level_t", 0.0), now - self.SM_EVAL_SPAN), now=now)
+        v = C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_EVAL_MIN)
+        if v == "bad":
+            self.sm_bad = getattr(self, "sm_bad", 0) + 1
+        elif v == "good":
+            self.sm_bad = 0
+        if getattr(self, "sm_bad", 0) < self.SM_BAD_WINDOWS or self.gpu_state in ("ref", "descending"):
+            return False
+        self.sm_bad = 0
+        why = f"кадри нерівні ({C.smooth_text(st)})"
+        decky.logger.info(f"плавність: {why} при ліміті {self.base}")
+        if self._gpu_rescue(why) or self._tdp_rescue():
+            return True
+        if getattr(self, "sm_drops", 0) >= 1 or getattr(self, "session_drops", 0) >= 1:
+            self.message = f"Кадри нерівні при {self.base} FPS ({C.smooth_text(st)}) — рівень уже знижував"
+            return False
+        self.sm_drops = getattr(self, "sm_drops", 0) + 1
+        self.mon_avgs = []
+        self._step_down(now, minute, why=f"Гра не тримала {self.base} FPS рівно ({C.smooth_text(st)})")
+        return True
+
+    # ---------------- генерація кадрів MAKO: має сенс від стабільних 40 FPS гри
+
+    def _fg_advise(self, kind, title, body):
+        """Порада про генерацію кадрів: раз за сесію і не частіше ніж раз на FG_ADVICE_DAYS для гри."""
+        done = getattr(self, "fg_advised", None)
+        if done is None:
+            done = self.fg_advised = set()
+        if kind in done:
+            return False
+        done.add(kind)
+        g = self.games.setdefault(str(self.appid), {})
+        adv = g.get("fg_advice") if isinstance(g.get("fg_advice"), dict) else {}
+        if time.time() - float(adv.get(kind, 0) or 0) < self.FG_ADVICE_DAYS * 86400:
+            return False
+        adv[kind] = int(time.time())
+        g["fg_advice"] = adv
+        _save_json(GAMES_FILE, self.games)
+        self.fg_advice_text = body
+        self._notify(title, body)
+        return True
+
+    def _fg_rough(self, st):
+        """Навіть ліміт з генерацією кадрів не рівний на повному живленні: графіку на сходинку нижче
+        з наступного запуску (автопідбір), а якщо нікуди — порада вимкнути генерацію."""
+        if self.tuning:
+            return                                  # підбір графіки іде: вирок плавності запише сам замір
+        e = self._tune_entry() or {}
+        steps = int(e.get("steps") or 0)
+        lvl = int(e.get("level", 0) or 0)
+        can = bool(self.settings.get("autotune") and steps and e.get("applied_level") is not None
+                   and not self.device.get("tv") and not e.get("ineffective") and not e.get("disabled")
+                   and not e.get("user_override") and lvl < steps - 1)
+        txt = C.smooth_text(st)
+        if can:
+            target = C.quality_target(self.settings, self.device)
+
+            def fn(x):
+                x["rough"] = sorted(set(int(v) for v in x.get("rough", [])) | {lvl})
+                x.pop("converged", None)
+                x["last"] = {"level": lvl, "p10": round(st["avg"], 1), "target": target, "t": int(time.time()),
+                             "smooth": False, "low1": round(st["low1"], 1), "stut": round(st["stutters_min"], 1)}
+            if self._modify_tune(self.appid, fn):
+                decky.logger.info(f"плавність: сходинка {lvl + 1} нерівна з MAKO ({txt}) — підбір графіки знову")
+                self._fg_advise("rough_tune", "AutoFPS: кадри нерівні — знижу графіку",
+                                f"{self.base} FPS гри з генерацією ×{self.sfg} ідуть нерівно ({txt}). З наступного "
+                                "запуску графіка на сходинку нижча — перезапусти гру. Або вимкни генерацію у вкладці MAKO")
+                return
+        self._fg_advise("rough_off", "AutoFPS: генерація кадрів не допомагає",
+                        f"{self.base} FPS гри нерівні навіть на повному живленні ({txt}). Генерація ×{self.sfg} "
+                        "підсилює кожне просідання — вимкни її у вкладці MAKO або знизь ліміт FPS")
+
+    def _fg_advice_tick(self, now):
+        """Генерація кадрів MAKO ×2 має сенс, коли база стабільна ≥ 40 FPS (1% low ≥ 36). Множник і саму
+        генерацію змінює лише гравець (вкладка MAKO; вимкнення потребує перезапуску гри), ліміт FPS, вибраний
+        вручну, — теж лише гравець: AutoFPS не перемикає їх мовчки, а радить."""
+        if getattr(self, "sfg", 0) < 2 or self.phase not in ("manual", "locked") or not self.appid:
+            return
+        if now - getattr(self, "fg_adv_t", 0.0) < self.SM_EVAL_S:
+            return
+        self.fg_adv_t = now
+        since = getattr(self, "sm_level_t", 0.0)
+        total = self._smooth(since, span=180, now=now)   # уся чиста гра на цьому рівні (до 3 хв)
+        if total["secs"] < self.FG_ADVICE_MIN_S:
+            return
+        st = self._smooth(max(since, now - self.SM_EVAL_SPAN), now=now)   # вирок — за останню хвилину
+        if st["secs"] < self.SM_EVAL_MIN:
+            return
+        m, base = int(self.sfg), int(self.base or 0)
+        if self._vrr():
+            # VRR: база — скільки гра дає насправді; нижче 40 генерація більше шкодить, ніж допомагає
+            low = st["avg"] < C.FG_MIN_BASE * 0.97 or st["low1"] < C.FG_MIN_LOW * 0.97
+            good = st["avg"] >= C.FG_MIN_BASE * 1.03 and st["low1"] >= C.FG_MIN_LOW
+            self.fg_bad = getattr(self, "fg_bad", 0) + 1 if low else (0 if good else getattr(self, "fg_bad", 0))
+            if self.fg_bad >= self.SM_BAD_WINDOWS:
+                self._fg_advise("vrr_low", "AutoFPS: генерації кадрів замало FPS гри",
+                                f"Гра дає ~{st['avg']:.0f} FPS (1% low {st['low1']:.0f}), а генерації ×{m} потрібно "
+                                f"від {C.FG_MIN_BASE} рівних. Знизь графіку або вимкни генерацію у вкладці MAKO")
+            return
+        strict = self._fg_strict()
+        v = C.smooth_verdict(st, base, strict=strict, min_secs=self.SM_EVAL_MIN)
+        if v == "bad":
+            self.fg_bad = getattr(self, "fg_bad", 0) + 1
+        elif v == "good":
+            self.fg_bad = 0
+        levels = len(getattr(self.pw, "levels", []) or [])
+        top = self.tdp_state in ("off", "max") or self.tdp_cur is None or self.tdp_cur >= levels - 1
+        if v == "bad" and self.fg_bad >= self.SM_BAD_WINDOWS and top and self.gpu_cur is None:
+            self._fg_rough(st)                     # (3) навіть ліміт не рівний на повній потужності
+            return
+        if not strict:
+            return
+        tvfix = self.device.get("tv") and not self.device.get("vrr")
+        if not self._mode().isdigit():
+            if tvfix:
+                return                              # ТВ без VRR: 40 × 2 не ділить частоту — 30 → 60 і є рівний вибір
+            # «Авто» з MAKO: база нижче 40 — генерація радше шкодить (затримка, артефакти, ривки)
+            self._fg_advise("auto_low", f"AutoFPS: {base} FPS гри — замало для генерації",
+                            f"Гра тримає {base} FPS, а генерації ×{m} потрібно від {C.FG_MIN_BASE} рівних. "
+                            "Плавніше може бути без неї: вимкни генерацію у вкладці MAKO")
+            return
+        # (2) ліміт вибрано вручну й тримається рівно, GPU має запас — порада спробувати 40
+        hz = int(self.device.get("max_hz") or 60)
+        fits = (bool(self.device.get("vrr")) and not tvfix and C.FG_MIN_BASE * m <= hz) or \
+            bool(tvfix and hz % (C.FG_MIN_BASE * m) == 0)
+        gpus = [x[1] for x in getattr(self, "sm_gpu", []) if x[0] >= since and x[1] is not None]
+        gpu = percentile(gpus, 0.5) if len(gpus) >= 6 else None
+        tv = C.smooth_verdict(total, base, strict=True, min_secs=self.FG_ADVICE_MIN_S)
+        if v == "good" and tv == "good" and fits and gpu is not None and gpu <= self.FG_TRY40_GPU and \
+                total["avg"] >= base * 0.97:
+            self._fg_advise("try40", f"AutoFPS: спробуй {C.FG_MIN_BASE} + MAKO",
+                            f"Гра тримає {base} FPS рівно, GPU зайнятий лише на ~{gpu:.0f} % — схоже, потягне "
+                            f"{C.FG_MIN_BASE}. Ліміт {C.FG_MIN_BASE} з генерацією ×{m} ({C.FG_MIN_BASE * m} на екрані) — "
+                            f"плавніше й менша затримка. Змінити: ліміт {C.FG_MIN_BASE} в AutoFPS")
 
     # ---------------- API for frontend
 
@@ -3561,7 +3864,21 @@ class Plugin:
             "game_update": getattr(self, "game_update", None),
             "graphics_target": C.quality_target(eff, self.device),
             "graphics_target_why": C.quality_target_why(eff, self.device),
+            "smooth": self._smooth_status(),
+            "fg_advice": getattr(self, "fg_advice_text", "") or "",
         }
+
+    def _smooth_status(self):
+        """Плавність для меню: середнє, 1% low, ривки за останні 2 хв чистої гри на цьому рівні."""
+        if not getattr(self, "appid", None) or self.phase not in ("locked", "manual"):
+            return None
+        st = self._smooth(getattr(self, "sm_level_t", 0.0))
+        if st["secs"] < self.SM_MIN_S:
+            return None
+        v = C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_MIN_S,
+                             use_low=not self._vrr())
+        return {"avg": round(st["avg"], 1), "low1": round(st["low1"], 1),
+                "stutters_min": round(st["stutters_min"], 1), "verdict": v, "secs": int(st["secs"])}
 
     def _battery_info(self):
         """Вати системи (згладжено ~1 хв) і скільки ще протримається батарея при такому споживанні."""
@@ -3625,7 +3942,7 @@ class Plugin:
             return {"ok": False, "message": "Спершу запусти гру з AutoFPS"}
 
         def fn(e):
-            for k in ("history", "failed", "ok", "converged", "ineffective", "last",
+            for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last",
                       "user_override", "applied_values", "start_scaled", "track",
                       "native_result", "lowres_done", "from_community",
                       "disabled", "restore_pending"):

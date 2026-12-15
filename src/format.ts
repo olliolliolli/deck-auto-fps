@@ -87,3 +87,9 @@ export function gamePickerOptions(games: Game[], running: number | null): GameOp
   const shown = new Set(top.map((o) => o.data));
   return [...top, ...games.filter((g) => !shown.has(g.appid)).map((g) => ({ data: g.appid, label: lbl(g), group: "Усі ігри" }))];
 }
+
+/** Плавність кадрів для меню: «Кадри: рівно · 1% low 39 · ривків ~1/хв». */
+export function smoothText(sm: { low1: number; stutters_min: number; verdict: "good" | "mid" | "bad" | null }): string {
+  const v = sm.verdict === "good" ? "рівно" : sm.verdict === "bad" ? "нерівно" : sm.verdict === "mid" ? "на межі" : "";
+  return ["Кадри" + (v ? `: ${v}` : ""), `1% low ${Math.round(sm.low1)}`, `ривків ~${Math.round(sm.stutters_min)}/хв`].join(" · ");
+}

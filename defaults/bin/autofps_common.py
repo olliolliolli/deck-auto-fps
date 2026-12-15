@@ -193,6 +193,107 @@ def percentile(values, p):
     return s[lo] + (s[hi] - s[lo]) * (k - lo)
 
 
+# ---------------------------------------------------------------- плавність кадрів
+# MangoHud (log_interval=250) пише в CSV кожні 250 мс час ОСТАННЬОГО кадру гри (frametime, мс;
+# fps = 1000/frametime) — це вибірка окремих кадрів (~4 на секунду), а не середнє за інтервал.
+# Шар MangoHud стоїть перед MAKO — у CSV лише справжні кадри гри (з MAKO ×2 при ліміті 30 — 33,3 мс).
+# Тому: перцентилі часу кадру за 1–3 хв — чесна оцінка розподілу кадрів (1% low), а короткий ривок
+# потрапляє у вибірку з імовірністю ≈ (час кадру)/(250 мс): кількість ривків оцінюємо з поправкою,
+# а рішення ухвалюємо лише за кількох помічених подій (одна випадкова вибірка — не вирок).
+SMOOTH_INTERVAL_MS = 250.0    # log_interval обгортки
+SMOOTH_LOW_RATIO = 0.85       # 1% low ≥ 85 % ліміту (30 → 25,5 FPS, кадр ≤ 39 мс; 40 → 34; 60 → 51)
+SMOOTH_LOW_RATIO_FG = 0.90    # з MAKO при базі < 40: кожен довгий кадр гри генерація розтягує на кілька
+SMOOTH_GOOD_MARGIN = 0.05     # «добре» — на 5 % вище порогу (гістерезис: між ними — «на межі»)
+STUTTER_MAX_MIN = 6.0         # ривків за хвилину (оцінка) — більше вже помітно як «рвано»
+STUTTER_MIN_EVENTS = 3        # …і щонайменше 3 помічені події у вибірці — інакше це шум вибірки
+HITCH_RATIO = 2.0             # ривок: кадр довший за 2× медіану вікна…
+HITCH_ADD_MS = 8.0            # …і за кадр цілі + 8 мс (без цього 10 мс при 200 FPS меню — «ривок»)
+FG_MIN_BASE = 40              # генерація ×2 має сенс від стабільних 40 FPS гри…
+FG_MIN_LOW = 36               # …з 1% low ≥ 36 (кадр ≤ 28 мс — менше артефактів і затримки)
+
+
+def smooth_stats(frames, base_fps=0, interval_ms=SMOOTH_INTERVAL_MS):
+    """Метрики плавності за вибіркою кадрів: frames — [час кадру мс] або [(мс, mem, rep)], де
+    mem — кадр під час сплеску підкачки (ривок через пам'ять, не через «не тягне»), rep — значення
+    повторилось у наступному рядку (гра не показала жодного кадру ≥ 250 мс — зависання).
+
+    Повертає: n, secs (скільки секунд гри охоплює вибірка), avg (середній FPS = 1000/середній кадр),
+    low1 (1% low = 1000/99-й перцентиль кадру, без ривків через підкачку), med_ft, p95_ft, std_ft,
+    events (помічені ривки), events_mem (з них через підкачку — не враховуються), stutters_min
+    (оцінка ривків за хвилину: короткі × 250 мс / медіана кадру, зависання — як є)."""
+    rows = []
+    for f in frames or []:
+        if isinstance(f, (tuple, list)):
+            ft, mem, rep = float(f[0]), bool(f[1]) if len(f) > 1 else False, bool(f[2]) if len(f) > 2 else False
+        else:
+            ft, mem, rep = float(f), False, False
+        if 0 < ft < 5000:
+            rows.append((ft, mem, rep))
+    out = {"n": len(rows), "secs": len(rows) * interval_ms / 1000.0, "avg": 0.0, "low1": 0.0,
+           "med_ft": 0.0, "p95_ft": 0.0, "std_ft": 0.0, "events": 0, "events_mem": 0, "stutters_min": 0.0}
+    if not rows:
+        return out
+    fts = [r[0] for r in rows]
+    med = percentile(fts, 0.5)
+    base_ft = 1000.0 / base_fps if base_fps and base_fps > 0 else med
+    thr = max(HITCH_RATIO * med, base_ft + HITCH_ADD_MS)
+    short = long_ = mem_ev = 0
+    excl = set()
+    i = 0
+    while i < len(rows):
+        if not (rows[i][0] > thr or rows[i][2]):
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(rows) and (rows[j + 1][0] > thr or rows[j + 1][2]):
+            j += 1
+        ev = rows[i:j + 1]
+        if any(r[1] for r in ev):
+            mem_ev += 1                      # підкачка: не «не тягне» — ні в ривки, ні в 1% low
+            excl.update(k for k in range(i, j + 1) if rows[k][0] > thr)
+        elif any(r[2] or r[0] >= interval_ms for r in ev):
+            long_ += 1                       # зависання ≥ 250 мс видно завжди
+        else:
+            short += 1
+        i = j + 1
+    kept = [rows[k][0] for k in range(len(rows)) if k not in excl] or fts
+    mean = sum(fts) / len(fts)
+    out.update(
+        avg=1000.0 / mean if mean > 0 else 0.0,
+        low1=1000.0 / percentile(kept, 0.99),
+        med_ft=med, p95_ft=percentile(kept, 0.95),
+        std_ft=(sum((x - mean) ** 2 for x in fts) / len(fts)) ** 0.5,
+        events=short + long_, events_mem=mem_ev)
+    # короткий ривок помічаємо з імовірністю ≈ медіана кадру / інтервал (його час видно до наступного)
+    est = short * max(1.0, interval_ms / max(med, 1.0)) + long_
+    out["stutters_min"] = est * 60.0 / out["secs"] if out["secs"] else 0.0
+    return out
+
+
+def smooth_verdict(st, target, strict=False, min_secs=30.0, use_low=True):
+    """Плавність відносно цілі (FPS гри): None — замало чистої гри, "bad" — 1% low нижче порогу або
+    часті ривки, "good" — з запасом, "mid" — на межі (рішення не змінюємо: гістерезис).
+    use_low=False — лише ривки (VRR: без ліміту 1% low з ціллю не порівнюємо)."""
+    if not st or (use_low and not target) or st.get("secs", 0) < min_secs:
+        return None
+    ratio = SMOOTH_LOW_RATIO_FG if strict else SMOOTH_LOW_RATIO
+    low, stut, ev = st.get("low1", 0.0), st.get("stutters_min", 0.0), st.get("events", 0)
+    low_bad = use_low and low < target * ratio
+    low_good = not use_low or low >= target * min(0.99, ratio + SMOOTH_GOOD_MARGIN)
+    if low_bad or (stut > STUTTER_MAX_MIN and ev >= STUTTER_MIN_EVENTS):
+        return "bad"
+    if low_good and (stut <= STUTTER_MAX_MIN / 2 or ev < STUTTER_MIN_EVENTS - 1):
+        return "good"
+    return "mid"
+
+
+def smooth_text(st):
+    """Коротко для журналу / сповіщень: «1% low 27, ривків ~4/хв»."""
+    if not st or not st.get("n"):
+        return "немає даних плавності"
+    return f"середнє {st['avg']:.0f}, 1% low {st['low1']:.0f}, ривків ~{st['stutters_min']:.0f}/хв"
+
+
 DRM = "/sys/class/drm"
 
 
