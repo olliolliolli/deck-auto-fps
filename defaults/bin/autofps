@@ -297,6 +297,7 @@ if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ]; th
       sleep 1
     done
     sleep 2
+    [ -f "$HOME/.cache/autofps/current.json" ] && exit 0   # гру вже запустили знову — реєстр не чіпаємо
     timeout 10 python3 "$0" restore "$@"
   ' "$DIR/res_fix.py" "$APPID" "$@" >>"$LOG" 2>&1 </dev/null
 fi
@@ -323,5 +324,8 @@ if [ "$IS_LAUNCHER" = 0 ] && [ "$DUR" -lt "$FAST_EXIT" ] && [ "${FAST_N:-0}" -ge
   fi
   printf '{"appid":"%s","t":%d,"from":"%s","to":"%s","dur":%d,"rc":%d}\n' \
     "$APPID" "$(date +%s)" "$MODE" "$NEXT" "$DUR" "$RC" >"$CACHE/last_crash.json"
+fi
+if grep -q "\"pid\":$$," "$CACHE/current.json" 2>/dev/null; then
+  mv -f "$CACHE/current.json" "$CACHE/last_game.json" 2>/dev/null
 fi
 exit $RC

@@ -99,12 +99,22 @@ class ReviewSafety(Base):
     def test_lsfg_launcher_kept_if_used(self):
         h = self.home
         os.makedirs(os.path.join(h, "homebrew", "plugins", "AutoFPS"))
+        os.makedirs(os.path.join(h, "homebrew", "settings", "decky-lsfg-vk"))   # слід саме плагіна Decky
         self.put(h, {"lsfg": b"#!/bin/sh", ".config/lsfg-vk/conf.toml": b"x",
                      ".local/share/Steam/userdata/1/config/localconfig.vdf":
                          b'"apps" { "10" { "LaunchOptions" "~/lsfg %command%" } }'})
         hlx.cleanup_leftovers(lambda m: None)
         self.assertTrue(os.path.exists(os.path.join(h, "lsfg")))   # гра ще його кличе
         self.assertFalse(os.path.exists(os.path.join(h, ".config", "lsfg-vk")))
+
+    def test_standalone_lsfg_vk_kept(self):
+        # 0.90: окремий lsfg-vk (без слідів плагіна decky-lsfg-vk) — не чіпаємо
+        h = self.home
+        os.makedirs(os.path.join(h, "homebrew", "plugins", "AutoFPS"))
+        self.put(h, {".config/lsfg-vk/conf.toml": b"x", ".local/lib/liblsfg-vk.so": b"x", "HelixSR/x": b"x"})
+        hlx.cleanup_leftovers(lambda m: None)
+        for rel in (".config/lsfg-vk/conf.toml", ".local/lib/liblsfg-vk.so", "HelixSR/x"):
+            self.assertTrue(os.path.exists(os.path.join(h, rel)), rel)
 
     def test_foreign_optiscaler_kept(self):
         g = os.path.join(self.tmp, "lib", "common", "F")

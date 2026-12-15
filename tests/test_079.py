@@ -34,7 +34,9 @@ class PresetHlx(unittest.TestCase):
         self.p.PRESETS_DONE = os.path.join(self.tmp, "done.json")
         self.p.appid, self.p.events = None, []
         self.calls = []
-        self.orig = (main.H.install, main.H.load_game, main.H.installed_version)
+        self.orig = (main.H.install, main.H.load_game, main.H.installed_version, main.H.assess)
+        self.ac = ""
+        main.H.assess = lambda a, inst, name="": {"anticheat": self.ac}
         self.games = {}
         main.H.install = lambda a, inst, name, log, risk=False, offline=False: self.calls.append((a, risk)) or {}
         main.H.load_game = lambda a: self.games.get(a, {})
@@ -42,14 +44,22 @@ class PresetHlx(unittest.TestCase):
         self.p._game_info = lambda a: (a, "/games/sm2", "Space Marine 2")
 
     def tearDown(self):
-        main.H.install, main.H.load_game, main.H.installed_version = self.orig
+        main.H.install, main.H.load_game, main.H.installed_version, main.H.assess = self.orig
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_once_with_risk(self):
+    def test_once_without_risk(self):
         self.p._preset_hlx("2183900")
-        self.assertEqual(self.calls, [("2183900", True)])
+        self.assertEqual(self.calls, [("2183900", False)])           # 0.90: згоду на ризик не обходимо
         self.p._preset_hlx("2183900")                                  # вдруге — ні
         self.assertEqual(len(self.calls), 1)
+
+    def test_anticheat_only_manual(self):
+        self.ac = "Easy Anti-Cheat"
+        self.p._preset_hlx("2183900")
+        self.assertEqual(self.calls, [])
+        done = main._load_json(self.p.PRESETS_DONE, {})
+        self.assertFalse(done["2183900:hlx"]["ok"])                   # більше сам не пробує
+        self.assertTrue(any("лише вручну" in str(e) for e in self.p.events))
 
     def test_not_after_user_disabled_and_not_other_games(self):
         self.p._preset_hlx_off("2183900")

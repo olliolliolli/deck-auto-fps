@@ -31,6 +31,18 @@ STD_16_9 = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)]
 STD_16_10 = [(1280, 800), (1440, 900), (1680, 1050), (1920, 1200), (2560, 1600)]
 
 
+def _write_atomic(path, lines):
+    """Реєстр префікса / налаштування гри — атомарно: обрив (timeout) не лишить обрізаний файл."""
+    mode = os.stat(path).st_mode & 0o7777
+    tmp = path + ".autofps.tmp"
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.writelines(lines)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
 def panel_size(drm=None):
     drm = drm or C.DRM
     for p in sorted(glob.glob(os.path.join(drm, "card*-eDP-*", "modes"))):
@@ -128,8 +140,7 @@ def fix_reg(path, scr, appid=None, res_file=None, log=print):
             lines[a:b] = part
             changed = True
     if changed:
-        with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
-            f.writelines(lines)
+        _write_atomic(path, lines)
     return changed
 
 
@@ -146,8 +157,7 @@ def fix_ini(path, scr, appid=None, res_file=None, log=print):
             lines[a:b] = part
             changed = True
     if changed:
-        with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
-            f.writelines(lines)
+        _write_atomic(path, lines)
     return changed
 
 
@@ -164,8 +174,7 @@ def fix_feral(path, scr, appid=None, res_file=None, log=print):
             lines[a:b] = part
             changed = True
     if changed:
-        with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
-            f.writelines(lines)
+        _write_atomic(path, lines)
     return changed
 
 

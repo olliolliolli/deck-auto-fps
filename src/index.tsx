@@ -2478,6 +2478,7 @@ export default definePlugin(() => {
       /* старий Steam без цієї функції */
     }
   };
+  const DOCK_PREV = "autofps_dock_prev";   // {appid: [було до ТВ, поставив AutoFPS]}
   const dockSync = async () => {
     let d: DisplayState;
     try {
@@ -2492,14 +2493,50 @@ export default definePlugin(() => {
     const first = dockKey === null;
     dockKey = key;
     const target = key ? d.games : d.handheld;
+    // своя роздільність гравця з властивостей гри в Steam (напр. 1280×800) — не губимо:
+    // на ТВ не чіпаємо гри з власним значенням, після ТВ повертаємо те, що стояло до нас
+    let prev: Record<string, [string, string]> = {};
+    try {
+      prev = JSON.parse(localStorage.getItem(DOCK_PREV) || "{}");
+    } catch {
+      prev = {};
+    }
+    const getRes = async (id: string): Promise<string | null> => {
+      try {
+        return String(await Promise.resolve(SteamClient.Apps.GetResolutionOverrideForApp(Number(id))));
+      } catch {
+        return null;
+      }
+    };
     let n = 0;
-    for (const [id, r] of Object.entries(target)) {
+    for (const [id, r0] of Object.entries(target)) {
+      let r = r0;
+      const ours = !!d.handheld[id] && d.handheld[id] !== "Default";   // роздільність, яку веде AutoFPS
+      if (key) {
+        const was = await getRes(id);
+        if (was && was !== "Default" && !ours && !(id in prev)) continue;   // вибір гравця
+        if (!(id in prev)) prev[id] = [was ?? "Default", r];
+        else prev[id][1] = r;
+      } else if (id in prev) {
+        const [was, set] = prev[id];
+        const cur = await getRes(id);
+        delete prev[id];
+        if (cur && cur !== set) continue;                 // гравець змінив її сам, поки був ТВ
+        if (!ours) r = was;
+      } else if (!ours) {
+        continue;                                         // не ми ставили на ТВ — не чіпаємо
+      }
       try {
         SteamClient.Apps.SetAppResolutionOverride(Number(id), r);
         n++;
       } catch {
         /* гру видалено */
       }
+    }
+    try {
+      localStorage.setItem(DOCK_PREV, JSON.stringify(prev));
+    } catch {
+      /* сховище недоступне */
     }
     if (!key) await displayRestored().catch(() => false);
     if (first && !key) return;

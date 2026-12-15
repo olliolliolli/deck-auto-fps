@@ -41,6 +41,7 @@ C.set_home(decky.DECKY_USER_HOME)
 HOME = C.HOME
 CFG_DIR, CACHE_DIR, LOG_DIR = C.CFG_DIR, C.CACHE_DIR, C.LOG_DIR
 CURRENT_FILE, SETTINGS_FILE, GAMES_FILE = C.CURRENT_FILE, C.SETTINGS_FILE, C.GAMES_FILE
+LAST_GAME_FILE = os.path.join(os.path.dirname(C.CURRENT_FILE), "last_game.json")   # обгортка після гри
 TUNE_FILE, PROFILES_DIR = C.TUNE_FILE, C.PROFILES_DIR
 APPS_FILE = os.path.join(CFG_DIR, "apps.json")
 # Обмежувач FPS усередині MangoHud (обгортка підключає цей файл; MangoHud стежить за ним через
@@ -3080,10 +3081,14 @@ class Plugin:
         cur = _load_json(CURRENT_FILE, None)
         if not cur:
             return None
-        pid = int(cur.get("pid", 0))
-        if pid and os.path.exists(f"/proc/{pid}"):
-            return cur
-        return None
+        try:
+            pid = int(cur.get("pid") or 0)
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read()
+        except (OSError, TypeError, ValueError):
+            return None
+        # лише наша обгортка: після перезавантаження цей pid може дістатися іншому процесу
+        return cur if pid > 0 and b"autofps" in cmd else None
 
     SLOW_STEP_S = 0.3      # крок tick довший — у журнал: цикл подій Decky не має «висіти»
 
@@ -3105,26 +3110,40 @@ class Plugin:
         if not cur:
             self._report_rollback()         # журнал пише звіт уже після виходу з гри
             if self.appid is not None:
-                self.loop.run_in_executor(None, self._version_health)
-                self._opti_selfcheck(now)
-                self._report_crash()
-                if self.tuning and self.tm_pending and self.tm_saved_n == 0:
-                    # коротка сесія: замір ще не записаний — зберігаємо, що встигли
-                    self._record_tune(self.tm_pending[0])
-                    decky.logger.info(f"замір графіки при виході: {self.tm_pending[0]:.1f} FPS "
-                                      f"({self.tm_pending[1]} вікон)")
-                self._memory_check()
-                self._crash_check()
-                self._advisor_end()
-                self._hlx_risk_check()
-                self._boost_end()
-                self._restore_display()
-                self._tdp_restore()
-                self._gpu_restore()
-                if os.path.isfile(MAKO_CAP_FILE):
-                    self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))
-                self._reset_game_state()
-                self.reader.reset()
+                def step(name, fn, *a):
+                    try:
+                        fn(*a)
+                    except Exception:  # noqa: BLE001
+                        decky.logger.exception(f"кінець гри: {name}")
+
+                def save_short():
+                    if self.tuning and self.tm_pending and self.tm_saved_n == 0:
+                        # коротка сесія: замір ще не записаний — зберігаємо, що встигли
+                        self._record_tune(self.tm_pending[0])
+                        decky.logger.info(f"замір графіки при виході: {self.tm_pending[0]:.1f} FPS "
+                                          f"({self.tm_pending[1]} вікон)")
+
+                def mako_back():
+                    if os.path.isfile(MAKO_CAP_FILE):
+                        self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))
+                try:
+                    step("перевірка версії", lambda: self.loop.run_in_executor(None, self._version_health))
+                    for name, fn, args in (("OptiScaler", self._opti_selfcheck, (now,)),
+                                           ("звіт падіння", self._report_crash, ()),
+                                           ("замір графіки", save_short, ()),
+                                           ("пам'ять", self._memory_check, ()),
+                                           ("падіння", self._crash_check, ()),
+                                           ("радник", self._advisor_end, ()),
+                                           ("ризик HLX", self._hlx_risk_check, ()),
+                                           ("boost", self._boost_end, ()),
+                                           ("екран", self._restore_display, ()),
+                                           ("живлення", self._tdp_restore, ()),
+                                           ("частота GPU", self._gpu_restore, ()),
+                                           ("ліміт MAKO", mako_back, ())):
+                        step(name, fn, *args)
+                finally:
+                    self._reset_game_state()
+                    self.reader.reset()
             T("живлення", self._power_tick, now)
             return
         T("живлення", self._power_tick, now)
@@ -3493,6 +3512,13 @@ class Plugin:
     # ---------------- API for frontend
 
     async def get_status(self, appid=None):
+        try:
+            return await self._get_status(appid)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.exception("get_status")
+            return {"error": str(e)[:200]}
+
+    async def _get_status(self, appid=None):
         last = [s[1] for s in self.samples[-20:]]
         prof_app = self._profile_app(appid)
         eff = dict(self.settings)
@@ -3573,7 +3599,7 @@ class Plugin:
         """Поточна гра, або остання запущена (і після перезапуску плагіна)."""
         a = self.appid or getattr(self, "last_appid", None)
         if not a:
-            a = (_load_json(CURRENT_FILE, None) or {}).get("appid")
+            a = (_load_json(CURRENT_FILE, None) or _load_json(LAST_GAME_FILE, None) or {}).get("appid")
         return str(a) if a else None
 
     def _tune_status(self):
@@ -3713,6 +3739,12 @@ class Plugin:
                 skipped.append(f"OptiScaler {appid} (гра запущена)")
                 continue
             safe(f"OptiScaler {appid}", lambda a=appid: LEG.uninstall(a, log) and None)
+        if os.path.isfile(MAKO_CAP_FILE):
+            if running:
+                skipped.append("ліміт MAKO (гра запущена — повернеться після неї)")
+            else:
+                self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))
+                done.append("ліміт MAKO повернуто")
         decky.logger.info(f"повернути все: {len(done)} змін, пропущено {skipped}, помилки {errors}")
         return {"ok": not errors, "done": len(done), "skipped": skipped, "errors": errors[:5]}
 
@@ -4032,13 +4064,22 @@ class Plugin:
             try:
                 if not inst:
                     return
+                ac = H.assess(a, inst, name).get("anticheat")
+                if ac:
+                    # ризик бану — лише свідомо, вручну у вкладці FSR 4 (з попередженням AC_WARN)
+                    d2 = _load_json(self.PRESETS_DONE, {})
+                    d2[f"{a}:hlx"] = {"ok": False, "note": f"античит {ac} — лише вручну", "t": int(time.time())}
+                    _save_json(self.PRESETS_DONE, d2)
+                    self._notify("AutoFPS: FSR 4 Lite — лише вручну",
+                                 f"{name or a}: у грі античит ({ac}). Увімкнути на свій ризик — вкладка FSR 4")
+                    return
                 if not H.installed_version():
                     H.download(decky.logger.info)          # ~300 МБ — поза замком
                 with H.LOCK:
                     d2 = _load_json(self.PRESETS_DONE, {})
                     if f"{a}:hlx" in d2 or H.load_game(a) or str(self.appid) == a:
                         return                             # передумав / гра вже йде — наступного разу
-                    H.install(a, inst, name, decky.logger.info, risk=True, offline=True)
+                    H.install(a, inst, name, decky.logger.info, risk=False, offline=True)
                     d2[f"{a}:hlx"] = {"ok": True, "t": int(time.time())}
                     _save_json(self.PRESETS_DONE, d2)
                 self._notify("AutoFPS: FSR 4 Lite увімкнено",
