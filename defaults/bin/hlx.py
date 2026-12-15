@@ -658,8 +658,8 @@ def cleanup_leftovers(log=print, game_running=False):
     libs = list(dict.fromkeys(os.path.realpath(p) for p in libs))   # домашня бібліотека є й у vdf
     mods = [m for lib in libs for m in glob.glob(os.path.join(lib, "common", "* Mod Files"))
             if os.path.isdir(os.path.join(m, "HelixSR-Decky"))]
-    helix_left = mods + [p for p in (os.path.join(hb, "settings", "HelixSR-Decky"), os.path.join(C.HOME, "HelixSR"),
-                                     os.path.join(C.HOME, ".local", "share", "HelixSR")) if os.path.lexists(p)]
+    # ~/HelixSR і ~/.local/share/HelixSR самі по собі — не слід плагіна (окремий HelixSR): лише разом з ним
+    helix_left = mods + [p for p in (os.path.join(hb, "settings", "HelixSR-Decky"),) if os.path.lexists(p)]
     with LOCK:
         if not any("helixsr" in n for n in have) and helix_left and not game_running:
             ok = bool(installed_version())
@@ -694,7 +694,9 @@ def cleanup_leftovers(log=print, game_running=False):
                 rm(os.path.join(C.HOME, ".local", "share", "HelixSR"))
             else:
                 log("HLX: перевіреного пакета немає — залишки HelixSR поки лишаю (завантаж HLX у меню)")
-        if not any("lsfg" in n for n in have):
+        lsfg_marks = [os.path.join(hb, d, "decky-lsfg-vk") for d in ("settings", "data")]
+        # лише після плагіна decky-lsfg-vk: окремий lsfg-vk ставить файли в ті самі місця — його не чіпаємо
+        if not any("lsfg" in n for n in have) and any(os.path.isdir(p) for p in lsfg_marks):
             rm(os.path.join(hb, "settings", "decky-lsfg-vk"))
             rm(os.path.join(hb, "data", "decky-lsfg-vk"))
             rm(os.path.join(C.HOME, ".config", "lsfg-vk"))

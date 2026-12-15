@@ -1,6 +1,6 @@
 // Чисті функції інтерфейсу (src/format.ts).
 import { describe, expect, it } from "vitest";
-import { FPS_MIN, fpsSpan, fpsToMode, fpsToPos, gamePickerOptions, hasMako, hhmm, hm, withBuild } from "../../src/format";
+import { FPS_MIN, fpsSpan, fpsToMode, fpsToPos, gamePickerOptions, hasMako, hhmm, hm, smoothText, withBuild } from "../../src/format";
 import type { Game } from "../../src/types";
 
 describe("hm / hhmm / withBuild / hasMako", () => {
@@ -81,5 +81,13 @@ describe("gamePickerOptions", () => {
 
   it("без запущеної гри", () => {
     expect(gamePickerOptions([g(1), g(2, 3)], null).map((x) => x.group)).toEqual(["Нещодавні", "Усі ігри"]);
+  });
+});
+
+describe("smoothText (0.90)", () => {
+  it("вирок і метрики", () => {
+    expect(smoothText({ low1: 38.6, stutters_min: 1.2, verdict: "good" })).toBe("Кадри: рівно · 1% low 39 · ривків ~1/хв");
+    expect(smoothText({ low1: 24, stutters_min: 9, verdict: "bad" })).toBe("Кадри: нерівно · 1% low 24 · ривків ~9/хв");
+    expect(smoothText({ low1: 27, stutters_min: 0, verdict: null })).toBe("Кадри · 1% low 27 · ривків ~0/хв");
   });
 });
