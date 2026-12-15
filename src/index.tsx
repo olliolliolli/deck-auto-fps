@@ -21,7 +21,7 @@ import {
   removeWrapper,
   writeLaunchOptions,
 } from "./launchOptions";
-import { fpsSpan, fpsToMode, fpsToPos, gamePickerOptions, hasMako, hhmm, withBuild } from "./format";
+import { fpsSpan, fpsToMode, fpsToPos, gamePickerOptions, hasMako, hhmm, smoothText, withBuild } from "./format";
 import { registerSleep } from "./sleep";
 import { gameImage, gameNames, gameTitle, runningAppId } from "./steamApps";
 import type { Energy, Game, Settings, Status } from "./types";
@@ -915,6 +915,8 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       )}
       {action && <BigButton onClick={action.run} disabled={busy}>{action.text}</BigButton>}
       <FooterNote text={footer} ok={!dlo} />
+      {running && st.smooth && <Note>{smoothText(st.smooth)}</Note>}
+      {running && st.fg_advice && <Note>{st.fg_advice}</Note>}
       {t && s.autotune && (
         <Note>
           Графіка: {[TUNE_STATE[t.state] ?? t.state, t.bound === "cpu" ? "упор у процесор" : t.bound === "gpu" ? "упор у відеокарту" : "", t.summary]

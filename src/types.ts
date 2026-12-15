@@ -62,6 +62,10 @@ export type Status = {
     mode: string;
   };
   graphics_target?: number;
+  /** плавність кадрів за останні ~2 хв чистої гри (0.90) */
+  smooth?: { avg: number; low1: number; stutters_min: number; verdict: "good" | "mid" | "bad" | null; secs: number } | null;
+  /** порада про генерацію кадрів MAKO (0.90) */
+  fg_advice?: string;
   battery?: { watts: number; wh: number; discharging: boolean; minutes: number | null; charge_w?: number } | null;
   energy?: Energy | null;
   forecast?: { w: number; min_now: number | null; min_full: number | null; n: number } | null;

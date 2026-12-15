@@ -1463,10 +1463,24 @@ def decide(entry, target, n, floor=0):
         ok.add(lvl)
     elif r < 0.95:
         failed.add(lvl)                                # між 0.95 і 0.97 — на межі: ще не вирок
+    # плавність (0.90): середнє тягне, а кадри нерівні (1% low нижче порогу / часті ривки) — сходинка
+    # теж «не тягне»; ривки через підкачку плагін у вирок не бере
+    rough = set(int(x) for x in entry.get("rough", []))
+    if last and last.get("level") == lvl and last.get("smooth") is False:
+        rough.add(lvl)
+    elif last and last.get("level") == lvl and last.get("smooth") is True:
+        rough.discard(lvl)
+    failed |= rough
+    ok -= rough
+    if rough:
+        entry["rough"] = sorted(rough)
+    else:
+        entry.pop("rough", None)
     entry["failed"], entry["ok"] = sorted(failed), sorted(ok)
+    low = f", але кадри нерівні (1% low {float(last['low1']):.0f})"         if lvl in rough and last and last.get("low1") is not None else ""
 
     want = predict_level(hist, target, n, lvl)
-    lo = max(failed) + 1 if failed else 0           # вище за якістю — вже не тягнули
+    lo = min(n - 1, max(failed) + 1) if failed else 0   # вище за якістю — вже не тягнули (не за драбину)
     lo = max(lo, min(int(floor or 0), n - 1))       # вище за налаштування гравця — ніколи
     hi = min(ok) if ok else n - 1                   # нижче за якістю — вже тягнули
     want = max(lo, min(hi, want))
@@ -1478,6 +1492,9 @@ def decide(entry, target, n, floor=0):
         want = lvl                                  # уже на налаштуваннях гравця — вище не йдемо
     if want == lvl:
         entry["converged"] = True
+        if lvl in rough:
+            return lvl, (f"Навіть на мінімумі кадри нерівні при цілі {target}{low}. "
+                         "Знизь ліміт FPS або вимкни генерацію кадрів (вкладка MAKO)")
         if lvl in failed:
             return lvl, (f"Навіть на мінімумі ≈{p10:.0f} FPS — ціль {target} недосяжна. "
                          "Знизь ліміт FPS або ввімкни генерацію кадрів")
@@ -1486,7 +1503,7 @@ def decide(entry, target, n, floor=0):
         entry["converged"] = True
         return want, f"Готово: сходинка {want + 1}/{n} — вища не тягне {target} FPS"
     verb = "підвищую якість" if want < lvl else "знижую"
-    return want, f"≈{p10:.0f} FPS на сходинці {lvl + 1} при цілі {target}: {verb} до сходинки {want + 1}/{n}"
+    return want, f"≈{p10:.0f} FPS на сходинці {lvl + 1} при цілі {target}{low}: {verb} до сходинки {want + 1}/{n}"
 
 
 def mem_limited(values, drop):
@@ -1682,7 +1699,7 @@ def run(appid, args, device=None, log=print):
                 H.set_ratio(str(appid), 0)
         except Exception as e:  # noqa: BLE001
             log(f"opti ratio → {adapter.engine}: {e!r}")
-        for k in ("history", "failed", "ok", "converged", "ineffective", "last", "original", "applied_values",
+        for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "original", "applied_values",
                   "applied_level", "start_scaled", "summary", "ladder_sig", "bound", "bound_vote",
                   "cpu_tried", "decision_note", "user_level", "write_failures"):
             entry.pop(k, None)
@@ -1787,7 +1804,7 @@ def run(appid, args, device=None, log=print):
                     entry["original"][k] = v
                     raised = True
             if raised:
-                for k in ("history", "failed", "ok", "converged", "ineffective", "last",
+                for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last",
                           "start_scaled", "track", "native_result", "lowres_done"):
                     entry.pop(k, None)
                 manual_note = "Ти підвищив графіку в меню — це нова стеля, підбираю від неї. "
@@ -1813,12 +1830,12 @@ def run(appid, args, device=None, log=print):
     target = C.quality_target(settings, device)
     allow_low = bool(settings.get("lowres_for_quality", True))
     if not allow_low and entry.get("track") == "lowres":
-        for k in ("history", "failed", "ok", "converged", "ineffective", "last", "track",
+        for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "track",
                   "native_result", "lowres_done"):
             entry.pop(k, None)
     if entry.get("target") != target:
         # заміри FPS від цілі не залежать — лишаємо; межі «тягне / не тягне» — для нової цілі
-        for k in ("failed", "ok", "converged", "native_result", "lowres_done"):
+        for k in ("failed", "ok", "rough", "converged", "native_result", "lowres_done"):
             entry.pop(k, None)
         if entry.get("history"):
             entry["level"] = predict_level(entry["history"], target, int(entry.get("steps") or 12),
@@ -1839,7 +1856,7 @@ def run(appid, args, device=None, log=print):
     # Драбина змінилась (напр. увімкнено міст FSR 4 — з'явились кроки роздільності): підбір заново
     sig = f"{len(ladder)}:{RE_FSR2_KEY in ladder[0]}:hh2:{device.get('res')}:{entry.get('bound') or 'gpu'}"
     if entry.get("ladder_sig") != sig and (entry.get("ladder_sig") or RE_FSR2_KEY in ladder[0]):
-        for k in ("history", "failed", "ok", "converged", "ineffective", "last", "start_scaled"):
+        for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "start_scaled"):
             entry.pop(k, None)
     entry["ladder_sig"] = sig
     user_lvl = nearest_level(entry["original"], ladder)
@@ -1874,7 +1891,7 @@ def run(appid, args, device=None, log=print):
         if r_nat >= min_gain and adapter.res_scale(nat) >= scale + 15:
             entry["native_result"] = {"level": level, "rank": r_nat,
                                       "res": adapter.res_scale(nat), "note": note}
-            for k in ("history", "failed", "ok", "converged", "last"):
+            for k in ("history", "failed", "ok", "rough", "converged", "last"):
                 entry.pop(k, None)
             track = entry["track"] = "lowres"
             ladder = adapter.ladder(entry["original"], scale)
