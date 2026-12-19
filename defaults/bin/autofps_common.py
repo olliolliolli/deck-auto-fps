@@ -282,11 +282,8 @@ def _flock(lock_path, timeout):
             _t.sleep(0.02)
 
 
-try:
-    import fcntl as _fcntl_probe  # noqa: F401
-    _HAVE_FCNTL = True
-except ImportError:                                # Windows (тести)
-    _HAVE_FCNTL = False
+import importlib.util as _ilu  # noqa: E402
+_HAVE_FCNTL = _ilu.find_spec("fcntl") is not None   # на Windows (тести) flock немає
 
 
 def lock_log(msg):
