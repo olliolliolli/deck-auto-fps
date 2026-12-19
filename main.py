@@ -7517,7 +7517,16 @@ class Plugin:
         appid = str(appid or self._last_app() or "")
         st = _load_json(self.ADVICE_FILE, {})
         gs = (st.get("games") or {}).get(appid) or {}
-        return {"appid": appid, "items": ADV.visible(gs.get("items") or [], gs.get("st") or {}),
+        items = ADV.visible(gs.get("items") or [], gs.get("st") or {})
+        if any(i.get("id") == "textures" for i in items):
+            # порада з минулої сесії, а текстури вже знижено (кнопкою, захистом пам'яті чи GTT) — неактуальна
+            try:
+                te = self._tune_entry(appid) or {}
+            except Exception:  # noqa: BLE001
+                te = {}
+            if int(te.get("mem_drop") or 0):
+                items = [i for i in items if i.get("id") != "textures"]
+        return {"appid": appid, "items": items,
                 "last": gs.get("last"), "t": gs.get("t"),
                 "eco": ((self.games.get(appid) or {}).get("eco") or {}).get("state")}
 
