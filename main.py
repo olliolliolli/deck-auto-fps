@@ -44,6 +44,9 @@ LAST_GAME_FILE = os.path.join(os.path.dirname(C.CURRENT_FILE), "last_game.json")
 LAST_EXIT_FILE = os.path.join(os.path.dirname(C.CURRENT_FILE), "last_exit.json")   # як закінчилась сесія (0.92)
 TUNE_FILE, PROFILES_DIR = C.TUNE_FILE, C.PROFILES_DIR
 APPS_FILE = os.path.join(CFG_DIR, "apps.json")
+# spl.json (0.95): підписи сходинок «(N Вт)» — з виміряної потужності APU (або перевіреного custom).
+# Без цієї версії — старі значення з атрибутів прошивки ppt_*, які не відповідають активному профілю
+SPL_VER = 2
 # Обмежувач FPS усередині MangoHud (обгортка підключає цей файл; MangoHud стежить за ним через
 # inotify і підхоплює зміну за ~0,1 с). Потрібен, коли ліміт gamescope не діє — напр. із шаром
 # Decky LSFG-VK меню й легкі сцени йшли 120 FPS при CPU 21 Вт. MangoHud бачить лише справжні
@@ -108,6 +111,16 @@ def install_launcher():
 
 _read, _load_json, _save_json = C.read_text, C.load_json, C.save_json
 percentile, detect_device, window_stats = C.percentile, C.detect_device, C.window_stats
+
+
+def _load_spl(path):
+    """spl.json → {профіль: Вт}. Старий формат (без _v) — числа з ppt_* прошивки, часто хибні: не беремо."""
+    data = _load_json(path, {}) or {}
+    if not isinstance(data, dict) or data.get("_v") != SPL_VER:
+        return {}
+    return {k: v for k, v in data.items() if not k.startswith("_") and isinstance(v, (int, float)) and v > 0}
+
+
 MEM_ENGINES = ("unreal", "swarm", "generic")   # захист пам'яті (текстури ↓ після простою через підкачку)
 
 DEFAULT_SETTINGS = {
@@ -478,7 +491,7 @@ class Plugin:
         def init_power():                        # steamosctl і sysfs — не в циклі подій Decky
             self.ac = P.on_ac()
             self.pw = P.PowerCtl(self.device, decky.logger.info)
-            P.PowerCtl.spl = _load_json(os.path.join(CFG_DIR, "spl.json"), {}) or {}
+            P.PowerCtl.spl = _load_spl(os.path.join(CFG_DIR, "spl.json"))
             self.gc = P.GpuClock(self.pw.tdp, decky.logger.info)
             self._restore_after_restart()
         await asyncio.get_event_loop().run_in_executor(None, init_power)
@@ -575,7 +588,16 @@ class Plugin:
         self.idle_windows = 0
         self.last_probe = 0.0
         self.up_tries = 0             # невдалі заміри «є запас» у цій сесії (пауза росте)
+        self.up_sess_done = False     # проба вгору «раз на N сесій / за таймером» у цій сесії вже була
+        self.probe_from = None        # проба вгору: (рівень, множник, замір), з яких пішли
         self.session_drops = 0        # скільки разів у цій сесії монітор знизив рівень
+        self.tdp_change_t = 0.0       # коли востаннє змінилась сходинка живлення (вікна заміру графіки — геть)
+        self.thermal_from = None      # перегрів під час «max» (підбір графіки): повернути max після охолодження
+        self.qres = None              # 0.95: фактична роздільність з OptiScaler.log {display, render, verified}
+        self.qres_t, self.qres_busy = 0.0, False
+        self.quiet_res_verified = None  # 1440×900 справді діє: True / False / None (не перевірено, без OptiScaler)
+        self.tm_capped = False        # останній замір графіки — впритул у ліміт (оцінка за навантаженням GPU)
+        self.spl_w = {}               # профіль → вати APU під повним навантаженням GPU (підпис сходинки)
         self.limit_user = None        # ліміт, який гравець поставив у швидкому меню Steam
         self.limit_seen = None
         self.skip_since = 0
@@ -1796,6 +1818,60 @@ class Plugin:
                     and g.get("quiet_res") and not g.get("quiet_res_off")
                     and str(getattr(self, "appid", "")) in (getattr(self, "quiet_steam", None) or set()))
 
+    QRES_FIRST_S = 20      # перевірка фактичної роздільності: через ~20 с після старту гри…
+    QRES_EVERY_S = 240     # …і далі раз на 4 хв (гра могла змінити роздільність у меню)
+
+    def _qres_tick(self, now):
+        """0.95: чи 1440×900 справді діє. Steam може мати override «1440x900», а гра виводить рідну 1920×1200
+        (R&C: OptiScaler.log «Render Resolution: 960x600, Display Resolution 1920x1200»). Читаємо останній такий
+        рядок журналу OptiScaler цієї сесії — у потоці io."""
+        if not getattr(self, "appid", None) or getattr(self, "qres_busy", False) or self.device.get("tv"):
+            return
+        if now - self.game_started < self.QRES_FIRST_S:
+            return
+        last = getattr(self, "qres_t", 0.0)
+        if last and now - last < self.QRES_EVERY_S:
+            return
+        self.qres_t, self.qres_busy = now, True
+        appid, started, key = str(self.appid), float(self.game_started), self._tune_key()
+
+        def job():
+            r = None
+            try:
+                inst = (_load_json(TUNE_FILE, {}).get(key) or {}).get("install") or ""
+                r = H.opti_res(appid, started - 5, (inst,))
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"роздільність з OptiScaler.log: {e!r}")
+            self._on_loop(lambda: self._qres_done(appid, started, r))
+        self._run_io(job)
+
+    def _qres_done(self, appid, started, r):
+        """Результат перевірки: quiet_res_verified True / False / None (без OptiScaler — нічого не стверджуємо)."""
+        self.qres_busy = False
+        if str(getattr(self, "appid", "")) != appid or float(self.game_started) != float(started):
+            return                                   # гра вже інша
+        if not r:
+            self.qres, self.quiet_res_verified = None, None
+            return
+        want = "x".join(map(str, C.QUIET_RES)) if self._quiet_res_active() else None
+        ok = None if want is None else r["display"] == want
+        prev = (getattr(self, "qres", None) or {}).get("verified")
+        self.qres = {"display": r["display"], "render": r["render"], "verified": ok, "want": want}
+        self.quiet_res_verified = ok
+        if ok is None:
+            return
+        g = self.games.setdefault(appid, {})
+        old = g.get("quiet_res_check") or {}
+        g["quiet_res_check"] = {"ok": ok, "display": r["display"], "render": r["render"], "t": int(time.time())}
+        if old.get("ok") != ok or old.get("display") != r["display"]:
+            _save_json(GAMES_FILE, self.games)
+        self.quiet_res_on = ok                       # підбір графіки й пара — за фактичною роздільністю
+        if ok is False and prev is not False:
+            decky.logger.warning(f"тихий режим: 1440×900 не діє — гра виводить {r['display']} "
+                                 f"(рендер {r['render']}); Steam ще не застосував роздільність")
+        elif ok and prev is not True:
+            decky.logger.info(f"тихий режим: 1440×900 діє (рендер {r['render']})")
+
     def _quiet_set_res(self, on, why):
         """Вимоглива гра: вихід 1440×900 з наступного запуску (або назад рідна). Роздільність Steam ставить
         інтерфейс (SetAppResolutionOverride, подія autofps_quiet_res), збережену в грі — res_fix.py."""
@@ -1918,7 +1994,8 @@ class Plugin:
         gpu = percentile(tg, 0.5) if len(tg) >= 3 else None
         nxt = self._quiet_next_power(self.tdp_cur, gpu) \
             if q == "max_quiet" and self.tdp_state == "max" and not getattr(self, "hot", False) else None
-        hist = [h for h in entry.get("history", []) if isinstance(h, dict)]
+        cond = self._tune_cond(entry)
+        hist = [h for h in entry.get("history", []) if isinstance(h, dict) and AT.cond_ok(h, cond)]
         plan = AT.quiet_plan(value, target, lvl, steps, hist, native=not getattr(self, "quiet_res_on", False),
                              res_ok=self._quiet_res_ok(), can_up=nxt is not None, rough=rough)
         done = getattr(self, "quiet_plans", None)
@@ -2058,27 +2135,62 @@ class Plugin:
         w, dis = (None, False) if getattr(self, "ac", False) else P.battery_power()[::2]
         self.sess_win = (getattr(self, "sess_win", []) + [(ws["avg"], ws["p5"], w if dis else None)])[-720:]
 
+    SPL_GPU_MIN = 90       # підпис сходинки «(N Вт)»: вати APU лише під повним навантаженням GPU
+    SPL_MIN_N = 12         # …щонайменше стільки зразків (≈ 2,5 хв), далі медіана
+
+    def _apu_watts(self):
+        """Потужність APU (hwmon amdgpu power1_average) — вже прочитана _thermal_tick (≤ 5 с тому), інакше
+        energy.soc_power(). Лише APU: не залежить від екрана, Wi-Fi і зарядки, на відміну від батареї."""
+        t = getattr(self, "telemetry", None) or {}
+        if t.get("watts") and time.time() - float(getattr(self, "thermal_t", 0) or 0) <= 10:
+            return float(t["watts"])
+        return EN.soc_power()
+
+    def _tdp_apu_key(self):
+        """Ключ замірів ват APU: без зарядка/батарея — APU споживає однаково, заміри з зарядки теж годяться."""
+        return (self.tdp_key or "").replace(":ac:", ":bat:")
+
     def _tdp_watts_record(self):
-        """Скільки реально споживає система (з батареї) на цій сходинці — для вибору найдешевшої."""
-        if getattr(self, "ac", False):
-            return                              # на зарядці батарея не показує споживання системи
-        w, _wh, dis = P.battery_power()
-        if not dis or w is None or self.tdp_cur is None or not self.tdp_key or \
-                time.time() - self.tdp_last < 15:
+        """Скільки споживає APU на цій сходинці — для вибору найдешевшої (0.95: за потужністю APU, і на
+        зарядці теж). Вати всієї системи з батареї (tdp_w) лишаються раднику — вони шумні (яскравість, решта
+        системи 9–12 Вт), з них сходинки не порівнюємо."""
+        if self.tdp_cur is None or not self.tdp_key or time.time() - self.tdp_last < 15:
             return                              # одразу після перемикання сходинки — ще перехідне
-        g = self.games.setdefault(str(self.appid), {})
-        lv = g.setdefault("tdp_w", {}).setdefault(self.tdp_key, {})
         k = self.pw.key(self.tdp_cur)
-        lv[k] = round(lv[k] * 0.7 + w * 0.3, 1) if lv.get(k) else round(w, 1)
+        apu = self._apu_watts()
+        if apu:
+            g = self.games.setdefault(str(self.appid), {})
+            lv = g.setdefault("tdp_apu", {}).setdefault(self._tdp_apu_key(), {})
+            lv[k] = round(lv[k] * 0.7 + apu * 0.3, 1) if lv.get(k) else round(apu, 1)
+        if not getattr(self, "ac", False):
+            w, _wh, dis = P.battery_power()    # на зарядці батарея не показує споживання системи
+            if dis and w is not None:
+                g = self.games.setdefault(str(self.appid), {})
+                lv = g.setdefault("tdp_w", {}).setdefault(self.tdp_key, {})
+                lv[k] = round(lv[k] * 0.7 + w * 0.3, 1) if lv.get(k) else round(w, 1)
+        gpu = getattr(self, "tdp_gpu", None)
         prof = self.pw.levels[self.tdp_cur].get("profile")
-        if prof and time.time() - getattr(self, "spl_t", 0) > 30:
+        if not prof:
+            return
+        spl = None
+        if time.time() - getattr(self, "spl_t", 0) > 30:
             self.spl_t = time.time()
-            spl = P.current_spl()
-        else:
-            spl = None
-        if spl and prof and P.PowerCtl.spl.get(prof) != spl:
+            spl = P.current_spl()               # лише профіль custom з правильним порядком spl ≤ sppt ≤ fppt
+        if not spl and apu and gpu is not None and gpu >= self.SPL_GPU_MIN:
+            # підпис профілю — медіана ват APU на ньому під повним навантаженням GPU (атрибути прошивки ppt_*
+            # не відповідають активному профілю Lenovo)
+            sw = getattr(self, "spl_w", None)
+            if not isinstance(sw, dict):
+                sw = self.spl_w = {}
+            xs = sw.setdefault(prof, [])
+            xs.append(apu)
+            del xs[:-60]
+            if len(xs) >= self.SPL_MIN_N:
+                spl = int(round(percentile(xs, 0.5)))
+        if spl and abs(int(P.PowerCtl.spl.get(prof) or 0) - spl) >= 1:
             P.PowerCtl.spl[prof] = spl
-            _save_json(os.path.join(CFG_DIR, "spl.json"), P.PowerCtl.spl)
+            data = dict(P.PowerCtl.spl, _v=SPL_VER)
+            self._run_io(lambda: _save_json(os.path.join(CFG_DIR, "spl.json"), data))
 
     MEM_SWAP_GB = 3.0     # гра додала стільки підкачки…
     # захист пам'яті — і для ігор без адаптера Unreal (0.92: R&C, generic:winreg — підкачка 6,5 ГБ без реакції)
@@ -2335,8 +2447,9 @@ class Plugin:
             decky.logger.warning(f"steamui incident: {e!r}")
 
     def _not_cheaper(self, nxt):
-        """Нижча сходинка за замірами з батареї не економить ≥0,5 Вт — тоді лишаємо запас FPS."""
-        ws = ((self.games.get(str(self.appid)) or {}).get("tdp_w") or {}).get(self.tdp_key or "", {})
+        """Нижча сходинка за замірами потужності APU не економить ≥0,5 Вт — тоді лишаємо запас FPS.
+        0.95: за APU (hwmon amdgpu), а не за батареєю — та шумна (яскравість, решта системи) і мовчить на зарядці."""
+        ws = ((self.games.get(str(self.appid)) or {}).get("tdp_apu") or {}).get(self._tdp_apu_key(), {})
         wc = ws.get(self.pw.key(self.tdp_cur)) if self.tdp_cur is not None else None
         wn = ws.get(self.pw.key(nxt)) if nxt >= 0 else None
         return bool(wc and wn and wn >= wc - 0.5)
@@ -2487,6 +2600,7 @@ class Plugin:
         gen, pw = getattr(self, "_tdp_gen", 0), self.pw
         if i != self.tdp_cur:
             self._sm_mark("power")              # плавність на новій сходинці — з цієї миті
+            self.tdp_change_t = time.time()     # і вікна заміру графіки — теж (0.95)
         self.tdp_cur, self.tdp_last = i, time.time()
 
         def give_up(why_log, power_user=False):
@@ -2587,10 +2701,25 @@ class Plugin:
         tv = f":tv{self.device.get('max_hz')}" if self.device.get("tv") else ""
         return f"{self.device['id']}{tv}:{'ac' if self.ac else 'bat'}:{out}"
 
-    def _level_key(self):
-        """Ключ збереженого рівня FPS: на телевізорі — окремий (інша частота, без VRR)."""
+    def _level_key(self, quiet=True):
+        """Ключ збереженого рівня FPS: на телевізорі — окремий (інша частота, без VRR); у тихому режимі — теж
+        окремий (0.95): на тихому живленні гра тримає менше, і цей рівень не має діяти без тихого режиму.
+        quiet=False — спільний ключ (до 0.95 рівень тихого режиму писався саме туди)."""
         k = str(self.appid)
-        return f"{k}@tv{self.device.get('max_hz')}" if self.device.get("tv") else k
+        if self.device.get("tv"):
+            return f"{k}@tv{self.device.get('max_hz')}"
+        q = self._quiet() if quiet else "off"
+        return f"{k}@{q}" if q != "off" else k
+
+    def _saved_level(self):
+        """Збережений рівень FPS: з ключа тихого режиму, а якщо там рівня ще немає — зі спільного (до 0.95)."""
+        key = self._level_key()
+        g = self.games.get(key) or {}
+        if g.get("base") is None:
+            old = self.games.get(self._level_key(quiet=False)) or {}
+            if old.get("base") is not None:
+                return old
+        return g
 
     def _tdp_begin(self):
         """Рівень FPS зафіксовано — починаємо (або відновлюємо) підбір живлення."""
@@ -2601,6 +2730,7 @@ class Plugin:
         if want != "off" and getattr(self, "boost_variant", None):
             self.boost_variant = None            # живлення (і турбо) тепер веде підбір — A/B турбо без оцінки
             self._run_io(self._boost_restore_job)
+        self.thermal_from = None                 # живлення вирішуємо заново — повертати «max» після перегріву не треба
         if want != "off":
             self.thermal_owned = False           # далі керує підбір живлення, не захист від перегріву
         elif getattr(self, "thermal_owned", False) and getattr(self, "hot", False):
@@ -2667,6 +2797,8 @@ class Plugin:
     def _tdp_save(self):
         if not self.appid or self.tdp_cur is None:
             return
+        if getattr(self, "tuning", False):
+            return                          # 0.95: іде підбір графіки — сходинка тимчасова, не властивість гри
         g = self.games.setdefault(str(self.appid), {})
         key = self.tdp_key or self._tdp_saved_key()
         eco = g.get("eco") or {}
@@ -2825,11 +2957,21 @@ class Plugin:
         elif self.hot and t >= 90 and self.hot_since and now - self.hot_since >= 30 and \
                 self.tdp_state in ("descending", "settled", "max") and self.tdp_cur:
             # "max" (0.90: MAKO, база < 40 — повна потужність і від батареї) теж поступається перегріву
+            if self.tdp_state == "max" and getattr(self, "thermal_from", None) is None:
+                self.thermal_from = ("max", self.tdp_cur)    # 0.95: після охолодження — назад на max
             down = self._tdp_down(self.tdp_cur)
             self._tdp_set(self.tdp_cur - 1 if down is None else down, f"(перегрів {t} °C)")
             self.tdp_state = "settled"           # без _tdp_save: перегрів — не властивість гри
             self.hot_since = now
             self._hot_notify(t)
+        if not self.hot and getattr(self, "thermal_from", None) is not None:
+            # 0.95: охололо — «max» (підбір графіки, MAKO з базою < 40, замір) повертаємо: інакше графіку
+            # оцінювало б на зниженому живленні до кінця сесії
+            _st, idx = self.thermal_from
+            self.thermal_from = None
+            if self.tdp_state == "settled" and self.tdp_cur is not None and not getattr(self, "power_user", False):
+                self._tdp_set(self._tdp_clamp(idx), "(охололо — повертаю)")
+                self.tdp_state = "max"
         if not self.hot and getattr(self, "thermal_owned", False):
             # охололо: повертаємо, як було до перегріву, і знову не керуємо
             self.thermal_owned = False
@@ -2889,6 +3031,7 @@ class Plugin:
         ok, _med, _gpu = self._perf_window(now)
         if not ok:
             return                              # меню, завантаження, перші секунди — не рішення
+        self.tdp_gpu = _gpu                    # навантаження GPU цього вікна — для підпису сходинки (Вт)
         self._tdp_watts_record()
         if self._vrr() and self.tdp_ref is None:
             self.tdp_ref = p10                 # VRR: скільки гра дає на повному живленні
@@ -3563,6 +3706,19 @@ class Plugin:
             return float(self.base) if self.base else None
         return None
 
+    TM_POWER_SETTLE_S = 12  # після зміни сходинки живлення вікна заміру графіки відкидаємо (перехідне)
+
+    def _tm_paused(self, now):
+        """Вікно заміру графіки не в рішення (0.95): перегрів (живлення знижено захистом), APU тротлить через
+        температуру (throttle_status з gpu_metrics, як у радника — «hot»), або щойно змінилась сходинка
+        живлення — графіку інакше оцінило б на чужому живленні."""
+        if getattr(self, "hot", False) or getattr(self, "thermal_from", None) is not None:
+            return True
+        if now - float(getattr(self, "tdp_change_t", 0.0) or 0.0) < self.TM_POWER_SETTLE_S:
+            return True
+        e = getattr(self, "energy_last", None) or {}
+        return e.get("throttle") == "hot" and now - float(e.get("t", 0) or 0) <= 15
+
     def _tm_tick(self, now):
         """Вікна по 10 с. Беремо лише «чисту гру»: GPU завантажений (≥ 80%) або гра впирається
         в ліміт; без сильних ривків. Завантаження, заставки, меню й компіляція шейдерів
@@ -3579,6 +3735,8 @@ class Plugin:
         raw, self.tm_raw = self.tm_raw, []
         if len(raw) < 20:
             return
+        if self._tm_paused(now):
+            return                                   # перегрів / щойно змінилась сходинка живлення
         fps = [x[1] for x in raw]
         gpus = [x[2] for x in raw if x[2] is not None]
         gpu = sum(gpus) / len(gpus) if gpus else None
@@ -3597,6 +3755,7 @@ class Plugin:
                 if len(self.tm_over) >= 12 and len(self.tm_windows) < self.TM_MIN_WINDOWS \
                         and self.tm_saved_n == 0:
                     value = percentile(self.tm_over, 0.25)
+                    self.tm_capped = False           # вище ліміту — справжній FPS, не оцінка
                     self._record_tune(value)
                     self.tm_saved_n = len(self.tm_over)
                     decky.logger.info(f"замір вище ліміту (ліміт не діє?): {value:.1f} FPS")
@@ -3610,7 +3769,7 @@ class Plugin:
             est = mean * (min(1.4, 97.0 / max(gpu, 60.0)) if gpu is not None else 1.0)
         else:
             est = mean
-        self.tm_windows.append((round(med, 1), round(est, 1)))
+        self.tm_windows.append((round(med, 1), round(est, 1), capped))
         if gpu is not None and not capped:
             # завантаження GPU, коли гра НЕ впирається в ліміт: показує, у що упор (GPU чи CPU)
             self.tm_gpu = (getattr(self, "tm_gpu", []) + [gpu])[-60:]
@@ -3619,8 +3778,12 @@ class Plugin:
         # орієнтир — верхня чверть вікон: довгі провали (завантаження рівня, 3–10 FPS
         # десятки секунд) не стають «нормою», навіть якщо на початку їх половина
         typical = percentile([w[0] for w in self.tm_windows], 0.75)
-        good = [w[1] for w in self.tm_windows if 0.6 * typical <= w[0] <= 1.6 * typical]
+        good_w = [w for w in self.tm_windows if 0.6 * typical <= w[0] <= 1.6 * typical]
+        good = [w[1] for w in good_w]
         n = len(good)
+        # 0.95: замір «впритул у ліміт» — це оцінка за навантаженням GPU, а не справжній FPS (для «налаштування
+        # не впливають» такі не годяться — autotune.decide)
+        self.tm_capped = bool(good_w) and sum(1 for w in good_w if len(w) > 2 and w[2]) * 2 >= len(good_w)
         if n >= self.TM_EXIT_WINDOWS:
             self.tm_pending = (percentile(good, 0.5), n)
         if n < self.TM_MIN_WINDOWS or (n - self.tm_saved_n < 3 and self.tm_saved_n):
@@ -3753,7 +3916,28 @@ class Plugin:
         g = getattr(self, "tm_gpu", [])
         if len(g) >= 3:
             entry["last"]["gpu"] = round(percentile(g, 0.5), 1)
+        entry["last"].update(self._tune_meta(entry))     # 0.95: умови заміру і «впритул у ліміт»
         _save_json(TUNE_FILE, tune)
+
+    def _tune_cond(self, entry=None):
+        """Умови заміру графіки (0.95): у моделі «FPS від сходинки» порівнюємо лише заміри за тих самих умов."""
+        if getattr(self, "quiet_res_on", False):
+            res = "900p"
+        elif getattr(self, "manual_res", False):
+            res = "manual"
+        else:
+            res = "native"
+        pw = getattr(self, "pw", None)
+        cur = getattr(self, "tdp_cur", None)
+        try:
+            tdp = pw.key(cur) if pw is not None and cur is not None else None
+        except Exception:  # noqa: BLE001
+            tdp = None
+        return {"mult": max(1, int(getattr(self, "sfg", 0) or 0)), "res": res, "quiet": self._quiet(),
+                "tdp": tdp, "mem": int((entry or {}).get("mem_drop", 0) or 0), "ac": bool(getattr(self, "ac", False))}
+
+    def _tune_meta(self, entry=None):
+        return {"c": self._tune_cond(entry), "capped": bool(getattr(self, "tm_capped", False))}
 
     def _modify_tune(self, appid, fn):
         tune = _load_json(TUNE_FILE, {})
@@ -3775,7 +3959,8 @@ class Plugin:
         self.games[key] = {
             **{k: old[k] for k in ("tdp", "tdp_w", "tdp_fps", "eco", "gpu", "gpu_fail", "gpu_starved",
                                    "drop_pending", "fg_advice", "quiet", "quiet_turbo", "quiet_pair",
-                                   "quiet_res", "quiet_res_off") if k in old},
+                                   "quiet_res", "quiet_res_off", "tdp_apu", "drop_seq", "up_n",
+                                   "quiet_res_check") if k in old},
             "base": base, "mult": mult,
             "native_p10": round(self.native_p10, 1),
             "device": self.device["id"], "updated": int(time.time()),
@@ -3785,9 +3970,13 @@ class Plugin:
 
     def _start_probe(self, now, upgrade=False):
         self.phase, self.phase_t, self.samples = "probe", now, []
-        self.probe_from = self.base if upgrade else 0
-        if not upgrade and self.pw.available and (self.tdp_state != "off" or self._tdp_wanted() != "off"):
-            self._tdp_set(self._quiet_hold_level(), "(замір без обмежень" +
+        # 0.95: проба вгору пам'ятає, з якого рівня пішла, — гірший результат не зберігаємо
+        self.probe_from = (self.base, self.mult, self.native_p10) if upgrade else None
+        if self.pw.available and (self.tdp_state != "off" or self._tdp_wanted() != "off") \
+                and not (upgrade and getattr(self, "hot", False)):
+            # проба вгору — на найвищій ДОЗВОЛЕНІЙ сходинці (стеля тихого режиму й температурна стеля
+            # враховані), а не на вже зниженому спуском живленні: інакше «запасу» не видно ніколи
+            self._tdp_set(self._tdp_top() if upgrade else self._quiet_hold_level(), "(замір без обмежень" +
                           (", тихий режим)" if self._quiet() != "off" else ")"))
             if self.tdp_orig is not None:
                 self.tdp_state, self.tdp_key = "max", None
@@ -3836,14 +4025,104 @@ class Plugin:
         key = self._level_key()
         g = self.games.get(key) or {}
         sess = int(self.game_started)
+        # 0.95: підтвердження — лише дві сесії ПОСПІЛЬ. drop_seq — лічильник сесій, що щось кажуть про рівень
+        # (зниження або ≥ 10 хв чистої гри, _level_session_end); позначка пам'ятає номер своєї сесії. Між
+        # ними була чиста сесія — номер не збігається (та й позначку чиста сесія вже зняла). Стара позначка
+        # без номера (до 0.95 вона не знімалась ніколи) — не підтвердження
+        seq = int(g.get("drop_seq") or 0)
         pend = g.get("drop_pending") or {}
-        save = bool(pend) and pend.get("session") != sess and new <= int(pend.get("base", new))
+        save = bool(pend) and pend.get("seq") is not None and pend.get("session") != sess \
+            and int(pend["seq"]) == seq and new <= int(pend.get("base", new))
+        if save:
+            g.pop("drop_pending", None)
+            decky.logger.info(f"рівень {new} FPS: зниження вдруге поспіль — запам'ятав для гри")
+        else:
+            g["drop_pending"] = {"base": new, "session": sess, "seq": seq + 1, "t": int(time.time())}
+        self.games[key] = g
         if not save:
-            g["drop_pending"] = {"base": new, "session": sess}
-            self.games[key] = g
             _save_json(GAMES_FILE, self.games)
         self.session_drops += 1
         self._lock(new, self.mult if self.sfg >= 2 else 1, now, "Знизив рівень", why, save=save)
+
+    DROP_CLEAN_S = 600      # чиста сесія: ≥ 10 хв гри на рівні без зниження — позначку зниження знімаємо
+    UP_SESS_MIN_S = 300     # сесія з ≥ 5 хв гри рахується для проби вгору «раз на UP_EVERY_SESS сесій»
+    UP_EVERY_SESS = 3
+    UP_TIMER_S = 900        # у сесії: 15 хв на рівні без зниження, а минулий замір мав запас — проба вгору
+
+    def _level_session_end(self):
+        """Кінець гри (0.95): лічильники для позначки зниження й проби вгору (у пам'ять рівня гри)."""
+        if not getattr(self, "appid", None) or not getattr(self, "device", None):
+            return
+        played = 10 * len(getattr(self, "sess_win", None) or [])     # 10-секундні вікна гри на рівні
+        drops = int(getattr(self, "session_drops", 0) or 0)
+        key = self._level_key()
+        changed = False
+        if drops or played >= self.DROP_CLEAN_S:
+            g = self.games.setdefault(key, {})
+            g["drop_seq"] = int(g.get("drop_seq") or 0) + 1
+            if not drops and g.pop("drop_pending", None) is not None:
+                decky.logger.info(f"рівень FPS: {played // 60} хв гри без зниження — позначку зниження знято")
+            changed = True
+        if played >= self.UP_SESS_MIN_S:
+            g = self.games.setdefault(key, {})
+            g["up_n"] = int(g.get("up_n") or 0) + 1
+            changed = True
+        if changed:
+            _save_json(GAMES_FILE, self.games)
+
+    def _up_next(self):
+        """Наступний рівень FPS гри вище поточного, на який можна пробувати (None — нікуди).
+        max_quiet — ціль фіксована (40 × 2 MAKO), вгору не пробуємо; quiet — не вище вибраної цілі."""
+        q = self._quiet()
+        if q == "max_quiet":
+            return None
+        tiers = list(self.device["tiers"])
+        if self.device.get("tv") and not self.device.get("vrr"):
+            tiers = self._tv_bases()
+        m = self.mult if getattr(self, "sfg", 0) >= 2 else 1
+        up = [t for t in tiers if t > self.base and t * m <= self.device["tiers"][-1]]
+        if q != "off":
+            cap = C.quality_target(self.settings, self.device, self._qgame())
+            up = [t for t in up if t <= cap]
+        return min(up) if up else None
+
+    def _up_due(self, now, rough=False):
+        """Чи час пробувати рівень вище — і чому (None — ні)."""
+        tries = int(getattr(self, "up_tries", 0) or 0)
+        if now - self.phase_t < 180 or getattr(self, "tuning", False) or getattr(self, "hot", False) or rough \
+                or tries >= 3 or now - float(getattr(self, "last_probe", 0) or 0) <= 180 * (2 ** tries):
+            return None
+        nxt = self._up_next()
+        if nxt is None:
+            return None
+        if self.sfg < 2 and self.idle_windows >= 6:
+            return "GPU вільний (< 55 %)"
+        if getattr(self, "up_sess_done", False) or not getattr(self, "appid", None):
+            return None                          # раз на сесію (крім явного запасу GPU)
+        g = (getattr(self, "games", None) or {}).get(self._level_key()) or {}
+        if int(g.get("up_n") or 0) >= self.UP_EVERY_SESS:
+            return f"раз на {self.UP_EVERY_SESS} сесії"
+        room = float(getattr(self, "native_p10", 0) or 0) >= nxt * float(self.settings.get("headroom", 1.0)) * 0.95
+        if room and now - self.phase_t >= self.UP_TIMER_S:
+            return f"{self.UP_TIMER_S // 60} хв без зниження, минулий замір мав запас"
+        return None
+
+    def _probe_up_keep(self, base, mult, now):
+        """Проба вгору: результат не вищий за рівень, з якого пішли, — лишаємо той рівень і НЕ зберігаємо
+        (замір міг попасти на важку сцену). Тихий режим — не вище вибраної цілі.
+        Повертає рівень, який можна застосувати (обрізаний стелею), або None — лишили старий."""
+        fb, fm, fp = self.probe_from
+        self.probe_from = None
+        if self._quiet() != "off":
+            cap = C.quality_target(self.settings, self.device, self._qgame())
+            if base > max(fb, cap):
+                base = max([t for t in self.device["tiers"] if t <= max(fb, cap)] or [fb])
+        if base > fb:
+            return base
+        decky.logger.info(f"проба вгору: {self.native_p10:.0f} FPS — вище {fb} не тягне, рівень без змін")
+        got, self.native_p10 = self.native_p10, fp       # у пам'ять гри — замір, на якому рівень обрано
+        self._lock(fb, fm, now, "Рівень без змін", f"Замір {got:.0f} FPS", save=False)
+        return None
 
     def _apply_decision(self, base, mult, now, why, detail, p10):
         """Сесія БЕЗ генерації кадрів: зараз — лише нативний рівень,
@@ -4135,6 +4414,7 @@ class Plugin:
                     for name, fn, args in (("OptiScaler", self._opti_selfcheck, (now,)),
                                            ("звіт падіння", self._report_crash, ()),
                                            ("замір графіки", save_short, ()),
+                                           ("рівень FPS", self._level_session_end, ()),
                                            ("пам'ять", self._memory_check, ()),
                                            ("падіння", self._crash_check, ()),
                                            ("уроки", self._lessons_end, ()),
@@ -4237,7 +4517,7 @@ class Plugin:
             self.quiet_res_on = self._quiet_res_active()
             self.message = "Розігрів (завантаження, шейдери)…"
             if self.settings["enabled"]:
-                saved = self.games.get(self._level_key()) or {}
+                saved = self._saved_level()
                 if self._mode() == "vrr" and self.device.get("vrr"):
                     nxt = f"VRR до {self.device['max_hz']} FPS — без жорсткого ліміту"
                 elif self._mode() != "auto":
@@ -4255,6 +4535,7 @@ class Plugin:
                 body = "\n".join([self._graphics_report(), *extra, f"Далі: {nxt}"])
                 self._notify("AutoFPS підключено", body)
 
+        T("роздільність гри", self._qres_tick, now)     # 0.95: чи 1440×900 справді діє (OptiScaler.log)
         if not self.settings["enabled"]:
             if self.phase != "disabled":
                 self._restore_display()  # прибрати наш ліміт FPS і FG
@@ -4283,7 +4564,7 @@ class Plugin:
         no_measure = self._mode() != "auto"
         gate = self.settings.get("start_on_button", True) and not self.user_started and not no_measure
         if gate and self.settings.get("stable_mode"):
-            sv = self.games.get(self._level_key()) or {}
+            sv = self._saved_level()
             gate = not (sv.get("device") == self.device["id"] and not self.tuning)   # рівень відомий — без заміру
         if gate:
             for fps, gpu in self.reader.read(self.game_started):
@@ -4304,7 +4585,7 @@ class Plugin:
                 # телевізор без VRR + генерація: і до заміру — рівний ліміт (30 → 60), інакше ривки;
                 # якщо гру вже міряли — її рівний рівень з минулого разу
                 ok = self._tv_bases()
-                prev = int((self.games.get(self._level_key()) or {}).get("base") or 0)
+                prev = int(self._saved_level().get("base") or 0)
                 self.base = max([t for t in ok if t <= prev] or [ok[0]])
                 self.mult = self.sfg
                 self.mango_cap = True
@@ -4394,7 +4675,7 @@ class Plugin:
         if self.phase == "warmup":
             self.samples = []
             if now - self.phase_t >= float(self.settings["warmup_s"]):
-                saved = self.games.get(self._level_key())
+                saved = self._saved_level() or None
                 if saved and saved.get("device") != self.device["id"]:
                     saved = None
                 if saved and self.device.get("tv") and not self.device.get("vrr"):
@@ -4435,6 +4716,12 @@ class Plugin:
                 self.native_p10 = window_stats(fps)["p10"]
                 detail = f"Гра тримає щонайменше {self.native_p10:.0f} FPS"
                 base, mult = self._choose(self.native_p10)
+                if getattr(self, "probe_from", None):
+                    # проба вгору: гірший (або той самий) результат не зберігаємо — лишаємо поточний рівень
+                    up = self._probe_up_keep(base if self.sfg < 2 or mult >= 2 else 0, mult, now)
+                    if up is None:
+                        return
+                    base = up
                 if self.sfg >= 2:
                     # генерація вже йде: множник можна змінити на льоту (2↔3), але не вимкнути
                     if mult < 2:
@@ -4446,6 +4733,7 @@ class Plugin:
                     else:
                         self._lock(base, mult, now, "Підібрано", detail)
                 else:
+                    self.tm_capped = False               # замір без ліміту — справжній FPS
                     self._record_tune(self.native_p10)
                     self._apply_decision(base, mult, now, "Підібрано", detail, self.native_p10)
             return
@@ -4534,15 +4822,23 @@ class Plugin:
             return
         rough = getattr(self, "sm_bad", 0) > 0
 
-        # Запас по GPU — пробуємо вищий рівень (не частіше ніж раз на 3 хв)
+        # Пробуємо вищий рівень (не частіше ніж раз на 3 хв, пауза росте). 0.95: не лише при GPU < 55 % —
+        # спуск живлення якраз тримає GPU завантаженим, а з MAKO так не бувало ніколи; ще раз на
+        # UP_EVERY_SESS сесій і за таймером, якщо минулий замір мав запас (_up_due)
         if gpu_avg is not None and gpu_avg < 55 and \
                 self.base * self.mult < self.device["tiers"][-1]:
             self.idle_windows += 1
         else:
             self.idle_windows = 0
-        if self.idle_windows >= 6 and self.up_tries < 3 and not rough and \
-                now - self.last_probe > 180 * (2 ** self.up_tries) and self.sfg < 2:
-            self.up_tries += 1
+        why_up = self._up_due(now, rough)
+        if why_up:
+            self.up_tries = int(getattr(self, "up_tries", 0) or 0) + 1
+            self.up_sess_done = True
+            g = self.games.setdefault(self._level_key(), {})
+            if g.get("up_n"):
+                g["up_n"] = 0
+                _save_json(GAMES_FILE, self.games)
+            decky.logger.info(f"проба вищого рівня ({why_up}), зараз {self.base} FPS")
             self._start_probe(now, upgrade=True)
         self.samples = [s for s in self.samples if now - s[0] <= 1]
 
@@ -4837,7 +5133,8 @@ class Plugin:
                       "temp_target": self.QUIET_TEMP.get(self._quiet()) if self.appid else None,
                       "ceil": self.pw.label(self._tdp_top()) if self.appid and self._quiet_capped() else None,
                       "res": "×".join(map(str, C.QUIET_RES)) if self.appid and getattr(self, "quiet_res_on", False)
-                      else None},
+                      else None,
+                      "res_note": self._qres_note()},
         }
 
     def _smooth_status(self):
@@ -4873,8 +5170,21 @@ class Plugin:
             out["charge_w"] = round(w, 1)          # скільки зараз іде в батарею
         return out
 
+    def _qres_note(self):
+        """Для меню: 1440×900 очікувалась, а гра (за OptiScaler.log) виводить рідну — не стверджуємо «діє»."""
+        q = getattr(self, "qres", None) or {}
+        if not getattr(self, "appid", None) or q.get("verified") is not False:
+            return None
+        return (f"Steam ще не застосував {q.get('want', '1440x900').replace('x', '×')}: гра виводить "
+                f"{q['display'].replace('x', '×')} — перезапусти гру")
+
     def _render_size(self, appid=None):
-        """Роздільність, у якій гра рендерить (вибрана в AutoFPS / ТВ), для картки профілю."""
+        """Роздільність, у якій гра рендерить (вибрана в AutoFPS / ТВ), для картки профілю.
+        0.95: якщо OptiScaler цієї сесії сказав, у чому гра справді рендерить, — це значення."""
+        q = getattr(self, "qres", None) or {}
+        if q.get("render") and getattr(self, "appid", None) and str(appid or self.appid) == str(self.appid):
+            rh, dh = q["render"].split("x")[1], q["display"].split("x")[1]
+            return f"{dh}p" if rh == dh else f"рендер {rh}p з {dh}p"
         if self.device.get("tv"):
             return f"{int(self.settings.get('tv_max_height', 1080))}p"
         a = str(appid or self.appid or "")
@@ -5207,6 +5517,8 @@ class Plugin:
                     tune[k].pop(f, None)
         _save_json(TUNE_FILE, tune)
         old = self.games.pop(a, None) or {}
+        for k in (f"{a}@quiet", f"{a}@max_quiet"):
+            self.games.pop(k, None)                # рівень FPS тихого режиму (0.95) — теж заново
         if old.get("quiet") == "off":
             self.games[a] = {"quiet": "off"}       # вимкнений для гри тихий режим — не губимо
         if old.get("quiet_res_off") or (old.get("quiet_res") and not (res and res not in ("Default", "Native"))):
@@ -5380,7 +5692,8 @@ class Plugin:
 
     async def reprobe(self):
         if self.appid:
-            self.games.pop(self.appid, None)
+            for k in (self.appid, f"{self.appid}@quiet", f"{self.appid}@max_quiet"):
+                self.games.pop(k, None)          # 0.95: рівень тихого режиму — окремий ключ
             _save_json(GAMES_FILE, self.games)
             self._start_probe(time.time())
         return True

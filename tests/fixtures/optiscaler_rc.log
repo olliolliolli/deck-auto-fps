@@ -1,0 +1,6 @@
+[20:17:12.584792] [W] HelixSR Scaler v2.3.1 (OptiScaler v10.0.0-dev (c022c8d) (20261116_231451)) loaded
+[20:17:12.584872] [W] ---------------------------------
+[20:17:13.319396] [I] streamlineLogCallback [20-17-13][streamline][info][tid:512][0s:047ms:302us]commonentry.cpp:1536[getOSVersionAndUpdateTimerResolution] Changed high resolution timer resolution to 5000 [100 ns units]
+[20:17:15.905531] [I] SetInitParameters Init Flag DynamicResolution: false
+[20:17:15.905546] [I] SetInitParameters Render Resolution: 960x600, Display Resolution 1920x1200, Quality: 0
+[20:17:15.905561] [I] FFXFeatureDx12 amd_fidelityfx_dx12.dll methods loaded!

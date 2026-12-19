@@ -128,12 +128,30 @@ PROFILE_LABEL = {"low-power": "Тихий (Lenovo, ≈8 Вт)", "quiet": "Тих
                  "performance": "Продуктивний (≈25 Вт)"}
 
 
+PLATFORM_PROFILE = "/sys/firmware/acpi/platform_profile"
+FW_ATTRS = "/sys/class/firmware-attributes/*/attributes"
+
+
 def current_spl():
-    """Тривалий ліміт потужності поточного профілю з прошивки (Lenovo: ppt_pl1_spl, Вт) — без root."""
-    for f in glob.glob("/sys/class/firmware-attributes/*/attributes/ppt_pl1_spl/current_value"):
-        v = _read(f)
-        if v.isdigit():
-            return int(v)
+    """Тривалий ліміт потужності поточного профілю з прошивки (Lenovo: ppt_pl1_spl, Вт) — без root.
+
+    0.95: атрибути ppt_* діють лише в профілі custom. В інших профілях Lenovo вони лишаються від останнього
+    custom (на пристрої: low-power, а ppt_pl1_spl=21, sppt=17 < spl, fppt=36) — тоді підпис брехав би
+    («Тихий (21 Вт)»). Тому — лише при platform_profile == custom і з правильним порядком spl ≤ sppt ≤ fppt."""
+    if _read(PLATFORM_PROFILE) != "custom":
+        return None
+    for d in sorted(glob.glob(FW_ATTRS)):
+        vals = []
+        for name in ("ppt_pl1_spl", "ppt_pl2_sppt", "ppt_pl3_fppt"):
+            v = _read(os.path.join(d, name, "current_value"))
+            vals.append(int(v) if v.isdigit() else None)
+        spl, sppt, fppt = vals
+        if not spl:
+            continue
+        chain = [x for x in (spl, sppt, fppt) if x is not None]
+        if all(a <= b for a, b in zip(chain, chain[1:])):
+            return spl
+        return None
     return None
 
 

@@ -83,6 +83,8 @@ export type Status = {
     temp_target: number | null;
     ceil: string | null;
     res: string | null;
+    /** 0.95: 1440×900 очікувалась, а гра (OptiScaler.log) виводить рідну — пояснення замість «гра йде в 1440×900» */
+    res_note?: string | null;
   };
 };
 

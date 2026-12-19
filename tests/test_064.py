@@ -99,6 +99,7 @@ class StepDown(unittest.TestCase):
             self.assertEqual(p.locks, [(40, False)])  # перша сесія — не зберігаємо
             p._step_down(1200.0, 50.0)                # друге (не критичне) зниження в тій самій сесії — ні
             self.assertEqual(len(p.locks), 1)
+            p._level_session_end()                    # 0.95: кінець сесії рахує її (drop_seq)
             q = self.plugin(5000.0)
             q.games = p.games
             q._step_down(5100.0, 50.0)

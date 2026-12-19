@@ -1274,6 +1274,44 @@ def verdict(appid):
     return None
 
 
+RE_OPTI_RES = re.compile(r"Render Resolution:?\s*(\d+)\s*x\s*(\d+),\s*Display Resolution:?\s*(\d+)\s*x\s*(\d+)")
+
+
+def parse_opti_res(text):
+    """Остання пара «Render Resolution: WxH, Display Resolution WxH» з OptiScaler.log → {render, display}
+    (рядки «960x600», «1920x1200») або None."""
+    last = None
+    for m in RE_OPTI_RES.finditer(text or ""):
+        last = m
+    if not last:
+        return None
+    rw, rh, dw, dh = last.groups()
+    return {"render": f"{int(rw)}x{int(rh)}", "display": f"{int(dw)}x{int(dh)}"}
+
+
+def opti_res(appid, since=0.0, dirs=()):
+    """Фактична роздільність гри з OptiScaler.log (0.95): що гра рендерить і що виводить. Лише журнал цієї
+    сесії (новіший за since). Шукаємо в теці HLX гри і в додаткових теках (тека гри). Немає — None."""
+    seen = []
+    for d in [load_game(str(appid)).get("dir", "")] + [x for x in dirs if x]:
+        if not d or d in seen:
+            continue
+        seen.append(d)
+        for p in (os.path.join(d, "OptiScaler.log"), os.path.join(d, "OptiScaler", "OptiScaler.log")):
+            try:
+                if os.path.getmtime(p) < since:
+                    continue
+                with open(p, "rb") as f:
+                    f.seek(max(0, os.path.getsize(p) - 400000))
+                    text = f.read().decode("utf-8", "ignore")
+            except OSError:
+                continue
+            r = parse_opti_res(text)
+            if r:
+                return dict(r, path=p)
+    return None
+
+
 def status(appid=None, install_path="", name=""):
     lat = C.load_json(state_file(), {}).get("latest") or {}
     cur = installed_version()

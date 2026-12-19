@@ -1414,6 +1414,59 @@ def _gain(hist):
     return min(1.25, max(1.03, math.exp(b)))
 
 
+COND_KEYS = ("mult", "res", "quiet")   # умови, без збігу яких заміри не порівнюємо (0.95)
+FLAT_MIN_PTS = 2       # «налаштування не впливають»: щонайменше стільки справжніх замірів на кожній сходинці
+FLAT_GPU_MAX = 80      # …і GPU менше за це (упор не в GPU)
+FLAT_DIFF = 0.04
+INEFFECTIVE_RETEST = 8  # через стільки запусків «налаштування не впливають» перевіряємо заново
+
+
+def cond_ok(h, cond):
+    """Замір h зроблено за тих самих умов (MAKO, роздільність виходу, тихий режим)? Без умов — сумісний."""
+    hc = (h or {}).get("c") if isinstance(h, dict) else None
+    if not isinstance(hc, dict) or not isinstance(cond, dict):
+        return True
+    return all(hc.get(k) == cond.get(k) for k in COND_KEYS if k in hc and k in cond)
+
+
+def flat_levels(hist, lvl):
+    """Сходинка за 2+ від lvl з тим самим FPS (< 4 %) за справжніми замірами — або None.
+    Беремо лише заміри не впритул у ліміт (capped is False) з GPU < FLAT_GPU_MAX, по FLAT_MIN_PTS на кожній."""
+    pts = {}
+    for h in hist:
+        try:
+            gpu = h.get("gpu")
+            if h.get("capped") is not False or gpu is None or float(gpu) >= FLAT_GPU_MAX:
+                continue
+            pts.setdefault(int(h["level"]), []).append(float(h["p10"]))
+        except (TypeError, ValueError, KeyError, AttributeError):
+            continue
+    here = pts.get(int(lvl), [])
+    if len(here) < FLAT_MIN_PTS:
+        return None
+    a = sum(here[-FLAT_MIN_PTS:]) / FLAT_MIN_PTS
+    for lv, vals in pts.items():
+        if abs(lv - int(lvl)) < 2 or len(vals) < FLAT_MIN_PTS:
+            continue
+        b = sum(vals[-FLAT_MIN_PTS:]) / FLAT_MIN_PTS
+        if abs(b - a) / max(b, 1.0) < FLAT_DIFF:
+            return lv
+    return None
+
+
+def ineffective_retest(entry):
+    """Запуск гри з позначкою «налаштування не впливають» (0.95): не назавжди — через INEFFECTIVE_RETEST
+    запусків заміри заново (нова збірка гри знімає позначку одразу — gamecheck.py). True — зняли."""
+    if not entry.get("ineffective"):
+        return False
+    entry["ineffective_runs"] = int(entry.get("ineffective_runs") or 0) + 1
+    if entry["ineffective_runs"] < INEFFECTIVE_RETEST:
+        return False
+    for k in ("ineffective", "ineffective_runs", "converged", "history", "failed", "ok", "rough", "last"):
+        entry.pop(k, None)
+    return True
+
+
 def predict_level(hist, target, n, fallback):
     """Сходинка, на якій гра (за замірами) тягне target·MARGIN; без замірів — fallback."""
 
@@ -1663,24 +1716,37 @@ def decide(entry, target, n, floor=0, quiet=False):
     if entry.get("converged") or entry.get("ineffective"):
         return lvl, entry.get("decision_note") or entry.get("note", "")
     hist = entry.setdefault("history", [])
+    if last and isinstance(last.get("c"), dict):
+        entry["cond"] = last["c"]                  # умови останнього заміру — для прогнозу при старті
+    cond = entry.get("cond")
     if last and last.get("level") == lvl:
-        hist.append({"level": lvl, "p10": round(float(last["p10"]), 1)})
-        del hist[:-16]
-    elif not hist or all(int(h["level"]) != lvl for h in hist):
+        rec = {"level": lvl, "p10": round(float(last["p10"]), 1)}
+        for k in ("c", "gpu", "capped"):           # 0.95: умови заміру (MAKO, роздільність, тихий режим…)
+            if last.get(k) is not None:
+                rec[k] = last[k]
+        hist.append(rec)
+        del hist[:-24]
+    # модель «FPS від сходинки» — лише за тих самих умов (старі заміри без умов — сумісні)
+    hist_c = [h for h in hist if cond_ok(h, cond)]
+    if not hist_c or all(int(h["level"]) != lvl for h in hist_c):
         return lvl, f"Сходинка {lvl + 1}/{n}: вимірюю"
-    here = [float(h["p10"]) for h in hist if int(h["level"]) == lvl]
+    here = [float(h["p10"]) for h in hist_c if int(h["level"]) == lvl]
     p10 = sum(here[-2:]) / len(here[-2:])
 
-    # Сходинки відрізняються на 2+, а FPS той самий — налаштування не діють
-    for h in hist:
-        if abs(int(h["level"]) - lvl) >= 2 and abs(float(h["p10"]) - p10) / max(float(h["p10"]), 1) < 0.04:
-            if entry.get("bound") != "cpu" and not entry.get("cpu_tried"):
-                # FPS не реагує на «відеокартні» налаштування — упор у процесор: інша драбина
-                entry.update(bound="cpu", cpu_tried=True)
-                return lvl, "FPS не залежить від графіки — упор у процесор: знижую дальність, рослинність, тіні"
-            entry["ineffective"] = True
-            return lvl, ("Налаштування не впливають на FPS: гра впирається в процесор "
-                         "або зберігає графіку деінде")
+    # Сходинки відрізняються на 2+, а FPS той самий — налаштування не діють. 0.95: лише за справжніми
+    # замірами (не впритул у ліміт — там FPS оцінено за навантаженням GPU і заміри зливаються), щонайменше
+    # по 2 на кожній зі сходинок і GPU < 80 % (інакше упор саме в GPU, і графіка діяла б)
+    far = flat_levels(hist_c, lvl)
+    if far is not None:
+        if entry.get("bound") != "cpu" and not entry.get("cpu_tried"):
+            # FPS не реагує на «відеокартні» налаштування — упор у процесор: інша драбина
+            entry.update(bound="cpu", cpu_tried=True)
+            return lvl, "FPS не залежить від графіки — упор у процесор: знижую дальність, рослинність, тіні"
+        entry["ineffective"] = True
+        entry["ineffective_runs"] = 0
+        return lvl, ("Налаштування не впливають на FPS: гра впирається в процесор "
+                     "або зберігає графіку деінде")
+    hist = hist_c
 
     failed = set(entry.get("failed", []))
     ok = set(entry.get("ok", []))
@@ -2145,8 +2211,9 @@ def run(appid, args, device=None, log=print):
         # заміри FPS від цілі не залежать — лишаємо; межі «тягне / не тягне» — для нової цілі
         for k in ("failed", "ok", "rough", "converged", "native_result", "lowres_done"):
             entry.pop(k, None)
-        if entry.get("history"):
-            entry["level"] = predict_level(entry["history"], target, int(entry.get("steps") or 12),
+        hist = [h for h in entry.get("history") or [] if cond_ok(h, entry.get("cond"))]
+        if hist:
+            entry["level"] = predict_level(hist, target, int(entry.get("steps") or 12),
                                            int(entry.get("level", 0)))
             entry["level"] = max(int(entry["level"]), int(entry.get("user_level") or 0), int(entry.get("eco_min") or 0))
         entry["target"] = target
@@ -2201,6 +2268,8 @@ def run(appid, args, device=None, log=print):
         entry.pop("last", None)
         entry.pop("start_from_user", None)
     entry["start_scaled"] = True
+    if ineffective_retest(entry):
+        log(f"{appid}: «налаштування не впливають» — перевіряю заново")
     quiet = C.quiet_for(settings, game) != "off"
     level, note = decide(entry, target, len(ladder), max(int(entry.get("user_level") or 0), int(entry.get("eco_min") or 0)),
                          quiet=quiet)

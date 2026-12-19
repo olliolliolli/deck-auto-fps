@@ -117,9 +117,9 @@ class Watts(unittest.TestCase):
         p = plugin()
         p.appid, p.tdp_state, p.tdp_cur, p.tdp_key, p.tdp_floor = "1", "descending", 2, "k", -1
         p.pw = types.SimpleNamespace(key=lambda i: f"L{i}", levels=[{}, {}, {}])
-        p.games = {"1": {"tdp_w": {"k": {"L2": 9.0, "L1": 8.8}}}}
+        p.games = {"1": {"tdp_apu": {"k": {"L2": 9.0, "L1": 8.8}}}}   # 0.95: вати APU, не батареї
         self.assertTrue(p._not_cheaper(1))                       # 8.8 Вт проти 9.0 — не економія
-        p.games["1"]["tdp_w"]["k"]["L1"] = 7.0
+        p.games["1"]["tdp_apu"]["k"]["L1"] = 7.0
         self.assertFalse(p._not_cheaper(1))                      # 2 Вт різниці — знижуємо
         self.assertFalse(p._not_cheaper(0))                      # не заміряно — як раніше
 
