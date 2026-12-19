@@ -1065,11 +1065,10 @@ def _only_leftovers(d):
     return True
 
 
-def forget_removed(log=print, running=""):
-    """Гру видалили зі Steam (у жодній бібліотеці немає appmanifest), а наш FSR 4 Lite лишився в її теці
-    (Space Marine 2: 317 МБ OptiScaler під EAC, hlx_games/2183900 «enabled»). Прибрати НАШІ файли (без
-    повернення оригіналів — гри вже немає), вимкнути гру; теку — лише якщо в ній не лишилось нічого,
-    крім кешу vkd3d і журналів. Бібліотека не змонтована (SD-карту вийнято) — не чіпаємо."""
+def removed_games(running=""):
+    """[(appid, запис, тека)] — ігри з увімкненим FSR 4 Lite, яких уже немає в Steam (у жодній бібліотеці
+    немає appmanifest). Бібліотека гри не змонтована (SD-карту вийнято) — гру видаленою не вважаємо.
+    Спільне для автоматичного forget_removed і розділу «Прибирання» (cleanup.py)."""
     out = []
     libs = steam_libraries()
     for fn in sorted(glob.glob(os.path.join(os.path.dirname(game_file("0")), "*.json"))):
@@ -1085,41 +1084,77 @@ def forget_removed(log=print, running=""):
             continue                              # бібліотека недоступна — можливо, вийнята SD-карта
         if any(os.path.isfile(os.path.join(lb, f"appmanifest_{appid}.acf")) for lb in libs + [os.path.realpath(lib)]):
             continue
-        if not os.path.isdir(inst):
-            # теки гри вже немає (Steam прибрав усе) — лише вимкнути запис; бекап не чіпаємо (раптом гру
-            # перенесли в бібліотеку, якої ми не бачимо — оригінали ще знадобляться)
-            with LOCK:
-                g.update(enabled=False, pending=False, error="гру видалено зі Steam — FSR 4 Lite вимкнено")
-                save_game(appid, g)
-            log(f"HLX: {appid} видалено зі Steam (теки гри немає) — запис вимкнено")
-            out.append(appid)
-            continue
+        out.append((appid, g, inst))
+    return out
+
+
+def _own_file(inst, f):
+    """Шлях нашого файла запису, якщо він на місці й справді наш (не замінений грою / іншим модом)."""
+    p = os.path.join(inst, f.get("rel", ""))
+    try:
+        if os.path.isfile(p) and not os.path.islink(p) and \
+                (f.get("own") or f.get("new") is None or F.sha256(p) == f.get("new")):
+            return p
+    except OSError:
+        pass
+    return None
+
+
+def own_files(g, inst=None):
+    """Наші файли в теці гри, які прибере forget_game (для розміру в «Прибиранні»)."""
+    inst = inst or g.get("install") or ""
+    if not inst or not os.path.isdir(inst):
+        return []
+    return [p for p in (_own_file(inst, f) for f in g.get("files") or []) if p]
+
+
+def forget_game(appid, g, inst, log=print):
+    """Прибрати НАШІ файли видаленої гри (без повернення оригіналів — гри вже немає) і вимкнути запис;
+    теку гри — лише якщо в ній не лишилось нічого, крім кешу vkd3d і журналів."""
+    if not os.path.isdir(inst):
+        # теки гри вже немає (Steam прибрав усе) — лише вимкнути запис; бекап не чіпаємо (раптом гру
+        # перенесли в бібліотеку, якої ми не бачимо — оригінали ще знадобляться)
         with LOCK:
-            for f in g.get("files") or []:
-                p = os.path.join(inst, f.get("rel", ""))
-                try:
-                    if os.path.isfile(p) and (f.get("own") or f.get("new") is None or F.sha256(p) == f.get("new")):
-                        os.remove(p)
-                except OSError:
-                    pass
-            for f in g.get("files") or []:
-                d = os.path.dirname(os.path.join(inst, f.get("rel", "")))
-                while d.startswith(inst) and d != inst:
-                    try:
-                        os.rmdir(d)
-                    except OSError:
-                        break
-                    d = os.path.dirname(d)
-            shutil.rmtree(_backup_dir(appid), ignore_errors=True)
-            g.update(enabled=False, files=[], pending=False, error="гру видалено зі Steam — FSR 4 Lite прибрано")
-            g.pop("ll_prev", None)
+            g.update(enabled=False, pending=False, error="гру видалено зі Steam — FSR 4 Lite вимкнено")
             save_game(appid, g)
-        if os.path.isdir(inst) and _only_leftovers(inst):
-            shutil.rmtree(inst, ignore_errors=True)
-            log(f"HLX: тека видаленої гри {inst} — лише кеш, прибрано")
-        elif os.path.isdir(inst):
-            log(f"HLX: у теці видаленої гри {inst} лишились чужі файли — теку не чіпаю")
-        log(f"HLX: {appid} видалено зі Steam — FSR 4 Lite прибрано")
+        log(f"HLX: {appid} видалено зі Steam (теки гри немає) — запис вимкнено")
+        return
+    with LOCK:
+        for f in g.get("files") or []:
+            p = _own_file(inst, f)
+            try:
+                if p:
+                    os.remove(p)
+            except OSError:
+                pass
+        for f in g.get("files") or []:
+            d = os.path.dirname(os.path.join(inst, f.get("rel", "")))
+            while d.startswith(inst) and d != inst:
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    break
+                d = os.path.dirname(d)
+        shutil.rmtree(_backup_dir(appid), ignore_errors=True)
+        g.update(enabled=False, files=[], pending=False, error="гру видалено зі Steam — FSR 4 Lite прибрано")
+        g.pop("ll_prev", None)
+        save_game(appid, g)
+    if os.path.isdir(inst) and _only_leftovers(inst):
+        shutil.rmtree(inst, ignore_errors=True)
+        log(f"HLX: тека видаленої гри {inst} — лише кеш, прибрано")
+    elif os.path.isdir(inst):
+        log(f"HLX: у теці видаленої гри {inst} лишились чужі файли — теку не чіпаю")
+    log(f"HLX: {appid} видалено зі Steam — FSR 4 Lite прибрано")
+
+
+def forget_removed(log=print, running=""):
+    """Гру видалили зі Steam (у жодній бібліотеці немає appmanifest), а наш FSR 4 Lite лишився в її теці
+    (Space Marine 2: 317 МБ OptiScaler під EAC, hlx_games/2183900 «enabled»). Прибрати НАШІ файли (без
+    повернення оригіналів — гри вже немає), вимкнути гру; теку — лише якщо в ній не лишилось нічого,
+    крім кешу vkd3d і журналів. Бібліотека не змонтована (SD-карту вийнято) — не чіпаємо."""
+    out = []
+    for appid, g, inst in removed_games(running):
+        forget_game(appid, g, inst, log)
         out.append(appid)
     return out
 
