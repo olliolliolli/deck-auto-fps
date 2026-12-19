@@ -1429,13 +1429,13 @@ class Plugin:
 
     def _quiet_hold_level(self):
         """Сходинка для стану «max» (підбір графіки, MAKO з базою < 40, замір без ліміту): quiet — стеля;
-        max_quiet — пара гри, а без неї під час підбору графіки — найтихіша (графіка ↓ раніше за живлення ↑)."""
+        max_quiet — пара гри, а без неї — стеля «Збалансований без турбо» (≈15 Вт, вимога користувача): підбір на
+        8 Вт визнавав би майже кожну 3D-гру вимогливою (900p, низька графіка). Тихіше за 15 Вт гра може піти
+        пізніше звичайним спуском живлення, якщо тримає ціль із запасом."""
         if self._quiet() == "max_quiet":
             pi = self._quiet_pair_idx()
             if pi is not None:
                 return self._tdp_clamp(pi)
-            if getattr(self, "tuning", False):
-                return min(self._quiet_allowed() or [0])
         return self._tdp_top()
 
     def _quiet_next_power(self, i, gpu=None):

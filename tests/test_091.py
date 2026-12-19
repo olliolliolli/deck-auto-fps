@@ -178,13 +178,14 @@ class Priority(unittest.TestCase):
         self.assertEqual(AT.quiet_plan(41, 40, 3, 12), "ok")
         self.assertEqual(AT.quiet_plan(41, 40, 3, 12, native=False, rough=True), "lower_gfx")
 
-    def test_tuning_starts_on_quietest_and_saves_pair(self):
+    def test_tuning_starts_on_balanced_and_saves_pair(self):
         p = plugin("max_quiet")
         p.tuning = True
         with mock.patch.object(main, "_save_json"):
             p._tdp_begin()
-        self.assertEqual((p.tdp_state, p.sets[-1][0]), ("max", 0))   # не «Продуктивний + турбо»
-        self.assertEqual(p.games["7"]["quiet_pair"]["pw"], "p:low-power:n")
+        # підбір графіки — на «Збалансований без турбо» (≈15 Вт), не на 8 Вт і не на «Продуктивний + турбо»
+        self.assertEqual((p.tdp_state, p.sets[-1][0]), ("max", 1))
+        self.assertEqual(p.games["7"]["quiet_pair"]["pw"], "p:balanced:n")
 
     def test_next_session_starts_from_pair(self):
         p = plugin("max_quiet")
