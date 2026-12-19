@@ -227,6 +227,7 @@ class RevertAll(unittest.TestCase):
                    mock.patch.object(IN, "STATE_FILE", os.path.join(self.cfg, "intro.json")),
                    mock.patch.object(IN, "remove", lambda a, log=print: self.intro.append(a)),
                    mock.patch.object(main, "TUNE_FILE", os.path.join(self.cfg, "tune.json")),
+                   mock.patch.object(main, "GAMES_FILE", os.path.join(self.cfg, "games.json")),
                    mock.patch.object(main.Plugin, "PRESETS_DONE", os.path.join(self.cfg, "presets.json"))]
         if hasattr(main, "LEG"):
             patches.append(mock.patch.object(main.LEG, "games_dir", lambda: os.path.join(self.cfg, "none")))

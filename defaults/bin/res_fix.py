@@ -65,11 +65,20 @@ def screen(drm=None):
     return panel_size(drm)
 
 
-def target_for(w, h, scr, appid=None, res_file=None):
-    """Нова роздільність для збереженої (w, h) або None, якщо співвідношення вже правильне."""
+def target_for(w, h, scr, appid=None, res_file=None, quiet=None, quiet_back=None):
+    """Нова роздільність для збереженої (w, h) або None, якщо співвідношення вже правильне.
+    quiet=(1440, 900) — тихий режим, вимоглива гра: на екрані консолі гра має взяти саме її (інакше
+    збережені 1920×1200 перекриють роздільність Steam); лише замість більшої — 1280×800 гравця не
+    піднімаємо. quiet_back=(1440, 900) — тихий режим для гри більше не діє: наше 1440×900 назад на екран
+    консолі (лише те, що записав сам res_fix, — див. _quiet_args)."""
     if not (w and h and scr):
         return None
     sw, sh = scr
+    if quiet and abs((w / h) - (sw / sh)) / (sw / sh) <= 0.03 and w * h > quiet[0] * quiet[1] \
+            and abs(quiet[0] / quiet[1] - sw / sh) / (sw / sh) <= 0.03:
+        return tuple(quiet)
+    if quiet_back and (w, h) == tuple(quiet_back) and not quiet:
+        return sw, sh
     if abs((w / h) - (sw / sh)) / (sw / sh) <= 0.03 and w <= sw and h <= sh:
         return None                     # і форма, і розмір уже підходять
     want = sw / sh
@@ -91,6 +100,54 @@ def target_for(w, h, scr, appid=None, res_file=None):
 
 # ------------------------------------------------------------------ формати
 
+# appid → «1440x900», яку res_fix сам записав у налаштування гри (тихий режим). Назад на рідну повертаємо
+# лише її: 1440×900, вибрану самим гравцем (у меню гри чи «Роздільність гри»), не чіпаємо
+QUIET_MARK = os.path.join(C.CFG_DIR, "quiet_res_fix.json")
+
+
+def _quiet_args(appid, restore=False, drm=None, final=False):
+    """(quiet, quiet_back) для target_for: тихий режим — лише на екрані консолі (ТВ має свою логіку).
+    Поки 1440×900 для гри діє, після сесії її не відкочуємо (наступний запуск — знову 900p);
+    final=True — «Повернути все»: відкотити нашу 1440×900, навіть якщо тихий режим ще діє."""
+    try:
+        mark = C.load_json(QUIET_MARK, {}).get(str(appid))
+        back = tuple(int(x) for x in mark.split("x")) \
+            if isinstance(mark, str) and re.match(r"^\d+x\d+$", mark) else None
+        if back and C.load_json(os.path.join(C.CFG_DIR, "resolution.json"), {}).get(str(appid)):
+            back = None                 # роздільність гри вибрав гравець — тепер вона його
+        if final:
+            return None, back
+        cur = C.quiet_res_for(appid, external=False)
+        if restore:
+            return None, None if cur else back
+        if C.external_display(drm):
+            return None, None
+        return (tuple(int(x) for x in cur.split("x")) if cur else None), None if cur else back
+    except Exception:  # noqa: BLE001 — гру запускаємо за будь-яких умов
+        return None, None
+
+
+def _quiet_mark_update(appid):
+    """Після запуску res_fix: записали 1440×900 — запам'ятати; повертали — забути."""
+    q, qb = QUIET.get(str(appid), (None, None))
+    wrote = str(appid) in QUIET_SET
+    if not (qb or (q and wrote)):
+        return
+    try:
+        marks = C.load_json(QUIET_MARK, {})
+        if q and wrote:
+            marks[str(appid)] = "x".join(map(str, q))
+        elif qb:
+            marks.pop(str(appid), None)
+        C.save_json(QUIET_MARK, marks)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+QUIET = {}       # appid → (quiet, quiet_back) на час одного запуску res_fix
+QUIET_SET = set()   # appid, яким цей запуск записав 1440×900
+
+
 def _fix_lines(lines, val_re, fmt, scr, appid, res_file, log, where):
     """Знайти пари ширина/висота в межах одного блоку (секції) і виправити."""
     found = {}
@@ -106,8 +163,11 @@ def _fix_lines(lines, val_re, fmt, scr, appid, res_file, log, where):
                 w, h = fmt["get"](mw), fmt["get"](mh)
             except ValueError:
                 continue
-            t = target_for(w, h, scr, appid, res_file)
+            q, qb = QUIET.get(str(appid), (None, None))
+            t = target_for(w, h, scr, appid, res_file, q, qb)
             if t:
+                if q and tuple(t) == tuple(q):
+                    QUIET_SET.add(str(appid))
                 lines[iw] = fmt["set"](mw, t[0])
                 lines[ih] = fmt["set"](mh, t[1])
                 log(f"роздільність у грі: {where} {kw}/{kh} {w}×{h} → {t[0]}×{t[1]}")
@@ -178,13 +238,23 @@ def fix_feral(path, scr, appid=None, res_file=None, log=print):
     return changed
 
 
-def run(appid, args, drm=None, compat=None, log=print, restore=False):
-    """restore=True — після виходу з гри: роздільність у грі назад під екран консолі (16:10)."""
+def run(appid, args, drm=None, compat=None, log=print, restore=False, final=False):
+    """restore=True — після виходу з гри: роздільність у грі назад під екран консолі (16:10).
+    final=True (з restore) — «Повернути все»: і 1440×900 тихого режиму назад на рідну."""
     if C.load_json(C.SETTINGS_FILE, {}).get("dock_auto", True) is False:
         return 0
     scr = panel_size(drm) if restore else screen(drm)
     if not scr or str(appid) in ("", "0"):
         return 0
+    QUIET[str(appid)] = _quiet_args(appid, restore, drm, final=final)
+    QUIET_SET.discard(str(appid))
+    try:
+        return _run(appid, args, scr, compat, log)
+    finally:
+        _quiet_mark_update(appid)
+
+
+def _run(appid, args, scr, compat, log):
     res_file = os.path.join(C.CFG_DIR, "resolution.json")
     compat = compat or os.environ.get("AUTOFPS_COMPAT") or os.environ.get("STEAM_COMPAT_DATA_PATH") or \
         os.path.join(C.HOME, ".local/share/Steam/steamapps/compatdata", str(appid))

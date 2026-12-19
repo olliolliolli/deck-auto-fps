@@ -1133,6 +1133,11 @@ class OptiRatioAdapter:
         if getattr(self, "bound", None) == "cpu":
             return [dict(original)]     # роздільність не розвантажує процесор (орди Swarm)
         out_h = int(((self.device or {}).get("res") or [0, 1200])[1] or 1200)
+        if (self.device or {}).get("quiet_res"):
+            # тихий режим, вихід 1440×900: рендер FSR не нижче 720p (900 / 1,25), інакше «мило»
+            mh = C.QUIET_MIN_RENDER_H
+            return [{"ratio": f"{r:.2f}"} for r in self.RATIOS if out_h / r >= mh] or \
+                [{"ratio": f"{max(1.0, out_h / mh):.2f}"}]
         return [{"ratio": f"{r:.2f}"} for r in self.RATIOS if out_h / r >= self.MIN_H] or [{"ratio": "1.50"}]
 
     def write(self, cfg, values):
@@ -1417,6 +1422,64 @@ def predict_level(hist, target, n, fallback):
     return n - 1 if best is None else best
 
 
+RENDER_KEYS = ("sg.ResolutionQuality", "scale")    # масштаб рендеру, % (Unreal / Unity)
+QUIET_RES_GAIN = 1.5   # 1200p → 900p (56 % пікселів): ≈ +50 % FPS у грі з упором у GPU (обережна оцінка)
+
+
+def clamp_render(ladder, out_h, min_h=None):
+    """Тихий режим, вихід 1440×900: масштаб рендеру не нижче min_h (720p → 80 %). Однакові сусідні
+    сходинки після обрізання — одна (інакше підбір «знижував» би, нічого не змінюючи)."""
+    min_h = min_h or C.QUIET_MIN_RENDER_H
+    if not out_h or out_h <= min_h:
+        return ladder
+    lo = int(-(-min_h * 100 // out_h))                   # ceil(720 · 100 / 900) = 80
+    out = []
+    for st in ladder:
+        st = dict(st)
+        for k in RENDER_KEYS:
+            try:
+                if k in st and st[k] is not None and float(st[k]) < lo:
+                    st[k] = str(lo) if isinstance(st[k], str) else lo
+            except (TypeError, ValueError):
+                pass
+        if not out or out[-1] != st:
+            out.append(st)
+    return out
+
+
+def quiet_plan(value, target, lvl, steps, hist=None, native=True, res_ok=False, can_up=False, rough=False):
+    """Тихий режим (0.91), пріоритети: ціль рівно > найменша потужність > якість. Що робити, коли
+    на поточній сходинці живлення замір (value — FPS гри) не дотягує:
+      ok        — тримає;
+      res900    — спершу вихід 1440×900 (вимоглива гра; рідна роздільність ще не знижувалась);
+      lower_gfx — нижча сходинка графіки (автопідбір з наступного запуску);
+      power_up  — навіть мінімальна графіка не потягне (за прогнозом) — живлення на одну сходинку вгору;
+      advise    — вище нікуди: порада (ціль 30 + MAKO або вимкнути тихий режим для гри)."""
+    if value >= target * 0.97 and not rough:
+        return "ok"
+    floor = max(0, int(steps or 0) - 1)
+    lvl = min(int(lvl or 0), floor)
+    g = _gain(list(hist or []) + [{"level": lvl, "p10": value}])
+    at_floor = value * g ** (floor - lvl)                 # прогноз FPS на мінімальній графіці
+    if native and res_ok:
+        if at_floor * QUIET_RES_GAIN < target * 0.95 and can_up:
+            return "power_up"                             # і 900p з мінімумом не врятують
+        return "res900"
+    if lvl >= floor or at_floor < target * 0.95:
+        return "power_up" if can_up else "advise"
+    return "lower_gfx"
+
+
+def ladder_reset(entry, sig, fsr2=False):
+    """Драбина змінилась (інша роздільність, міст FSR 4, упор у процесор) — підбір заново. Позначки тихого
+    режиму (quiet_fail) — теж: номери сходинок у новій драбині означають інше."""
+    if entry.get("ladder_sig") != sig and (entry.get("ladder_sig") or fsr2):
+        for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "start_scaled",
+                  "quiet_fail"):
+            entry.pop(k, None)
+    entry["ladder_sig"] = sig
+
+
 def first_guess(target, device, n):
     """Перший запуск без замірів: типова сходинка для цілі на цьому пристрої."""
     frac = 0.15 if target <= 30 else 0.35 if target <= 40 else 0.5 if target <= 48 else \
@@ -1426,8 +1489,10 @@ def first_guess(target, device, n):
     return max(0, min(n - 1, int(round(frac * (n - 1)))))
 
 
-def decide(entry, target, n, floor=0):
+def decide(entry, target, n, floor=0, quiet=False):
     """Повертає (нова_сходинка, пояснення). Змінює entry на місці.
+    quiet — тихий режим (0.91): сходинки з quiet_fail (на стелі тихого живлення не тримали ціль або
+    APU довго був гарячіший за ціль) теж «не тягнуть»; без тихого режиму ці позначки не діють.
 
     Усі заміри гри (на будь-якій сходинці й за будь-якої цілі) — це модель «FPS від сходинки».
     Новий замір уточнює модель, і одразу стрибаємо на сходинку, що за прогнозом тягне ціль.
@@ -1477,6 +1542,8 @@ def decide(entry, target, n, floor=0):
     else:
         entry.pop("rough", None)
     entry["failed"], entry["ok"] = sorted(failed), sorted(ok)
+    qf = set(int(x) for x in entry.get("quiet_fail", [])) if quiet else set()
+    failed, ok = failed | qf, ok - qf     # не в entry["failed"]: без тихого режиму позначки не діють
     low = f", але кадри нерівні (1% low {float(last['low1']):.0f})"         if lvl in rough and last and last.get("low1") is not None else ""
 
     want = predict_level(hist, target, n, lvl)
@@ -1492,6 +1559,9 @@ def decide(entry, target, n, floor=0):
         want = lvl                                  # уже на налаштуваннях гравця — вище не йдемо
     if want == lvl:
         entry["converged"] = True
+        if lvl in qf:
+            return lvl, (f"Тихий режим: навіть на мінімумі графіки ціль {target} не тримається тихим живленням. "
+                         "Знизь ліміт FPS або вимкни тихий режим для гри")
         if lvl in rough:
             return lvl, (f"Навіть на мінімумі кадри нерівні при цілі {target}{low}. "
                          "Знизь ліміт FPS або вимкни генерацію кадрів (вкладка MAKO)")
@@ -1626,6 +1696,12 @@ def run(appid, args, device=None, log=print):
     if res and re.match(r"^\d+x\d+$", res):
         w, h = (int(x) for x in res.split("x"))
         device = dict(device, res=[w, h], res_override=True)
+    else:
+        qr = C.quiet_res_for(appid, settings)           # тихий режим: вимоглива гра — 1440×900
+        if qr:
+            w, h = (int(x) for x in qr.split("x"))
+            device = dict(device, res=[w, h], res_override=True, quiet_res=True)
+            log(f"тихий режим: вимоглива гра — вихід {w}×{h}, рендер не нижче {C.QUIET_MIN_RENDER_H}p")
     tune = C.load_json(C.TUNE_FILE, {})
     key = f"{appid}:{device['id']}"
     entry = tune.setdefault(key, {"level": device["start_level"]})
@@ -1827,7 +1903,9 @@ def run(appid, args, device=None, log=print):
         # напр. 47 ÷ 2 = 30 замість 47, коли Lossless уже вимкнено)
         settings = dict(settings, last_fg_mult=C.fg_multiplier_now(settings))
         log(f"генерація кадрів при запуску: ×{settings['last_fg_mult']}")
-    target = C.quality_target(settings, device)
+    game = C.load_json(C.GAMES_FILE, {}).get(str(appid))
+    # тихий режим з MAKO: ціль 40 лише на екрані консолі з VRR (телевізор — своя логіка)
+    target = C.quality_target(settings, dict(device, tv=True) if C.external_display() else device, game)
     allow_low = bool(settings.get("lowres_for_quality", True))
     if not allow_low and entry.get("track") == "lowres":
         for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "track",
@@ -1850,15 +1928,16 @@ def run(appid, args, device=None, log=print):
     if last:
         bottleneck(entry, last, target)
     adapter.bound = entry.get("bound")
+    if device.get("quiet_res") and track == "lowres":
+        track = entry["track"] = "native"               # 900p уже нижча роздільність — без ≈HD поверх
     ladder = adapter.ladder(entry["original"], scale if track == "lowres" else None)
+    if device.get("quiet_res"):
+        ladder = clamp_render(ladder, int(device["res"][1]))
     # Стартова сходинка задана для 12-сходинкової драбини Unreal. У коротших (RE Engine — 4–8)
     # вона означала б «усе на мінімум» — масштабуємо пропорційно (один раз, до першого заміру).
     # Драбина змінилась (напр. увімкнено міст FSR 4 — з'явились кроки роздільності): підбір заново
     sig = f"{len(ladder)}:{RE_FSR2_KEY in ladder[0]}:hh2:{device.get('res')}:{entry.get('bound') or 'gpu'}"
-    if entry.get("ladder_sig") != sig and (entry.get("ladder_sig") or RE_FSR2_KEY in ladder[0]):
-        for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "start_scaled"):
-            entry.pop(k, None)
-    entry["ladder_sig"] = sig
+    ladder_reset(entry, sig, RE_FSR2_KEY in ladder[0])
     user_lvl = nearest_level(entry["original"], ladder)
     if user_lvl is not None:
         entry["user_level"] = user_lvl
@@ -1877,7 +1956,9 @@ def run(appid, args, device=None, log=print):
         entry.pop("last", None)
         entry.pop("start_from_user", None)
     entry["start_scaled"] = True
-    level, note = decide(entry, target, len(ladder), max(int(entry.get("user_level") or 0), int(entry.get("eco_min") or 0)))
+    quiet = C.quiet_for(settings, game) != "off"
+    level, note = decide(entry, target, len(ladder), max(int(entry.get("user_level") or 0), int(entry.get("eco_min") or 0)),
+                         quiet=quiet)
     if adapter.engine == "opti_ratio" and "процесор" in (note or ""):
         note = ("FPS не залежить від роздільності рендеру — гра впирається в процесор (орди). "
                 "Допоможе нижча дальність і ефекти в меню гри")

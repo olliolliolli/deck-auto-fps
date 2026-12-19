@@ -19,6 +19,53 @@ PER_GAME_KEYS = ("bat_mode", "ac_mode", "quality_target", "auto_tdp", "auto_gpu_
                  "mango_limiter", "respect_manual_graphics", "lock_config", "clean_picture", "skip_intros",
                  "ue5_tweak")
 
+# Тихий режим (0.91): справжньої кривої вентилятора на Legion Go S немає (BIOS), тож тиша = менше тепла —
+# стеля живлення, без турбо CPU, нижча температура APU. Вимкнути для окремої гри — games.json → "quiet": "off"
+QUIET_MODES = ("off", "quiet", "max_quiet")
+# Вимоглива гра в тихому режимі (на тихому живленні не тримає ціль на повній графіці): вихід гри 1440×900
+# замість 1920×1200 панелі — 56 % пікселів, gamescope масштабує на панель. Перший крок «графіки нижче»:
+# дає більше, ніж кілька сходинок якості, і не «мило», бо рендер не нижче QUIET_MIN_RENDER_H.
+QUIET_RES = (1440, 900)
+QUIET_MIN_RENDER_H = 720   # ефективна внутрішня роздільність (масштаб рендеру / FSR) — не нижче 720p
+# ігри, яким інтерфейс справді поставив 1440×900 у «Роздільності гри» Steam (SetAppResolutionOverride):
+# власна роздільність гравця в Steam важливіша — тоді ні res_fix, ні підбір графіки 900p не вважають
+QUIET_STEAM_FILE = os.path.join(CFG_DIR, "quiet_res_steam.json")
+
+
+def quiet_for(settings, game=None):
+    """Тихий режим для гри: загальне налаштування, якщо гравець не вимкнув його саме для цієї гри."""
+    q = str((settings or {}).get("quiet", "off"))
+    if q not in QUIET_MODES:
+        q = "off"
+    if isinstance(game, dict) and game.get("quiet") == "off":
+        return "off"
+    return q
+
+
+def quiet_res_for(appid, settings=None, games=None, manual=None, external=None, applied=None):
+    """«1440x900», якщо гра вимоглива в тихому режимі (games.json → quiet_res), тихий режим для неї
+    увімкнено, гравець не вибрав власну роздільність (resolution.json, «рідна» — quiet_res_off), Steam
+    справді запускає гру в 1440×900 (applied: None — з QUIET_STEAM_FILE, True — не перевіряти, напр. «що
+    поставити» для інтерфейсу; інакше набір appid) і гра — на екрані консолі, не на ТВ."""
+    settings = load_json(SETTINGS_FILE, {}) if settings is None else settings
+    games = load_json(GAMES_FILE, {}) if games is None else games
+    g = (games or {}).get(str(appid)) or {}
+    r = g.get("quiet_res") if isinstance(g, dict) else None
+    if not r or not re.match(r"^\d+x\d+$", str(r)) or quiet_for(settings, g) == "off" or g.get("quiet_res_off"):
+        return None
+    if manual is None:
+        manual = load_json(os.path.join(CFG_DIR, "resolution.json"), {}).get(str(appid))
+    if manual:
+        return None                       # власна роздільність гравця важливіша
+    if applied is None:
+        applied = load_json(QUIET_STEAM_FILE, [])
+    if applied is not True and str(appid) not in {str(x) for x in (applied or [])}:
+        return None                       # у Steam своя роздільність гравця (або ще не поставили)
+    if external is None:
+        external = external_display()
+    return None if external else str(r)
+
+
 # файли налаштувань, які можна робити «лише читання» (гра тоді не перезапише підібране);
 # реєстр Wine, сейви й PlayerPrefs — ніколи (там і прогрес, і все інше)
 LOCKABLE_EXT = (".ini", ".xml", ".json", ".cfg", ".txt", ".lua", ".config", ".conf")
@@ -432,10 +479,10 @@ def quality_target_why(settings, device):
     return f"Ліміт без фіксованого числа (VRR/Авто) — типова ціль пристрою {device['quality_target']}"
 
 
-def quality_target(settings, device):
+def quality_target(settings, device, game=None):
     """Під скільки справжніх FPS гри підбирати графіку.
     auto — з ліміту від батареї: ліміт = справжні кадри гри (генерація не враховується, не менше 30);
-    для VRR/«Авто» — типове значення пристрою."""
+    для VRR/«Авто» — типове значення пристрою. game — запис games.json (тихий режим вимкнено для гри)."""
     t = str(settings.get("quality_target", "auto"))
     if t != "auto":
         return int(t)
@@ -445,8 +492,12 @@ def quality_target(settings, device):
     if cap.isdigit():
         return max(30, int(cap))          # ліміт — справжні кадри гри, генерацію не враховуємо
     base = device["quality_target"]
+    vrr = settings.get("display_vrr", device.get("vrr"))
+    if quiet_for(settings, game) != "off" and vrr and not device.get("tv") \
+            and int(settings.get("last_fg_mult", 1) or 1) >= 2:
+        return FG_MIN_BASE                # тихий режим, «Авто»/VRR з MAKO: база 40 (×2 = 80 на екрані)
     # VRR саме поточного екрана (телевізор без VRR — ні); плагін зберігає це в налаштуваннях
-    if settings.get("display_vrr", device.get("vrr")):
+    if vrr:
         # без генерації кадрів нижче нижньої межі VRR (48 Гц на Legion Go S) вмикається LFC —
         # ціль графіки не нижча за неї; з генерацією (MAKO ×2) 40 → 80 на екрані — у межах VRR
         if os.environ.get("AUTOFPS_EXT_FG") is not None:
