@@ -562,7 +562,7 @@ function ScalingSection() {
 
 const TABS = [
   { id: "game", label: "Гра" },
-  { id: "fsr", label: "FSR" },
+  { id: "fsr", label: "FSR 4" },
   { id: "mako", label: "MAKO" },
   { id: "mode", label: "Режим" },
   { id: "gfx", label: "Графіка" },
@@ -576,31 +576,37 @@ function openTab(t: string) {
 }
 
 function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
+  // два ряди по три: у ширину меню шість назв не вміщаються
+  const rows = [TABS.slice(0, 3), TABS.slice(3)];
   return (
     <Focusable
-      style={{ display: "flex", gap: "4px", padding: "4px", background: "rgba(255,255,255,0.05)", borderRadius: "12px" }}
-      flow-children="horizontal"
+      style={{ display: "flex", flexDirection: "column", gap: "4px", padding: "4px", background: "rgba(255,255,255,0.05)", borderRadius: "12px" }}
+      flow-children="vertical"
     >
-      {TABS.map((t) => (
-        <FButton
-          key={t.id}
-          onClick={() => setTab(t.id)}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            padding: "6px 1px",
-            fontSize: "11.5px",
-            whiteSpace: "nowrap",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            fontWeight: 700,
-            borderRadius: "9px",
-            background: tab === t.id ? C.accent : "transparent",
-            color: tab === t.id ? "#fff" : "#9aa7b8",
-          }}
-        >
-          {t.label}
-        </FButton>
+      {rows.map((row, ri) => (
+        <Focusable key={ri} style={{ display: "flex", gap: "4px" }} flow-children="horizontal">
+          {row.map((t) => (
+            <FButton
+              key={t.id}
+              onClick={() => setTab(t.id)}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                padding: "6px 2px",
+                fontSize: "12px",
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                fontWeight: 700,
+                borderRadius: "9px",
+                background: tab === t.id ? C.accent : "transparent",
+                color: tab === t.id ? "#fff" : "#9aa7b8",
+              }}
+            >
+              {t.label}
+            </FButton>
+          ))}
+        </Focusable>
       ))}
     </Focusable>
   );
