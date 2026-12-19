@@ -545,7 +545,7 @@ class Sessions(Tmp):
         ctx = ER.context("379720")
         ER.record_session("379720", ctx, {}, [])                       # був чистий запуск без MAKO
         C.save_json(main.LAST_EXIT_FILE, {"appid": "379720", "session": "9-1000", "started": 1001, "t": 1006,
-                                          "dur": 5, "rc": 0, "steam_sig": 0, "fast": 1, "mako": 1, "hlx": "", "ll": 0})
+                                          "dur": 5, "rc": 1, "steam_sig": 0, "fast": 1, "mako": 1, "hlx": "", "ll": 0})   # 0.95: код ≠ 0
         p._lessons_end()
         self.assertFalse(ER.allowed("379720", "mako", ctx)[0])
         self.assertTrue(any("урок" in e["title"] for e in p.events))

@@ -310,7 +310,11 @@ write_exit() {  # $1 — код виходу гри (-1 — гра ще закр
 }
 # вихід через меню Steam: попередній last_exit.json одразу (steam_sig=1) — якщо Steam доб'є обгортку
 # раніше за кінець гри, плагін не прийме звичайний вихід за зависання
-on_signal() { STEAM_SIG=1; write_exit -1; [ -n "$GAME_PID" ] && kill -TERM "$GAME_PID" 2>/dev/null; log "сигнал від Steam — завершую гру"; }
+# Steam шле кілька сигналів поспіль (INT, потім TERM) — у журнал лише перший (0.95: писалось двічі)
+SIG_LOGGED=0
+on_signal() { STEAM_SIG=1; write_exit -1; [ -n "$GAME_PID" ] && kill -TERM "$GAME_PID" 2>/dev/null
+  [ "$SIG_LOGGED" = 1 ] && return 0
+  SIG_LOGGED=1; log "сигнал від Steam — завершую гру"; }
 trap on_signal TERM INT HUP
 # фонова команда в bash без job control стартує з ігнорованими SIGINT/SIGQUIT — повертаємо
 # стандартну реакцію (Steam зупиняє гру саме через SIGINT)

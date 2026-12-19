@@ -122,7 +122,9 @@ class T(Base):
         ER.record_session("1895880", ctx, {"graphics_up": 1}, ["abnormal_end"])
         self.assertTrue(ER.allowed("1895880", "graphics_up", ctx)[0])       # один слабкий сигнал — ще не вирок
         ER.record_session("1895880", ctx, {"graphics_up": 1}, ["abnormal_end"])
-        self.assertFalse(ER.allowed("1895880", "graphics_up", ctx)[0])      # повтор з тими самими підозрами
+        # 0.95: повтор лише слабких сигналів — нагляд, а не вимкнення
+        ok, _why, watch = ER.allowed("1895880", "graphics_up", ctx)
+        self.assertTrue(ok and watch)
         self.assertTrue(ER.allowed("999", "graphics_up", dict(ctx, appid="999"))[0])
 
     def test_weak_signal_acts_on_retest(self):

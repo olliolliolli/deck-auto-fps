@@ -2322,7 +2322,8 @@ def main():
     if len(sys.argv) < 2:
         return
     try:
-        run(sys.argv[1], sys.argv[2:])
+        with C.tune_lock(C.TUNE_FILE, timeout=5.0):   # плагін не перетре tune.json посеред підбору (0.95)
+            run(sys.argv[1], sys.argv[2:])
     except Exception as e:  # гру запускаємо за будь-яких умов
         print(f"autotune error: {e!r}")
     try:

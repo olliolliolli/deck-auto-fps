@@ -28,6 +28,8 @@ VARS = ("ue5_tweak", "clean_picture", "intro_skip", "hlx", "ll", "mako", "force_
 # порядок повернення після падіння: спершу найменш підозріле
 RETEST_ORDER = ("intro_skip", "clean_picture", "graphics_up", "force_ini", "mako", "hlx", "ue5_tweak", "ll")
 STRONG = ("uecc", "coredump", "fast_exit")      # слабкі сигнали (abnormal_end, rc) класових уроків не дають
+# слабкі: abnormal_end (обгортка не дописала кінець), rc (код падіння), hang (кадри завмерли ≥ 15 с, 0.95),
+# fast_exit0 (швидке закриття з кодом 0 — часто сам гравець, 0.95)
 CLASS_CONFIRM_GAMES = 2                          # стільки РІЗНИХ ігор — і урок діє на весь клас
 PROBATION_TTL = 60 * 86400
 LEVEL = {"on": 0, "probation": 1, "risk_only": 2, "off": 3}   # злиття: суворіше перемагає
@@ -423,6 +425,10 @@ def allowed(appid, var, ctx=None, rules=None):
         if rt and rt[0] == var:
             return True, "повертаю на перевірку (по одному за запуск)", True
         return False, off.get("why", "гра падала з цим"), False
+    watch = (g.get("watch") or {}).get(var)
+    if watch and not mine:
+        # 0.95: двічі слабкий сигнал (зависання / обірвана сесія) з тими самими змінами — нагляд, не вимкнення
+        return True, watch.get("why", "на пробі: гра зависала з цим"), True
     if ctx is not None and not mine:
         cl = (d["classes"].get(scope_key(ctx)) or {}).get(var) or {}
         games = sorted(a for a in (cl.get("games") or {}) if a != appid)
@@ -444,7 +450,8 @@ def allowed(appid, var, ctx=None, rules=None):
 
 def record_session(appid, ctx, active, signals, build=""):
     """Після гри. active — {var: значення} втручань цієї сесії; signals — сигнали падіння
-    ("uecc", "coredump", "fast_exit" — сильні; "abnormal_end", "rc" — слабкі). Повертає текст тосту або ""."""
+    ("uecc", "coredump", "fast_exit" — сильні; "abnormal_end", "rc", "hang", "fast_exit0" — слабкі).
+    Повертає текст тосту або ""."""
     appid = str(appid)
     d = _lessons()
     g = d["games"].setdefault(appid, {})
@@ -460,6 +467,8 @@ def record_session(appid, ctx, active, signals, build=""):
     rt = list(g.get("retest") or [])
     if not signals:
         g["clean"] = ((g.get("clean") or []) + [{"t": now, "vars": act}])[-5:]
+        if g.get("watch"):                            # чистий запуск з пунктом на нагляді — нагляд знято
+            g["watch"] = {k: v for k, v in g["watch"].items() if k not in act}
         if rt and rt[0] in act:                       # повернутий пункт пройшов чистий запуск
             (g.get("off") or {}).pop(rt[0], None)
             g["retest"] = rt[1:]
@@ -484,11 +493,19 @@ def record_session(appid, ctx, active, signals, build=""):
     g["crash"] = ((g.get("crash") or []) + [{"t": now, "sig": list(signals), "vars": act, "sus": suspects}])[-10:]
     offd = g.setdefault("off", {})
     msg = ""
-    repeat = bool(suspects) and sorted(prev_crash.get("sus") or []) == sorted(suspects)
+    same = bool(suspects) and sorted(prev_crash.get("sus") or []) == sorted(suspects)
+    # 0.95: «повтор» — лише якщо серед цих двох падінь є хоч один сильний сигнал. Два слабкі (зависання через
+    # відеопам'ять R&C 19.12, обірвана сесія) самі MAKO / FSR 4 не вимикають — лише нагляд (watch)
+    prev_strong = any(s in STRONG for s in (prev_crash.get("sig") or []))
+    repeat = same and prev_strong
     if not strong and not (rt and rt[0] in act) and not repeat:
         # слабкий сигнал (зависання / перезавантаження, код виходу) діє лише з повтором — той самий набір
         # підозр у попередньому падінні — або для пункту, що повертається на перевірку (0.92: R&C 19.12 —
         # причиною було трасування, а не MAKO / FSR 4)
+        if same:
+            w = g.setdefault("watch", {})
+            for v in suspects:
+                w[v] = {"t": now, "why": f"на пробі: гра двічі не завершилась нормально з цим ({', '.join(signals)})"}
         C.save_json(lessons_file(), d)
         return ""
     if rt and rt[0] in act:
@@ -544,6 +561,7 @@ def user_allow(appid, var, on=True):
     if on:
         # гравець бере ризик на себе: підозра знята й з черги повернень
         (g.get("off") or {}).pop(var, None)
+        (g.get("watch") or {}).pop(var, None)
         g["retest"] = [v for v in (g.get("retest") or []) if v != var]
     C.save_json(lessons_file(), d)
 

@@ -221,6 +221,88 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+def save_json_durable(path, data):
+    """Як save_json, але з fsync файлу й теки (0.95): запис переживе примусове перезавантаження одразу
+    після нього — гра на відеопам'яті зависає намертво за секунди, кінця гри може не бути."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    import threading
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass                                   # тека без fsync (Windows у тестах) — файл уже на диску
+
+
+# tune.json пишуть цикл подій плагіна (_record_tune), його потоки (_gtt_tick, _quiet_mark) і обгортка
+# (autotune.py — окремий процес). Кожен робить «прочитав → змінив → записав»: без замка одна зміна
+# перетирала іншу (губились mem_drop і позначки GTT). RLock — для потоків плагіна (вкладені виклики
+# дозволено), flock на окремому файлі — між процесами. flock чекаємо обмежено: цикл подій не має
+# «висіти» (0,3 с), потоки — до 3 с; не дочекались — пишемо без нього (як до 0.95), а не стоїмо.
+import contextlib  # noqa: E402
+import threading as _threading  # noqa: E402
+
+_TUNE_RLOCK = _threading.RLock()
+_tune_local = _threading.local()       # глибина вкладення в цьому потоці (flock — лише на зовнішньому рівні)
+
+
+def _flock(lock_path, timeout):
+    try:
+        import fcntl
+    except ImportError:
+        return None                            # Windows (тести) — лише RLock
+    try:
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return None
+    import time as _t
+    end = _t.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if _t.monotonic() >= end:
+                os.close(fd)
+                return None
+            _t.sleep(0.02)
+
+
+@contextlib.contextmanager
+def tune_lock(path=None, timeout=None):
+    """Замок на load-modify-save tune.json (і для потоків, і між процесами). Спершу flock (обмежене
+    очікування), потім RLock: RLock ніколи не тримають, поки чекають flock, — інший потік (і цикл подій)
+    чекає на нього лише коротку секцію «прочитав → змінив → записав»."""
+    if timeout is None:
+        timeout = 0.3 if _threading.current_thread() is _threading.main_thread() else 3.0
+    depth = getattr(_tune_local, "depth", 0)
+    fd = _flock((path or TUNE_FILE) + ".lock", timeout) if depth == 0 else None
+    _TUNE_RLOCK.acquire()
+    _tune_local.depth = depth + 1
+    try:
+        yield
+    finally:
+        _tune_local.depth = depth
+        _TUNE_RLOCK.release()
+        if fd is not None:
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+            os.close(fd)
+
+
 def hmean(vals, floor_frac=0.5):
     """Середній FPS як кадри ÷ час (гармонійне середнє вибірок FPS): звичайне mean(1000/кадр) завищене —
     повільні кадри тривають довше, а важать у ньому як швидкі (аудит 0.92: +1,5 %).

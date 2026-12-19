@@ -83,6 +83,7 @@ def plugin(quiet="max_quiet", now=None):
     p.game_bound, p.quiet_turbo, p.quiet_ceil, p.qt_hot_since, p.qt_cool_since = None, False, None, 0.0, 0.0
     p.quiet_marked, p.quiet_plans, p.quiet_temp, p.quiet_gfx_can = set(), set(), False, False
     p.quiet_res_on, p.manual_res, p.tune_level, p.quiet_tune_mark = False, False, 3, None
+    p.live_sm_s = 600.0                          # 0.95: тихий режим змінює графіку лише після 2 хв чистої гри
 
     def tdp_set(i, why=""):
         p.sets.append((i, why))
@@ -871,7 +872,7 @@ class ReviewMedium(unittest.TestCase):
         p.quiet_marked = set()
         p._quiet_mark("hot", "APU 79 °C")
         self.assertEqual((entry["quiet_fail"], entry["quiet_hot"]), ([3], 2))   # третьої позначки немає
-        p.quiet_marked = set()
+        p.quiet_marked, p.quiet_next = set(), None              # наступний запуск (0.95: одна зміна за запуск)
         p._quiet_mark("fps", "не тримає")                          # FPS — без ліміту
         self.assertEqual(entry["quiet_fail"], [3, 4])
 
