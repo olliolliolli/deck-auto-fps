@@ -555,7 +555,7 @@ function ScalingSection() {
           />
         </PanelSectionRow>
       )}
-      <Note>Коли гра рендерить нижче за екран (роздільність гри у «Ще» або в її меню) — чим добудовувати картинку. Для ігор без FSR 4. Те саме, що в меню Steam → Продуктивність</Note>
+      <Note>Коли гра рендерить нижче за екран (роздільність гри у «Графіка» або в її меню) — чим добудовувати картинку. Для ігор без FSR 4. Те саме, що в меню Steam → Продуктивність</Note>
     </>
   );
 }
@@ -997,7 +997,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
               }}
             />
           )}
-          <Note>Чиста картинка, UE5 твік і пропуск заставок — для всіх ігор у «Ще» → «Графіка ігор»</Note>
+          <Note>Чиста картинка, UE5 твік і пропуск заставок — для всіх ігор у «Графіка» → «Графіка ігор»</Note>
           {enabled && (
             <FButton
               onClick={() => toggleAutofps(false)}
@@ -1488,7 +1488,7 @@ function MakoSettings({
           {T("gamescope_wsi_compatibility", "Шар Gamescope WSI" + R)}
           {T("swapchain_image_count_compatibility", "Мінімум буферів гри" + R, "Зберегти кількість swapchain-зображень, яку просить гра")}
           {T("mailbox_presentation_compatibility", "Показ через MAILBOX" + R, "Замість FIFO — для ігор з ривками показу")}
-          {T("disable_steamdeck_mode", "Вимкнути режим Steam Deck" + R, "AutoFPS має такий самий перемикач у «Ще» — досить одного")}
+          {T("disable_steamdeck_mode", "Вимкнути режим Steam Deck" + R, "AutoFPS має такий самий перемикач у «Режим» — досить одного")}
           {T("enable_zink", "Zink для OpenGL-ігор" + R)}
           {cfg.enable_zink && T("zink_gamescope_composition", "Композиція Gamescope для Zink" + R)}
           {T("force_alsa_audio", "Звук через ALSA" + R, "Для ігор з проблемним звуком")}
@@ -1753,7 +1753,7 @@ function MakoTab() {
   );
 }
 
-// ------------------------------------------------------------------ вкладка «Ще»
+// ------------------------------------------------------------------ вкладки «Режим», «Графіка», «Сервіс»
 
 const RES_16_10 = [
   { w: 1920, h: 1200, label: "1920×1200 (рідна)" },

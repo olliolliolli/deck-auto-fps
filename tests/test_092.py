@@ -492,6 +492,28 @@ class Sessions(Tmp):
         self.assertTrue(any("не завершилась нормально" in e["title"] for e in p.events))
         self.assertIsNone(p._stale_session_check())    # уже оброблено
 
+    def test_stale_after_gtt_full_no_lesson(self):
+        # 0.94.1: цієї сесії GTT доходив до ліміту — причина відома, уроків проти FSR 4 Lite / MAKO не пишемо
+        C.save_json(main.CURRENT_FILE, {"appid": "1895880", "pid": 4276, "started": 1797638509, "ext_fg": 1,
+                                        "opti_method": "hlx-scaler", "session": "4276-1797638509"})
+        C.save_json(main.TUNE_FILE, {"1895880:legion_go_s": {"engine": "generic:winreg", "mem_drop": 1,
+                                                             "gtt_hit": 1797638700}})
+        p = self.plugin()
+        p._detect_game = lambda: None
+        self.assertEqual(p._stale_session_check(), "gtt_full")
+        self.assertFalse(os.path.exists(main.CURRENT_FILE))
+        self.assertEqual(ER._lessons()["games"].get("1895880", {}).get("crash", []), [])
+        self.assertTrue(any("відеопам" in e["title"] for e in p.events))
+
+    def test_stale_old_gtt_mark_still_lesson(self):
+        # позначка GTT від давньої сесії — ця сесія обірвалась з іншої причини
+        C.save_json(main.CURRENT_FILE, {"appid": "1895880", "pid": 4276, "started": 1797638509, "ext_fg": 1,
+                                        "session": "4276-1797638509"})
+        C.save_json(main.TUNE_FILE, {"1895880:legion_go_s": {"engine": "generic:winreg", "gtt_hit": 1797000000}})
+        p = self.plugin()
+        p._detect_game = lambda: None
+        self.assertEqual(p._stale_session_check(), "abnormal_end")
+
     def test_stale_legacy_session_only_toast(self):
         # current.json від обгортки до 0.92 (без session): невідомо, що було ввімкнено — лише тост
         C.save_json(main.CURRENT_FILE, {"appid": "1895880", "pid": 4276, "started": 1797638509, "ext_fg": 1})

@@ -868,6 +868,7 @@ class Plugin:
         if not self.appid:
             return
         appid, started, cur = str(self.appid), float(self.game_started), dict(self.cur_info or {})
+        gtt = bool(getattr(self, "gtt_hit", False))
 
         def job():
             try:
@@ -897,11 +898,15 @@ class Plugin:
                             signals.append("uecc")
                     except Exception:  # noqa: BLE001
                         pass
+                if gtt:
+                    # відеопам'ять (GTT) була біля ліміту: зависання / вбита гра — через пам'ять, а не через
+                    # FSR 4 Lite / MAKO / твіки; текстури вже знижено (_gtt_tick). Справжні падіння лишаються.
+                    signals = [s for s in signals if s not in ("abnormal_end", "fast_exit")]
                 msg = self._lessons_record(appid, started, cur, ex, sorted(set(signals)))
                 self._lessons_ck = None
                 if msg:
                     self._notify("AutoFPS: урок з падіння",
-                                 msg + ". Повернути: меню AutoFPS → «Ще» → «Графіка ігор» → «Увімкнути для цієї гри»")
+                                 msg + ". Повернути: меню AutoFPS → «Графіка» → «Графіка ігор» → «Увімкнути для цієї гри»")
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"уроки: {e!r}")
         self._run_io(job)
@@ -947,19 +952,43 @@ class Plugin:
             return None                          # обгортка дожила до кінця гри — лише не прибрала current.json
         boot = self._boot_time()
         reboot = bool(boot and started and boot > started)
+        when = time.strftime("%d.%m %H:%M", time.localtime(started)) if started else "?"
+        if self._gtt_hit_since(appid, started):
+            # 0.94.1: цієї сесії GTT доходив до ліміту (R&C 19.12: гра застрягла в ядрі, лише перезавантаження) —
+            # причина відома, уроків проти втручань не пишемо; текстури вже знижено з наступного запуску
+            decky.logger.info(f"обірвана сесія {appid}: відеопам'ять біля ліміту — без уроку")
+            self._notify("AutoFPS: гра зависла через відеопам'ять",
+                         f"{self._game_name(appid) or 'Гра ' + appid} (запуск {when}): відеопам'ять заповнилась. "
+                         "З наступного запуску текстури нижче — так має не повторитись")
+            return "gtt_full"
         msg = ""
         if cur.get("session"):                   # сесія обгортки 0.92+: відомо, що саме було ввімкнено
             try:
                 msg = self._lessons_record(appid, started, cur, {}, ["abnormal_end"])
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"уроки (обірвана сесія): {e!r}")
-        when = time.strftime("%d.%m %H:%M", time.localtime(started)) if started else "?"
         self._notify("AutoFPS: гра не завершилась нормально",
                      f"{self._game_name(appid) or 'Гра ' + appid} (запуск {when}): "
                      + ("система перезавантажилась посеред гри. " if reboot else "сесія обірвалась без виходу з гри. ")
                      + (msg + ". " if msg else "Якщо повториться — AutoFPS вимкне для гри останні зміни. ")
-                     + "Збери діагностику в «Ще», якщо гра зависла")
+                     + "Збери діагностику в «Сервіс», якщо гра зависла")
         return "abnormal_end"
+
+    @staticmethod
+    def _gtt_hit_since(appid, started):
+        """У tune.json гри є позначка _gtt_tick, поставлена під час цієї сесії (або пізніше)."""
+        try:
+            tune = _load_json(TUNE_FILE, {}) or {}
+        except Exception:  # noqa: BLE001
+            return False
+        for k, e in tune.items():
+            if str(k).split(":")[0] == str(appid) and isinstance(e, dict):
+                try:
+                    if int(e.get("gtt_hit") or 0) >= int(started) - 5 > 0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        return False
 
     def _ue_crash_job(self, appid, started):
         try:
@@ -970,7 +999,7 @@ class Plugin:
             if UE.crash_check(appid, started, log=decky.logger.info, ended=float(ex.get("t") or 0) or None):
                 self._notify("AutoFPS: UE5 твік вимкнено для цієї гри",
                              "Гра впала з ним (звіт у Saved/Crashes). Наступний запуск — без твіку. "
-                             "Увімкнути знову: «Ще» → «Графіка ігор» → «Увімкнути для цієї гри»")
+                             "Увімкнути знову: «Графіка» → «Графіка ігор» → «Увімкнути для цієї гри»")
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"ue crash check: {e!r}")
 
@@ -997,7 +1026,7 @@ class Plugin:
                          "Гра завершилась з помилкою (не зависла консоль). Обмежувач кадрів OptiScaler для неї вимкнено")
         else:
             self._notify("AutoFPS: гра впала", f"Гра завершилась з помилкою (сигнал {sig}), консоль у порядку. "
-                                               "Якщо повториться — натисни «Зібрати діагностику» в «Ще»")
+                                               "Якщо повториться — натисни «Зібрати діагностику» в «Сервіс»")
 
     def _report_crash(self):
         crash = _load_json(os.path.join(CACHE_DIR, "last_crash.json"), None)
@@ -1566,7 +1595,7 @@ class Plugin:
         """0.91, разово: «максимально тихо» і для наявних користувачів; графіку — заново на тихому живленні."""
         if self.settings.get("quiet_migrated"):
             return
-        # 0.91: «максимально тихо» — і для наявних користувачів (вимкнути: «Ще» → «Головне»)
+        # 0.91: «максимально тихо» — і для наявних користувачів (вимкнути: «Режим» → «Головне»)
         self.settings["quiet"] = "max_quiet"
         self.settings["quiet_migrated"] = True
         _save_json(SETTINGS_FILE, self.settings)
@@ -4175,7 +4204,7 @@ class Plugin:
             elif warn_now and warn.get("launcher") == "mako_lesson":
                 self._notify("AutoFPS: MAKO вимкнено для цієї гри",
                              "Гра закривалась з генерацією кадрів MAKO — цей запуск без неї. Повернути: меню AutoFPS → "
-                             "«Ще» → «Графіка ігор» → «Увімкнути для цієї гри»")
+                             "«Графіка» → «Графіка ігор» → «Увімкнути для цієї гри»")
             elif warn_now and warn.get("launcher") == "nexus":
                 self._notify("AutoFPS: Nexus уже був відкритий",
                              "Гра стартувала через відкритий Nexus — MAKO, ліміт FPS і заміри до неї не дійдуть. "
