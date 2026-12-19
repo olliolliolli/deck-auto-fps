@@ -2237,7 +2237,7 @@ def run(appid, args, device=None, log=print):
     if (settings.get("lock_config", False) or entry.get("force_ini") or rule_lock) \
             and not getattr(adapter, "no_lock", False):
         # «лише читання»: гра не перезапише підібране (ні з меню, ні при виході, ні з хмари);
-        # для ігор, що самі відновлюють графіку зі свого сейва (force_ini / правило ro-lock), — завжди
+        # для ігор, що самі відновлюють графіку зі свого сейва (force_ini / перевірене правило гри), — завжди
         files = [cfg] + (adapter.overlays(cfg) if hasattr(adapter, "overlays") else [])
         locked = C.lock_files(files)
         if locked:

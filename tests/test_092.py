@@ -102,7 +102,7 @@ class RulesOnIncidents(Tmp):
 
     def test_rules_file_valid(self):
         rules = ER.load_rules()
-        self.assertEqual(len(rules), 13)
+        self.assertEqual(len(rules), 12)
         ids = [r["id"] for r in rules]
         self.assertEqual(len(ids), len(set(ids)))
         for r in rules:                                    # опечатка в умові вимкнула б правило мовчки
@@ -112,13 +112,14 @@ class RulesOnIncidents(Tmp):
 
     def test_ue_save_overrides_ng2b(self):
         r = ER.for_game("3287520", adapter="unreal")
-        self.assertIn("ue-save-overrides", r.ids)
+        self.assertIn("ng2b-save-overrides", r.ids)
         self.assertTrue(r.flag("force_ini") and r.flag("lock") and r.flag("keep_engine_ini_lock"))
 
-    def test_ro_lock_generic(self):
+    def test_pcgw_ro_does_not_lock(self):
+        # PCGW «ro» точне ~4/231 (рев'ю 0.61.1), блокування ламало збереження звуку й керування —
+        # лише підказка в самоперевірці, правило нічого не блокує і не вмикає force_ini
         r = ER.for_game("777", adapter="generic:ini")
-        self.assertIn("ro-lock", r.ids)
-        self.assertTrue(r.flag("lock"))
+        self.assertFalse(r.flag("lock"))
         self.assertFalse(r.flag("force_ini"))
 
     def test_anticheat_sm2(self):
