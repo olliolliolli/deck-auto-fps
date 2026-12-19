@@ -198,7 +198,47 @@ def apply_to(path, tweaks=None, begin=BEGIN, end=END, lock=True):
     return len(add)
 
 
-def crash_check(appid, started, log=print):
+def _exit_crash(d):
+    """Звіт UE написано під час виходу з гри (CrashContext: IsRequestingExit=true) — це не падіння в грі."""
+    for p in glob.glob(os.path.join(d, "CrashContext.runtime-xml")):
+        try:
+            with open(p, encoding="utf-8", errors="ignore") as f:
+                text = f.read(200000)
+        except OSError:
+            continue
+        m = re.search(r"<IsRequestingExit>\s*(\w+)\s*</IsRequestingExit>", text)
+        if m and m.group(1).lower() in ("true", "1"):
+            return True
+    return False
+
+
+EARLY_S = 300      # падіння в перші 5 хв — завжди падіння (пізніше — лише якщо звіт не з виходу з гри)
+
+
+def find_crash(path, started, ended=None):
+    """Новий звіт UECC у Saved/Crashes за сесію: тека або None. ended (0.92, з last_exit.json обгортки) — кінець
+    сесії: тоді рахуються й падіння пізніше перших 5 хв, крім звітів, написаних на виході з гри."""
+    norm = (path or "").replace("\\", "/")
+    i = norm.find("/Saved/")
+    if i < 0:
+        return None
+    crashes = os.path.join(norm[:i], "Saved", "Crashes")
+    hi = float(ended) + 30 if ended else float(started) + EARLY_S
+    new = []
+    for d in glob.glob(os.path.join(crashes, "*")):
+        try:
+            t = os.path.getmtime(d)
+        except OSError:
+            continue
+        if not os.path.isdir(d) or not (float(started) - 2 <= t <= hi):
+            continue
+        if t > float(started) + EARLY_S and _exit_crash(d):
+            continue                         # UE під Proton часто «падає» на виході — це не через нас
+        new.append((t, d))
+    return min(new)[1] if new else None
+
+
+def crash_check(appid, started, log=print, ended=None):
     """Гра на Unreal упала (новий звіт у Saved/Crashes) після нашого твіку — вимкнути твік для неї.
     Wine-падіння не дають coredump, а UE завжди пише звіт UECC-* у теку Crashes."""
     state = C.load_json(STATE_FILE, {})
@@ -206,22 +246,45 @@ def crash_check(appid, started, log=print):
     path = e.get("path") or ""
     if not e.get("applied") or not path or int(e.get("t", 0)) < float(started) - 180:
         return False
-    norm = path.replace("\\", "/")
-    i = norm.find("/Saved/")
-    if i < 0:
+    d = find_crash(path, started, ended)
+    if not d:
         return False
-    crashes = os.path.join(norm[:i], "Saved", "Crashes")
-    # лише падіння в перші 5 хв: UE під Proton часто «падає» на виході — це не через твік
-    new = [d for d in glob.glob(os.path.join(crashes, "*"))
-           if os.path.isdir(d) and float(started) - 2 <= os.path.getmtime(d) <= float(started) + 300]
-    if not new:
-        return False
-    remove_from(path)
-    e.update(applied=False, crashed=int(time.time()), crash_dir=os.path.basename(new[0]))
+    remove_from(path, keep_lock=_keep_lock(appid))
+    e.update(applied=False, crashed=int(time.time()), crash_dir=os.path.basename(d))
     state[str(appid)] = e
     C.save_json(STATE_FILE, state)
-    log(f"UE5 твік: гра {appid} упала з ним ({os.path.basename(new[0])}) — для неї вимкнено")
+    log(f"UE5 твік: гра {appid} упала з ним ({os.path.basename(d)}) — для неї вимкнено")
     return True
+
+
+def session_crash(appid, started, ended=None, install=None):
+    """Для уроків (main._lessons_end): чи гра Unreal упала за сесію — за звітом UECC поруч з Engine.ini."""
+    e = C.load_json(STATE_FILE, {}).get(str(appid)) or {}
+    path = e.get("path") or ""
+    install = install or e.get("install") or ""
+    if not path and install:
+        try:
+            path = engine_ini(install, T.find_compat(str(appid))) or ""
+        except Exception:  # noqa: BLE001
+            path = ""
+    return bool(path and find_crash(path, started, ended))
+
+
+def _rules(appid, install, compat):
+    try:
+        import engine_rules as ER
+        return ER, ER.for_game(str(appid), install, compat, adapter="unreal")
+    except Exception:  # noqa: BLE001 — без правил усе як до 0.92
+        return None, None
+
+
+def _keep_lock(appid, rules=None):
+    """Engine.ini цієї гри тримає «лише читання» примусова графіка (force_ini) — не знімати (P0-3, 0.92)."""
+    if rules is not None and rules.flag("keep_engine_ini_lock"):
+        return True
+    tune = C.load_json(C.TUNE_FILE, {})
+    return any(k.split(":")[0] == str(appid) and isinstance(e, dict) and e.get("force_ini")
+               for k, e in tune.items())
 
 
 def run_ue(cmd, appid, args, log=print):
@@ -233,11 +296,17 @@ def run_ue(cmd, appid, args, log=print):
         return
     compat = T.find_compat(str(appid))
     path = engine_ini(install, compat) or entry.get("path")
+    ER, rules = _rules(appid, install, compat)
+    why_off = ""
     want = cmd == "apply" and settings.get("ue5_tweak", True) and not entry.get("restore_pending") \
         and not entry.get("crashed")
+    if want and ER is not None:
+        want, why_off, _watch = ER.allowed(str(appid), "ue5_tweak", rules.ctx, rules)
     if not want:
-        if remove_from(path):
-            log(f"UE5 твік: прибрано з {path}" + (" (гра падала з ним)" if entry.get("crashed") else ""))
+        # вимкнений твік не знімає «лише читання» з Engine.ini, який тримає примусова графіка (P0-3)
+        if remove_from(path, keep_lock=_keep_lock(appid, rules)):
+            log(f"UE5 твік: прибрано з {path}" + (" (гра падала з ним)" if entry.get("crashed") else "")
+                + (f" ({why_off})" if why_off else ""))
         if str(appid) in state:
             state[str(appid)].update(applied=False, restore_pending=False)
             C.save_json(STATE_FILE, state)
@@ -254,10 +323,12 @@ def run_ue(cmd, appid, args, log=print):
     prev = state.get(str(appid), {})
     if prev.get("applied") and prev.get("path") == path and not os.path.isfile(path):
         log("UE5 твік: гра видалила Engine.ini після минулого запуску — тепер файл лише для читання")
-    n = apply_to(path)
+    n = apply_to(path, rules.filter_tweaks(TWEAKS) if rules is not None else TWEAKS)
     state[str(appid)] = {"install": install, "path": path, "applied": True, "lines": n, "t": int(time.time()),
                          "locked": True}
     C.save_json(STATE_FILE, state)
+    if ER is not None and n:
+        ER.mark(str(appid), "ue5_tweak", 1)      # 1, не кількість рядків: інакше зміна набору — хибна підозра
     log(f"UE5 твік: {n} параметрів у {path}")
 
 
@@ -325,7 +396,7 @@ def unity_restore(path, saved):
 
 
 def run_unity(cmd, appid, args, log=print):
-    settings = C.load_json(C.SETTINGS_FILE, {})
+    settings = C.settings_for(str(appid))         # загальні + окремі налаштування гри (0.92)
     state = C.load_json(UNITY_STATE, {})
     entry = state.get(str(appid), {})
     install = T.find_install(args) or entry.get("install")
@@ -334,6 +405,10 @@ def run_unity(cmd, appid, args, log=print):
     want = cmd == "apply" and settings.get("unity_tweak", True) and not entry.get("restore_pending")
     if want and C.game_facts(str(appid)).get("ac"):
         want = False                       # античит: файли гри не змінюємо
+    if want:
+        _er, rules = _rules(appid, install, T.find_compat(str(appid)))
+        if rules is not None and rules.flag("unity_tweak") in ("off", "risk_only"):
+            want = False                   # правило рушія (античит за маркерами в теці гри)
     files = entry.get("files", {})
     if not want:
         for path, saved in files.items():
@@ -382,11 +457,21 @@ def run_clean(cmd, appid, args, log=print):
         return
     import fsr_common as F
     ac = F.has_anticheat(install) or C.game_facts(appid).get("ac")
-    if cmd != "apply" or not settings.get("clean_picture", False) or ac:
+    why = ""
+    ER, rules = None, None
+    want = cmd == "apply" and settings.get("clean_picture", False) and not ac
+    if want:
+        ER, rules = _rules(appid, install, compat)
+        if ER is not None:
+            want, why, _w = ER.allowed(str(appid), "clean_picture", rules.ctx, rules)
+    if not want:
         if remove_from(path, CLEAN_BEGIN, CLEAN_END, keep_lock=True):
-            log("чиста картинка: прибрано" + (f" (античит {ac})" if ac else ""))
+            log("чиста картинка: прибрано" + (f" (античит {ac})" if ac else f" ({why})" if why else ""))
         return
-    n = apply_to(path, CLEAN, CLEAN_BEGIN, CLEAN_END, lock=_locked(path))
+    n = apply_to(path, rules.filter_tweaks(CLEAN) if rules is not None else CLEAN,
+                 CLEAN_BEGIN, CLEAN_END, lock=_locked(path))
+    if ER is not None and n:
+        ER.mark(str(appid), "clean_picture", 1)
     log(f"чиста картинка: {n} параметрів у {path}")
 
 

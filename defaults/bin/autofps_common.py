@@ -17,7 +17,7 @@ GAME_SETTINGS_FILE = os.path.join(CFG_DIR, "game_settings.json")
 # Налаштування, які можна задати окремо для гри (як «профіль гри» у швидкому меню SteamOS)
 PER_GAME_KEYS = ("bat_mode", "ac_mode", "quality_target", "auto_tdp", "auto_gpu_clock",
                  "mango_limiter", "respect_manual_graphics", "lock_config", "clean_picture", "skip_intros",
-                 "ue5_tweak")
+                 "ue5_tweak", "unity_tweak")
 
 # Тихий режим (0.91): справжньої кривої вентилятора на Legion Go S немає (BIOS), тож тиша = менше тепла —
 # стеля живлення, без турбо CPU, нижча температура APU. Вимкнути для окремої гри — games.json → "quiet": "off"
@@ -221,12 +221,26 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+def hmean(vals, floor_frac=0.5):
+    """Середній FPS як кадри ÷ час (гармонійне середнє вибірок FPS): звичайне mean(1000/кадр) завищене —
+    повільні кадри тривають довше, а важать у ньому як швидкі (аудит 0.92: +1,5 %).
+    Кадри повільніші за 2× медіанний (FPS < floor_frac · медіана) — завантаження / підвантаження, не гра:
+    один кадр 0,05 FPS обвалив би гармонійне до нуля (R&C 01:01: медіана 39,9, гармонійне 0,2)."""
+    v = [float(x) for x in vals if x is not None and float(x) > 0]
+    if not v:
+        return 0.0
+    if floor_frac:
+        lo = percentile(v, 0.5) * floor_frac
+        v = [x for x in v if x >= lo] or v
+    return len(v) / sum(1.0 / x for x in v)
+
+
 def window_stats(vals):
-    """Одна метрика FPS для всіх рішень плагіна: середнє, 5-й/10-й перцентилі, медіана."""
+    """Одна метрика FPS для всіх рішень плагіна: середнє (гармонійне), 5-й/10-й перцентилі, медіана."""
     v = [float(x) for x in vals if x is not None]
     if not v:
         return {"n": 0, "avg": 0.0, "p5": 0.0, "p10": 0.0, "p50": 0.0}
-    return {"n": len(v), "avg": sum(v) / len(v), "p5": percentile(v, 0.05),
+    return {"n": len(v), "avg": hmean(v), "p5": percentile(v, 0.05),
             "p10": percentile(v, 0.10), "p50": percentile(v, 0.5)}
 
 

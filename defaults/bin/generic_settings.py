@@ -1034,12 +1034,16 @@ class GenericAdapter:
                 out[k] = (sc, t, known)
         return out
 
-    def update_max(self, xm):
-        """Запам'ятати найвище значення кожного налаштування, що стояло у файлі (стеля)."""
+    def update_max(self, xm, ours=None):
+        """Запам'ятати найвище значення кожного налаштування, що стояло у файлі (стеля).
+        ours — те, що записали ми (applied_values): наш запис — не стеля гри (0.92)."""
         fmt = self.fmt_cls(self.cfg)
         cur = dict(fmt.items())
+        ours = ours or {}
         for k, (sc, _t, _known) in self._settings_of(fmt).items():
             v = _core(cur[k])
+            if k in ours and _core(ours[k]) == v:
+                continue
             if v in sc:
                 old = xm.get(k)
                 if old is None or (old in sc and sc.index(v) > sc.index(old)):
@@ -1076,8 +1080,13 @@ class GenericAdapter:
                 frac = min(1.0, max(0.0, (i - lo + 1) / float(hi - lo + 1)))
                 rt = is_rt(k)
                 pref = rt or any(w in _name(k) for w in PREFERENCE)
-                if known and not pref:
+                if known and not pref and sc not in TOGGLES and sc != ["0", "1"]:
                     cap = len(sc) - 1
+                elif known and not pref:
+                    # перемикач (вимк./увімк.) не вмикаємо, якщо гравець його вимкнув (0.92, never-above-user;
+                    # правило engine_rules робить те саме для всіх налаштувань — це запас без правил)
+                    o = _core((original or {}).get(k, cur.get(k, "")))
+                    cap = sc.index(o) if o in sc else len(sc) - 1
                 elif rt:
                     cap = 0                 # трасування променів на 780M — завжди вимкнено (R&C: пам'ять → провал крізь світ)
                 else:                       # не вище за те, що гра сама колись записала

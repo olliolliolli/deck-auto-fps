@@ -201,7 +201,8 @@ UE_CVARS = {
 
 
 def ue_cvars(values):
-    """sg.* сходинки → {r.*: значення} для Engine.ini [SystemSettings]."""
+    """sg.* сходинки → {r.*: значення} для Engine.ini [SystemSettings]. Рівень ≥ 3 (епічно/кіно) не пишемо:
+    наші значення «3» (напр. 10 каскадів тіней) бувають важчі за власний Epic гри — там лишається гра (0.92)."""
     out = {}
     for grp, cvars in UE_CVARS.items():
         v = values.get(f"sg.{grp}")
@@ -210,6 +211,8 @@ def ue_cvars(values):
         try:
             lvl = max(0, min(3, int(float(v))))
         except ValueError:
+            continue
+        if lvl >= 3:
             continue
         if grp == "ShadowQuality":
             lvl = max(1, lvl)
@@ -558,9 +561,15 @@ class UnrealAdapter:
             if not skip:
                 out.append(ln)
         restoring = values == entry.get("original")
-        if entry.get("force_ini") and sg and not restoring:
+        rules = getattr(self, "rules", None)
+        if entry.get("force_ini") and sg and not restoring and getattr(self, "force_ok", True):
             # і групи sg.*, і їхні конкретні команди r.* (гра може перекрити sg.* своїм сейвом)
             cv = ue_cvars(sg)
+            if rules is not None:
+                # правила рушія (ue5-lumen-deny: r.Lumen* через Engine.ini зупиняли рендер NG2B)
+                sg = {k: v for k, v in sg.items() if rules.cvar_ok(k, force=True)}
+                cv = {k: v for k, v in cv.items() if rules.cvar_ok(k, force=True)}
+            mark_active(getattr(self, "appid", "") or "", "force_ini", 1)
             block = [self.FORCE_BEGIN + "\n"] + [f"{k}={v}\n" for k, v in sg.items()] + \
                 [f"{k}={v}\n" for k, v in cv.items()] + [self.FORCE_END + "\n"]
             sec = next((i for i, ln in enumerate(out) if ln.strip().lower() == "[systemsettings]"), None)
@@ -1470,14 +1479,166 @@ def quiet_plan(value, target, lvl, steps, hist=None, native=True, res_ok=False, 
     return "lower_gfx"
 
 
+SIG_STATE = ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "start_scaled",
+             "quiet_fail", "ladder_vals", "level")
+SIG_ARCHIVE_N = 3
+
+
+def ladder_sig(ladder, device, entry):
+    """Підпис драбини: міст FSR 4, вихідна роздільність, упор. Довжини (0.92) в ньому немає — злиття
+    сходинок правилами чи тихим режимом не стирає замірів (номери перераховує ladder_remap)."""
+    return f"{RE_FSR2_KEY in ladder[0]}:hh2:{device.get('res')}:{entry.get('bound') or 'gpu'}"
+
+
 def ladder_reset(entry, sig, fsr2=False):
     """Драбина змінилась (інша роздільність, міст FSR 4, упор у процесор) — підбір заново. Позначки тихого
-    режиму (quiet_fail) — теж: номери сходинок у новій драбині означають інше."""
-    if entry.get("ladder_sig") != sig and (entry.get("ladder_sig") or fsr2):
-        for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "start_scaled",
-                  "quiet_fail"):
-            entry.pop(k, None)
+    режиму (quiet_fail) — теж: номери сходинок у новій драбині означають інше.
+    Заміри старої драбини (0.92) — в архів за підписом: повернулась та сама роздільність (телевізор ↔
+    консоль, тихий режим 1440×900 ↔ рідна) — заміри повертаються, а не міряються знову."""
+    old = entry.get("ladder_sig")
+    if old and re.match(r"^\d+:", str(old)) and str(old).split(":", 1)[1] == sig:
+        entry["legacy_len"] = int(str(old).split(":", 1)[0])    # підпис до 0.92 (з довжиною драбини)
+        entry["ladder_sig"] = sig
+        return
+    if old != sig and (old or fsr2):
+        arch = entry.setdefault("sig_hist", {})
+        okey = re.sub(r"^\d+:", "", str(old or ""))
+        if okey and entry.get("history"):
+            arch[okey] = {k: entry[k] for k in SIG_STATE if k in entry}
+        for k in SIG_STATE:
+            if k != "level":
+                entry.pop(k, None)
+        entry.pop("legacy_len", None)
+        back = arch.pop(sig, None)
+        if isinstance(back, dict):
+            entry.update(back)
+        while len(arch) > SIG_ARCHIVE_N:
+            arch.pop(next(iter(arch)))
+        if not arch:
+            entry.pop("sig_hist", None)
     entry["ladder_sig"] = sig
+
+
+def pack_ladder(ladder):
+    """Компактно для tune.json: ключі один раз, далі значення сходинок."""
+    keys = sorted({k for st in ladder for k in st})
+    return {"k": keys, "v": [[None if st.get(k) is None else str(st.get(k)) for k in keys] for st in ladder]}
+
+
+def unpack_ladder(p):
+    if not isinstance(p, dict) or not isinstance(p.get("k"), list):
+        return None
+    return [{k: v for k, v in zip(p["k"], row) if v is not None} for row in p.get("v") or []]
+
+
+def ladder_remap(entry, old, ladder):
+    """Сходинки драбини змінились (правило злило однакові, тихий режим обрізав рендер): номери в замірах і
+    межах — за ЗНАЧЕННЯМИ старих сходинок (найближча нова сходинка), а не стирання історії."""
+    if not old or old == ladder:
+        return False
+    m = {}
+    for i, st in enumerate(old):
+        j = nearest_level(st, ladder)
+        if j is not None:
+            m[i] = j
+    if not m:
+        return False
+    same = len(old) == len(ladder) and all(m.get(i) == i for i in range(len(old)))
+    hist = []
+    for h in entry.get("history") or []:
+        try:
+            j = m.get(int(h["level"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if j is not None:
+            hist.append(dict(h, level=j))
+    if "history" in entry:
+        entry["history"] = hist
+    def weight(a, b):
+        """-1 — сходинка b легша за a, 1 — важча, 0 — та сама / не порівняти (числа по спільних ключах)."""
+        lo = hi = False
+        for k in set(a) & set(b):
+            try:
+                x, y = float(a[k]), float(b[k])
+            except (TypeError, ValueError):
+                continue
+            lo, hi = lo or y < x, hi or y > x
+        return -1 if lo and not hi else 1 if hi and not lo else 0
+
+    sets = {}
+    for k in ("failed", "ok", "rough", "quiet_fail"):
+        if k in entry:
+            # «не тягне» — лише на не легшу сходинку (злиття важчих з рівнем гравця не робить легшу «не тягне»),
+            # «тягне» — лише на не важчу
+            bad = k != "ok"
+            sets[k] = {m[int(x)] for x in entry[k] if int(x) in m and int(x) < len(old)
+                       and (weight(old[int(x)], ladder[m[int(x)]]) >= 0 if bad
+                            else weight(old[int(x)], ladder[m[int(x)]]) <= 0)}
+    if "ok" in sets:
+        sets["ok"] -= sets.get("failed", set()) | sets.get("rough", set())   # злиті «тягне» і «ні» — обережно
+    for k, v in sets.items():
+        entry[k] = sorted(v)
+    for k in ("level", "applied_level", "user_level"):
+        try:
+            if entry.get(k) is not None and int(entry[k]) in m:
+                entry[k] = m[int(entry[k])]
+        except (TypeError, ValueError):
+            pass
+    last = entry.get("last")
+    if isinstance(last, dict) and last.get("level") is not None and int(last["level"]) in m:
+        entry["last"] = dict(last, level=m[int(last["level"])])
+    if not same:
+        entry.pop("converged", None)      # інша драбина — рішення перевіряємо на ній
+    return True
+
+
+def build_ladder(adapter, original, lowres, device, rules=None):
+    """Єдине місце побудови драбини: адаптер → тихий режим (рендер ≥ 720p) → правила рушія
+    (трасування вимкнене, налаштування не вище, ніж у гравця)."""
+    ladder = adapter.ladder(original, lowres)
+    if device.get("quiet_res"):
+        ladder = clamp_render(ladder, int(device["res"][1]))
+    if rules is not None and ladder:
+        try:
+            ladder = rules.clamp_ladder(ladder, original) or ladder
+        except Exception as e:  # noqa: BLE001 — без правил драбина як була
+            print(f"правила драбини: {e!r}")
+    return ladder
+
+
+def rules_for(appid, install, compat, adapter, log=print):
+    """Правила рушія для гри (engine_rules) або None — тоді все як до 0.92."""
+    try:
+        import engine_rules as ER
+        return ER.for_game(appid, install, compat, adapter=getattr(adapter, "engine", "") or "")
+    except Exception as e:  # noqa: BLE001
+        log(f"правила рушіїв: {e!r}")
+        return None
+
+
+def _rule_higher(v, o):
+    """Значення v вище за o (числа або слова однієї шкали); не порівняти — False."""
+    try:
+        import engine_rules as ER
+        return ER.higher(v, o) is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def rule_allowed(appid, var, rules):
+    try:
+        import engine_rules as ER
+        return ER.allowed(appid, var, rules.ctx if rules is not None else None, rules)
+    except Exception:  # noqa: BLE001
+        return True, "", False
+
+
+def mark_active(appid, var, value=1):
+    try:
+        import engine_rules as ER
+        ER.mark(appid, var, value)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def first_guess(target, device, n):
@@ -1576,12 +1737,42 @@ def decide(entry, target, n, floor=0, quiet=False):
     return want, f"≈{p10:.0f} FPS на сходинці {lvl + 1} при цілі {target}{low}: {verb} до сходинки {want + 1}/{n}"
 
 
-def mem_limited(values, drop):
+def _mem_limited_generic(values, drop, adapter):
+    """Гра без адаптера Unreal (0.92, правило generic-mem-rt-first; R&C — generic:winreg): трасування й так
+    вимкнене, далі волосся (до мінімуму) і текстури / стрімінг (не нижче «середніх») — за шкалою гри."""
+    import generic_settings as G
+    try:
+        settings = adapter._settings_of(adapter.fmt_cls(adapter.cfg))
+    except Exception:  # noqa: BLE001
+        return values
+    out = dict(values)
+    for k, v in values.items():
+        if k not in settings:
+            continue
+        sc = settings[k][0]
+        cv = G._core(v)
+        if cv not in sc:
+            continue
+        n = G._name(G.leaf_name(k))
+        i = sc.index(cv)
+        if "hair" in n or "strand" in n:
+            j = max(0, i - drop)
+        elif "texture" in n or "streaming" in n:
+            j = max(min(1, i), i - drop)
+        else:
+            continue
+        out[k] = G._cased(sc[j], v)
+    return out
+
+
+def mem_limited(values, drop, adapter=None):
     """Гра вичерпувала пам'ять (підкачка): текстури й стрімінг на drop рівнів нижче, але не нижче
     «середніх» (1): «низькі» в UE — малий пул стрімінгу, текстури довантажуються пізно й розмито."""
     if not drop:
         return values
     out = dict(values)
+    if str(getattr(adapter, "engine", "")).startswith("generic"):
+        return _mem_limited_generic(values, drop, adapter)
     for k, v in values.items():
         name = k.split(".", 1)[-1].lower()
         if "texture" in name or name == "streamingquality":
@@ -1640,7 +1831,10 @@ def find_compat(appid):
 
 def _windows_game(compat, args=()):
     """Гра через Proton: префікс уже є або в команді запуску є proton / .exe (на першому запуску
-    Proton створює pfx уже після старту обгортки)."""
+    Proton створює pfx уже після старту обгортки). Гра Xbox через Nexus (AUTOFPS_COMPAT) — завжди Windows:
+    на першому запуску префікса ще немає, а в команді лише скрипт Nexus (0.92)."""
+    if os.environ.get("AUTOFPS_COMPAT"):
+        return True
     if os.path.isdir(os.path.join(compat, "pfx")):
         return True
     return any(os.path.basename(str(a)) == "proton" or str(a).lower().endswith(".exe") for a in args or ())
@@ -1783,6 +1977,16 @@ def run(appid, args, device=None, log=print):
     if entry.pop("reason", None):
         entry.pop("note", None)          # файл знайшовся — стара причина вже неактуальна
     adapter.entry = entry
+    # правила рушія (0.92): уроки інцидентів — трасування вимкнене, не вище за гравця, Engine.ini
+    rules = rules_for(appid, install, compat, adapter, log)
+    adapter.rules = rules
+    if rules is not None:
+        if rules.flag("force_ini") and adapter.engine == "unreal" and not entry.get("force_ini"):
+            entry["force_ini"] = True        # гра відновлює графіку зі свого сейва — з першого запуску
+            log(f"{appid}: правило {', '.join(rules.ids)} — графіка через Engine.ini")
+        adapter.force_ok = rule_allowed(appid, "force_ini", rules)[0]
+        if rules.ids:
+            log(f"{appid}: правила рушія — {', '.join(rules.ids)}")
     # файли, які ми минулого разу зробили «лише читання», — знову доступні для запису
     # (наш запис, відновлення оригіналу, безпечний режим)
     C.unlock_files(entry.pop("locked", []))
@@ -1795,18 +1999,25 @@ def run(appid, args, device=None, log=print):
         C.save_json(C.TUNE_FILE, tune)
         return
     entry["config"] = cfg
+    ours = entry.get("applied_values") or {}
     if hasattr(adapter, "_extra_where"):
-        # максимум кожного додаткового налаштування, що будь-коли стояв у файлі (стеля гри)
+        # максимум кожного додаткового налаштування, що будь-коли стояв у файлі (стеля гри). Значення, які
+        # записали МИ (applied_values), — не стеля гри: інакше стеля росла б від наших же записів
         xm = entry.setdefault("extra_max", {})
         for k, v in adapter.read(cfg).items():
             if k.startswith("x.") or (k.startswith("sg.") and k not in UE_KEYS):
+                if k in ours and not changed_by_user({k: ours[k]}, {k: v}):
+                    continue
                 try:
                     xm[k] = max(int(float(v)), int(xm.get(k, xm.get(k.split(".", 1)[1], 0))))
                 except ValueError:
                     pass
         adapter.extra_max = xm
     elif hasattr(adapter, "update_max"):
-        adapter.update_max(entry.setdefault("extra_max", {}))
+        try:
+            adapter.update_max(entry.setdefault("extra_max", {}), ours=ours)
+        except TypeError:                    # адаптер без параметра ours
+            adapter.update_max(entry.setdefault("extra_max", {}))
     if "original" not in entry:
         entry["original"] = adapter.read(cfg)
         if adapter.engine == "opti_ratio":
@@ -1866,6 +2077,7 @@ def run(appid, args, device=None, log=print):
     # з увімкненим «Залишати мої ручні налаштування» — більше не чіпаємо гру.
     respect = bool(settings.get("respect_manual_graphics", False))
     manual_note = ""
+    user_raised = False
     applied = entry.get("applied_values")
     if applied and changed_by_user(applied, adapter.read(cfg)):
         if respect:
@@ -1884,6 +2096,22 @@ def run(appid, args, device=None, log=print):
                           "start_scaled", "track", "native_result", "lowres_done"):
                     entry.pop(k, None)
                 manual_note = "Ти підвищив графіку в меню — це нова стеля, підбираю від неї. "
+            else:
+                manual_note = "Графіку змінено в меню гри — повертаю підібрану. "
+        elif rules is not None and rules.never_raise:
+            # never-above-user (0.92): стеля — налаштування гравця. Підвищив у меню гри → це нова стеля
+            # (інакше original, знятий один раз, назавжди тримав би графіку на старому рівні)
+            raised = []
+            for k, v in adapter.read(cfg).items():
+                o = entry["original"].get(k)
+                if o is not None and rules._never_raise(k) and _rule_higher(v, o):
+                    entry["original"][k] = v
+                    raised.append(k)
+            if raised:
+                entry.pop("converged", None)
+                manual_note = "Ти підвищив графіку в меню — це нова стеля, підбираю від неї. "
+                log(f"{appid}: гравець підвищив у меню {', '.join(raised[:6])} — нова стеля")
+                user_raised = True
             else:
                 manual_note = "Графіку змінено в меню гри — повертаю підібрану. "
         else:
@@ -1930,17 +2158,32 @@ def run(appid, args, device=None, log=print):
     adapter.bound = entry.get("bound")
     if device.get("quiet_res") and track == "lowres":
         track = entry["track"] = "native"               # 900p уже нижча роздільність — без ≈HD поверх
-    ladder = adapter.ladder(entry["original"], scale if track == "lowres" else None)
-    if device.get("quiet_res"):
-        ladder = clamp_render(ladder, int(device["res"][1]))
+    lowres_arg = scale if track == "lowres" else None
+    ladder = build_ladder(adapter, entry["original"], lowres_arg, device, rules)
     # Стартова сходинка задана для 12-сходинкової драбини Unreal. У коротших (RE Engine — 4–8)
     # вона означала б «усе на мінімум» — масштабуємо пропорційно (один раз, до першого заміру).
     # Драбина змінилась (напр. увімкнено міст FSR 4 — з'явились кроки роздільності): підбір заново
-    sig = f"{len(ladder)}:{RE_FSR2_KEY in ladder[0]}:hh2:{device.get('res')}:{entry.get('bound') or 'gpu'}"
-    ladder_reset(entry, sig, RE_FSR2_KEY in ladder[0])
+    ladder_reset(entry, ladder_sig(ladder, device, entry), RE_FSR2_KEY in ladder[0])
+    # сходинки змінились за того самого підпису (правило злило однакові, тихий режим обрізав рендер,
+    # гра додала налаштування) — заміри лишаються, номери сходинок перераховуються за значеннями
+    old_ladder = unpack_ladder(entry.get("ladder_vals"))
+    legacy = entry.pop("legacy_len", None)
+    if old_ladder is None and legacy and int(legacy) != len(ladder):
+        # перший запуск 0.92 (підпис ще з довжиною): стара драбина — та сама, лише без правил рушія
+        raw = build_ladder(adapter, entry["original"], lowres_arg, device, None)
+        if len(raw) == int(legacy):
+            old_ladder = raw
+        else:
+            for k in SIG_STATE:
+                if k != "level":
+                    entry.pop(k, None)           # не відновити — підбір заново, як до 0.92
+    if old_ladder is not None and ladder_remap(entry, old_ladder, ladder):
+        log(f"{appid}: драбина змінилась ({len(old_ladder)} → {len(ladder)} сходинок) — заміри збережено")
     user_lvl = nearest_level(entry["original"], ladder)
     if user_lvl is not None:
         entry["user_level"] = user_lvl
+        if user_raised:
+            entry["level"] = user_lvl           # нова стеля гравця — підбір від його налаштувань з меню
     if RE_FSR2_KEY in ladder[0] and not entry.get("start_scaled") and not entry.get("history"):
         # старт: найнижчий дозволений режим FSR за повних (портативних) налаштувань
         modes_n = sum(1 for st in ladder if all(st.get(k) == ladder[0].get(k) for k in ladder[0] if k != RE_FSR2_KEY))
@@ -1975,7 +2218,7 @@ def run(appid, args, device=None, log=print):
             for k in ("history", "failed", "ok", "rough", "converged", "last"):
                 entry.pop(k, None)
             track = entry["track"] = "lowres"
-            ladder = adapter.ladder(entry["original"], scale)
+            ladder = build_ladder(adapter, entry["original"], scale, device, rules)
             # ті самі налаштування на ≈HD гарантовано тягнуть ціль — далі підбір піде вгору
             level = min(len(ladder) - 1, r_nat)
             note = (f"На повній роздільності вийшло лише {r_nat + 1}-ю сходинкою — пробую рендер "
@@ -1994,7 +2237,7 @@ def run(appid, args, device=None, log=print):
         else:
             entry.pop("track", None)
             track = "native"
-            ladder = adapter.ladder(entry["original"], None)
+            ladder = build_ladder(adapter, entry["original"], None, device, rules)
             level = max(0, min(int(nat.get("level", level)), len(ladder) - 1))
             entry["converged"] = True
             entry.pop("ineffective", None)
@@ -2002,7 +2245,16 @@ def run(appid, args, device=None, log=print):
                     "роздільність. " + (nat.get("note") or ""))
         entry["decision_note"] = note
 
-    values = mem_limited(ladder[level], int(entry.get("mem_drop", 0)))
+    prev_lvl = entry.get("applied_level")
+    if prev_lvl is not None and level < int(prev_lvl) and bool(entry.get("lowres")) == (track == "lowres"):
+        # підвищення графіки — окреме втручання: гра падала після підвищення → лишаємо як було
+        ok_up, why_up, _w = rule_allowed(appid, "graphics_up", rules)
+        if ok_up:
+            mark_active(appid, "graphics_up", 1)
+        else:
+            level = max(0, min(int(prev_lvl), len(ladder) - 1))
+            note = f"Графіку не підвищую ({why_up}). " + note
+    values = mem_limited(ladder[level], int(entry.get("mem_drop", 0)), adapter)
     adapter.write(cfg, values)
     # перевірка запису: прочитати файл назад — чи справді в ньому те, що ми записали
     try:
@@ -2024,13 +2276,18 @@ def run(appid, args, device=None, log=print):
             return
     else:
         entry.pop("write_failures", None)
-    if (settings.get("lock_config", False) or entry.get("force_ini")) and not getattr(adapter, "no_lock", False):
+    rule_lock = bool(rules is not None and rules.flag("lock"))
+    entry.pop("rule_lock", None)
+    if (settings.get("lock_config", False) or entry.get("force_ini") or rule_lock) \
+            and not getattr(adapter, "no_lock", False):
         # «лише читання»: гра не перезапише підібране (ні з меню, ні при виході, ні з хмари);
-        # для ігор, що самі відновлюють графіку зі свого сейва (force_ini), — завжди
+        # для ігор, що самі відновлюють графіку зі свого сейва (force_ini / перевірене правило гри), — завжди
         files = [cfg] + (adapter.overlays(cfg) if hasattr(adapter, "overlays") else [])
         locked = C.lock_files(files)
         if locked:
             entry["locked"] = locked
+            if rule_lock:
+                entry["rule_lock"] = True        # плагін на старті не знімає «лише читання» (main)
             log(f"{appid}: лише читання — " + ", ".join(os.path.basename(p) for p in locked))
     if adapter.comparable(values) == adapter.comparable(entry["original"]):
         # чесно: записано те саме, що вже стояло в грі — у грі нічого не зміниться
@@ -2040,7 +2297,12 @@ def run(appid, args, device=None, log=print):
                  note=manual_note + note, decision_note=note,
                  summary=adapter.describe(values),
                  applied_values=adapter.comparable(values),
-                 changed=prev != adapter.comparable(values))
+                 changed=prev != adapter.comparable(values),
+                 ladder_vals=pack_ladder(ladder))
+    if rules is not None and rules.ids:
+        entry["rules"] = list(rules.ids)
+    else:
+        entry.pop("rules", None)
     C.save_json(C.TUNE_FILE, tune)
     log(f"{appid}: {adapter.engine} сходинка {level + 1}/{len(ladder)} — {note}")
 

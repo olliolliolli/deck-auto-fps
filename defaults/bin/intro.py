@@ -156,6 +156,16 @@ def apply(appid, args, log=print):
         remove(appid, log)
         return
     compat = T.find_compat(appid)
+    ER = None
+    try:                                   # уроки падінь / правила рушія (0.92)
+        import engine_rules as ER
+        ok, why, _w = ER.allowed(appid, "intro_skip", ER.context(appid, install, compat, scan_ue="cache"))
+        if not ok:
+            remove(appid, log)
+            log(f"заставки {appid}: не пропускаю — {why}")
+            return
+    except Exception:  # noqa: BLE001
+        ER = None
     rec = db().get(appid) or {}
     st = C.load_json(STATE_FILE, {})
     e = st.get(appid) or {"install": install, "renamed": []}
@@ -186,6 +196,8 @@ def apply(appid, args, log=print):
         e["t"] = int(time.time())
         st[appid] = e
         C.save_json(STATE_FILE, st)
+        if ER is not None:
+            ER.mark(appid, "intro_skip", 1)
         how = "відомий спосіб" if rec else "загальний спосіб Unreal"
         log(f"заставки {appid}: {how}" + (f", перейменовано {n} файл(ів)" if n else ""))
 

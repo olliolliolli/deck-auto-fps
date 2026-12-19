@@ -8,6 +8,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -85,7 +86,7 @@ class HlxReview(HlxBase):
         self.assertEqual(hlx.load_game("1")["t"], t0)
 
     def test_broken_install_is_retried_and_remove_disables(self):
-        g = self.game({"game.exe": b"MZ", hlx.DLL: FFX})
+        g = self.game({"game.exe": b"MZ", hlx.DLL: FFX, "re_chunk_000.pak": b"x"})     # RE Engine → REFramework
         st = hlx.load_game("3764200")
         O.fetch_reframework = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("мережа"))
         with self.assertRaises(RuntimeError):
@@ -172,10 +173,17 @@ class HlxReview(HlxBase):
                        "Engine/Plugins/Marketplace/DLSS/Binaries/ThirdParty/Win64/nvngx_dlss.dll": b"d"})
         self.assertEqual(hlx.assess("8", g)["route"], "scaler")
 
-    def test_reframework_only_for_listed_capcom(self):
+    def test_reframework_for_re_engine_by_rule(self):
+        # 0.92: правило re-engine-reframework — будь-яка гра на RE Engine (re_chunk_000.pak), а не список
         g = self.game({"game.exe": b"MZ", hlx.DLL: FFX, "re_chunk_000.pak": b"x"})
-        self.assertFalse(hlx.assess("883710", g)["ref"])
+        self.assertTrue(hlx.assess("883710", g)["ref"])
         self.assertTrue(hlx.assess("2054970", g)["ref"])
+        import engine_rules as ER
+        with mock.patch.object(ER, "load_rules", lambda: []):        # правила не завантажились — старий список
+            self.assertFalse(hlx.assess("883710", g)["ref"])
+            self.assertTrue(hlx.assess("2054970", g)["ref"])
+        os.remove(os.path.join(g, "re_chunk_000.pak"))
+        self.assertFalse(hlx.assess("123", g)["ref"])               # не RE Engine — без REFramework
 
     def test_steam_updating_refused(self):
         g = self.game({"game.exe": b"MZ", hlx.DLL: FFX})

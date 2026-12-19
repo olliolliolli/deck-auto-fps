@@ -87,7 +87,9 @@ def audit(appid, install, compat, device):
             adapter.extra_max = xm
         elif hasattr(adapter, "update_max"):
             adapter.update_max({})
-        ladder = adapter.ladder(cur)
+        # та сама драбина, що й у підборі: з правилами рушія (0.92: трасування вимкнене, не вище за гравця)
+        ladder = A.build_ladder(adapter, cur, None, device or {}, A.rules_for(appid, install, compat, adapter,
+                                                                               log=lambda *a: None))
     except Exception as e:  # noqa: BLE001
         res["note"] = f"помилка розбору: {e!r}"
         return res

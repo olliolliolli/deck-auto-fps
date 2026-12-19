@@ -229,10 +229,6 @@ class RevertAll(unittest.TestCase):
                    mock.patch.object(main, "TUNE_FILE", os.path.join(self.cfg, "tune.json")),
                    mock.patch.object(main, "GAMES_FILE", os.path.join(self.cfg, "games.json")),
                    mock.patch.object(main.Plugin, "PRESETS_DONE", os.path.join(self.cfg, "presets.json"))]
-        if hasattr(main, "LEG"):
-            patches.append(mock.patch.object(main.LEG, "games_dir", lambda: os.path.join(self.cfg, "none")))
-        else:
-            patches.append(mock.patch.object(main.LEG, "games_dir", lambda: os.path.join(self.cfg, "none")))
         for pt in patches:
             pt.start()
             self.addCleanup(pt.stop)
@@ -311,53 +307,6 @@ class MemToast(unittest.TestCase):
                 self.assertTrue(p._mem_toast_due("6"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-
-
-class LegacyOptiScaler(unittest.TestCase):
-    """0.87: старий OptiScaler AutoFPS прибрано — на старті повертаємо оригінальні файли ігор."""
-
-    def setUp(self):
-        import opti_legacy as LEG
-        self.LEG = LEG
-        self.tmp = tempfile.mkdtemp()
-        self.cfg = os.path.join(self.tmp, "cfg")
-        os.makedirs(os.path.join(self.cfg, "optiscaler_games"))
-        self.game = os.path.join(self.tmp, "game")
-        os.makedirs(self.game)
-        with open(os.path.join(self.game, "dxgi.dll"), "w") as f:
-            f.write("optiscaler")
-        with open(os.path.join(self.game, "dxgi.dll.b"), "w") as f:
-            f.write("original")
-        with open(os.path.join(self.game, "OptiScaler.ini"), "w") as f:
-            f.write("x")
-        C.save_json(os.path.join(self.cfg, "optiscaler_games", "1.json"),
-                    {"enabled": True, "target": self.game, "install": self.game,
-                     "files": ["dxgi.dll", "OptiScaler.ini"], "backups": ["dxgi.dll"]})
-        C.save_json(os.path.join(self.cfg, "optiscaler_games", "2.json"),
-                    {"enabled": True, "target": os.path.join(self.tmp, "sd-card-gone"), "files": ["dxgi.dll"]})
-        C.save_json(os.path.join(self.cfg, "optiscaler_games", "3.json"), {"enabled": False})
-        open(os.path.join(self.cfg, "dlloverride_5"), "w").close()
-        pt = mock.patch.object(C, "CFG_DIR", self.cfg)
-        pt.start()
-        self.addCleanup(pt.stop)
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def test_migrate_restores_and_defers_unreachable(self):
-        done, left = self.LEG.migrate(log=lambda *a: None)
-        self.assertEqual((done, left), (["1"], ["2"]))
-        with open(os.path.join(self.game, "dxgi.dll")) as f:
-            self.assertEqual(f.read(), "original")
-        self.assertFalse(os.path.exists(os.path.join(self.game, "OptiScaler.ini")))
-        self.assertFalse(self.LEG.load_game("1")["enabled"])
-        self.assertTrue(self.LEG.load_game("2")["enabled"])          # бекапи не загублено — наступного разу
-        self.assertFalse(os.path.exists(os.path.join(self.cfg, "dlloverride_5")))
-
-    def test_running_game_waits(self):
-        done, left = self.LEG.migrate(log=lambda *a: None, running="1")
-        self.assertEqual(done, [])
-        self.assertIn("1", left)
 
 
 class Removed(unittest.TestCase):

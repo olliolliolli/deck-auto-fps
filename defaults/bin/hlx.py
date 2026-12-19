@@ -32,7 +32,6 @@ try:
 except ImportError:                      # Windows (тести) — лише замок у межах процесу
     fcntl = None
 import fsr_common as F  # noqa: E402
-import opti_legacy as LEG  # noqa: E402
 
 REPO = "lonewolf0622/HelixSR"
 API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -52,7 +51,9 @@ FFX_EXPORTS = (b"ffxCreateContext", b"ffxDestroyContext", b"ffxDispatch", b"ffxQ
 # вхід для OptiScaler: DLSS / XeSS / FSR 2 / FSR 3.1 одним файлом
 SCALER_INPUTS = {"nvngx_dlss.dll", "libxess.dll", "ffx_fsr2_api_x64.dll", "ffx_fsr2_api_dx12_x64.dll",
                  "amd_fidelityfx_dx12.dll", "sl.interposer.dll"}
-# Capcom (RE Engine) з FSR 3.1, де HLX без REFramework падає (перевірено HelixSR) + решта RE Engine
+# Capcom (RE Engine) з FSR 3.1, де HLX без REFramework падає (перевірено HelixSR) + решта RE Engine.
+# 0.92: рішення — за правилом re-engine-reframework (рушій за re_chunk_000.pak); список — лише запас,
+# якщо правила не завантажились
 REF_GAMES = {"3764200", "2246340", "3357650", "2638890", "2054970"}
 PROXY = {"1174180": "winmm.dll"}          # RDR2: dxgi.dll не вантажиться
 # ігри, де «direct» дає звичайний AMD FSR 3.1, а не HLX (перевірено: Control 03.12 — «requested: AMD's original»)
@@ -412,6 +413,29 @@ def prefers_scaler(appid):
     return prefs.get(f"steam:{appid}") == "optiscaler"
 
 
+def needs_ref(appid, install, route="direct"):
+    """REFramework (dinput8.dll) разом із HLX direct: за правилом рушія re-engine-reframework (будь-яка гра
+    на RE Engine), а не за списком. Правила не завантажились — старий список REF_GAMES."""
+    try:
+        import engine_rules as ER
+        if ER.rules_ok():
+            ctx = ER.context(str(appid), install or None, route=route, scan_ue=False)   # exe UE не читаємо
+            return bool(ER.for_game(str(appid), ctx=ctx).flag("hlx_ref"))
+    except Exception:  # noqa: BLE001
+        pass
+    return str(appid) in REF_GAMES
+
+
+def _lesson_ok(appid, var):
+    """Уроки падінь цієї гри (engine_rules): (можна, чому). Без правил античиту — їх веде сам hlx."""
+    try:
+        import engine_rules as ER
+        ok, why, _w = ER.allowed(str(appid), var)
+        return ok, why
+    except Exception:  # noqa: BLE001
+        return True, ""
+
+
 def assess(appid, install, name=""):
     """Що можна зробити з грою. route: direct | scaler | None (why — чому ні)."""
     appid = str(appid)
@@ -451,7 +475,7 @@ def assess(appid, install, name=""):
     exe_dir = F.find_target(appid, install, name)
     if direct and not (inputs and prefers_scaler(appid)):
         direct.sort(key=lambda d: (d != exe_dir, d.count("/")))
-        res.update(route="direct", dir=direct[0], ref=appid in REF_GAMES)
+        res.update(route="direct", dir=direct[0], ref=needs_ref(appid, install, "direct"))
     elif inputs:
         res.update(route="scaler", dir=exe_dir, proxy=PROXY.get(appid, "dxgi.dll"))
     else:
@@ -752,8 +776,6 @@ def _install(appid, install_path, name="", log=print, offline=False, risk=False)
         raise RuntimeError(a["why"])
     if a["anticheat"]:
         log(f"HLX: {appid} — античит ({a['anticheat']}), ставлю на ризик гравця")
-    if LEG.load_game(appid).get("enabled"):
-        LEG.uninstall(appid, log)                     # старий FSR 4 / OptiScaler AutoFPS (до 0.87) — прибрати
     if prev.get("files"):
         remove(appid, log, keep=True)
     pkg = package(ver)
@@ -1024,6 +1046,84 @@ def find_install(appid):
     return None
 
 
+def steam_libraries():
+    steam = os.path.join(C.HOME, ".local", "share", "Steam")
+    libs = [os.path.join(steam, "steamapps")]
+    vdf = C.read_text(os.path.join(steam, "steamapps", "libraryfolders.vdf")) or ""
+    libs += [os.path.join(p, "steamapps") for p in re.findall(r'"path"\s+"([^"]+)"', vdf)]
+    return list(dict.fromkeys(os.path.realpath(p) for p in libs))
+
+
+# у теці видаленої гри після нашого прибирання може лишитись лише це — тоді теку прибираємо цілком
+LEFTOVER_OK = re.compile(r"(?i)^(vkd3d-proton\.cache(\.write)?|.*\.(log|dxvk-cache|foz)|steam_appid\.txt)$")
+
+
+def _only_leftovers(d):
+    for _r, _dirs, files in os.walk(d):
+        if any(not LEFTOVER_OK.match(f) for f in files):
+            return False
+    return True
+
+
+def forget_removed(log=print, running=""):
+    """Гру видалили зі Steam (у жодній бібліотеці немає appmanifest), а наш FSR 4 Lite лишився в її теці
+    (Space Marine 2: 317 МБ OptiScaler під EAC, hlx_games/2183900 «enabled»). Прибрати НАШІ файли (без
+    повернення оригіналів — гри вже немає), вимкнути гру; теку — лише якщо в ній не лишилось нічого,
+    крім кешу vkd3d і журналів. Бібліотека не змонтована (SD-карту вийнято) — не чіпаємо."""
+    out = []
+    libs = steam_libraries()
+    for fn in sorted(glob.glob(os.path.join(os.path.dirname(game_file("0")), "*.json"))):
+        appid = os.path.splitext(os.path.basename(fn))[0]
+        if not appid.isdigit() or int(appid) >= 2 ** 31 or appid == str(running):
+            continue                              # ярлики Nexus / Battle.net — не бібліотека Steam
+        g = load_game(appid)
+        if not g.get("enabled"):
+            continue
+        inst = g.get("install") or ""
+        lib = os.path.dirname(os.path.dirname(inst.rstrip("/"))) if inst else ""
+        if not lib or not os.path.isdir(lib) or os.path.basename(lib) != "steamapps":
+            continue                              # бібліотека недоступна — можливо, вийнята SD-карта
+        if any(os.path.isfile(os.path.join(lb, f"appmanifest_{appid}.acf")) for lb in libs + [os.path.realpath(lib)]):
+            continue
+        if not os.path.isdir(inst):
+            # теки гри вже немає (Steam прибрав усе) — лише вимкнути запис; бекап не чіпаємо (раптом гру
+            # перенесли в бібліотеку, якої ми не бачимо — оригінали ще знадобляться)
+            with LOCK:
+                g.update(enabled=False, pending=False, error="гру видалено зі Steam — FSR 4 Lite вимкнено")
+                save_game(appid, g)
+            log(f"HLX: {appid} видалено зі Steam (теки гри немає) — запис вимкнено")
+            out.append(appid)
+            continue
+        with LOCK:
+            for f in g.get("files") or []:
+                p = os.path.join(inst, f.get("rel", ""))
+                try:
+                    if os.path.isfile(p) and (f.get("own") or f.get("new") is None or F.sha256(p) == f.get("new")):
+                        os.remove(p)
+                except OSError:
+                    pass
+            for f in g.get("files") or []:
+                d = os.path.dirname(os.path.join(inst, f.get("rel", "")))
+                while d.startswith(inst) and d != inst:
+                    try:
+                        os.rmdir(d)
+                    except OSError:
+                        break
+                    d = os.path.dirname(d)
+            shutil.rmtree(_backup_dir(appid), ignore_errors=True)
+            g.update(enabled=False, files=[], pending=False, error="гру видалено зі Steam — FSR 4 Lite прибрано")
+            g.pop("ll_prev", None)
+            save_game(appid, g)
+        if os.path.isdir(inst) and _only_leftovers(inst):
+            shutil.rmtree(inst, ignore_errors=True)
+            log(f"HLX: тека видаленої гри {inst} — лише кеш, прибрано")
+        elif os.path.isdir(inst):
+            log(f"HLX: у теці видаленої гри {inst} лишились чужі файли — теку не чіпаю")
+        log(f"HLX: {appid} видалено зі Steam — FSR 4 Lite прибрано")
+        out.append(appid)
+    return out
+
+
 def _relocate(appid, g, log=print):
     """Збережена тека гри зникла — гру перенесли: шляхи запису на нову теку (файли — відносні)."""
     inst = g.get("install", "")
@@ -1060,6 +1160,13 @@ def _ensure(appid, log=print):
         return None, ""
     g = _relocate(appid, g, log)
     inst = g.get("install", "")
+    ok, why = _lesson_ok(appid, "hlx")
+    if not ok:
+        # урок падіння (0.92): гра падала з FSR 4 — цей запуск без нього; повернеться, коли урок знімуть
+        if g.get("files"):
+            remove(appid, log, keep=True)
+        log(f"HLX: {appid} — FSR 4 Lite не вмикаю ({why})")
+        return None, ""
     ac = (os.path.isdir(inst) and F.has_anticheat(inst)) or C.game_facts(appid).get("ac")
     if ac and g.get("ac_risk"):
         log(f"HLX: {appid} — античит ({ac}), FSR 4 Lite увімкнено на ризик гравця")
@@ -1091,7 +1198,10 @@ def _ensure(appid, log=print):
     if g.get("ref"):
         stems.append("dinput8")
     if g.get("route") == "scaler" and (g.get("ll_limit") or g.get("ll_prev")):
-        base = ll_base(appid) if g.get("ll_limit") else None
+        ll_ok, ll_why = _lesson_ok(appid, "ll")
+        if g.get("ll_limit") and not ll_ok:
+            log(f"HLX: обмежувач OptiScaler не вмикаю ({ll_why})")
+        base = ll_base(appid) if g.get("ll_limit") and ll_ok else None
         try:
             _apply_ll(g, base)
             g["ll_active"] = base or 0
@@ -1148,7 +1258,7 @@ def status(appid=None, install_path="", name=""):
                        "ll": bool(g.get("ll_limit")), "ll_base": ll_base(appid),
                        "preset_auto": bool((C.game_preset(appid).get("hlx") or {}).get("auto")),
                        "vk": bool(g.get("vk") if g.get("enabled") else a.get("vk")),
-                       "capcom": str(appid) in REF_GAMES, "busy": steam_busy(appid, g.get("install") or install_path)
+                       "capcom": needs_ref(appid, g.get("install") or install_path, "direct"), "busy": steam_busy(appid, g.get("install") or install_path)
                        if (g.get("install") or install_path) else ""}
     return out
 

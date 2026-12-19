@@ -28,6 +28,7 @@ import type { Energy, Game, Settings, Status } from "./types";
 import { ProfileCard } from "./ui/ProfileCard";
 import { C } from "./ui/theme";
 import { Ue5Section } from "./ui/Ue5Section";
+import { LessonsNote } from "./ui/LessonsNote";
 import { ActionButton, AToggle, BigButton, Check, FButton, FooterNote, Label, MoreBlock, Note, Pills, Select } from "./ui/widgets";
 import { appliedQuietRes, planQuietRes, QUIET_PREV, settleQuietRes, type QuietOp } from "./quietRes";
 
@@ -240,7 +241,6 @@ type HlxGame = {
   engine: string;
   capcom: boolean;
   busy?: string;
-  old_opti?: boolean;
   ratio?: number;
   verdict: { ok: boolean; detail: string } | null;
 };
@@ -285,7 +285,6 @@ const hlxDisable = callable<[appid: number], { ok: boolean; error?: string }>("h
 const hlxUpdate = callable<[], { ok: boolean; error?: string; version?: string }>("hlx_update");
 const hlxSetLl = callable<[appid: number, on: boolean], { ok: boolean; error?: string; ll?: boolean; base?: number | null }>("hlx_set_ll");
 const hlxSetRatio = callable<[appid: number, ratio: number], { ok: boolean; error?: string; ratio?: number }>("hlx_set_ratio");
-const optiDisable = callable<[appid: number], { ok: boolean; error?: string }>("opti_disable");
 const makoStatus = callable<[force?: boolean], MakoInfo>("mako_status");
 const audioState = callable<[appid?: number | null], { latency: number; known: boolean; speakers_awake: boolean; boost?: number; boost_choices?: number[] }>("audio_state");
 const setSpeakerBoost = callable<[db: number], { ok: boolean; boost: number; error?: string }>("set_speaker_boost");
@@ -1041,7 +1040,7 @@ function FsrTab() {
   const disable = async () => {
     if (appid === null) return;
     setBusy("Прибираю з гри…");
-    const r = g?.enabled ? await hlxDisable(appid) : await optiDisable(appid);
+    const r = await hlxDisable(appid);
     toaster.toast({ title: "AutoFPS", body: r.ok ? "FSR 4 прибрано, оригінальні файли гри повернуто" : `Не вдалося: ${r.error}` });
     setBusy("");
     load();
@@ -1096,7 +1095,6 @@ function FsrTab() {
           : g.vk
             ? "Гра на Vulkan: FSR 4 Lite — через міст OptiScaler HelixSR Vulkan→DX12 (експеримент: коштує трохи FPS, порівняй з FSR 3.1 гри). Якщо гра не запуститься — вимкни FSR 4 тут"
             : "У грі є DLSS/XeSS — буде OptiScaler зі збіркою HelixSR, HLX FSR 4 Lite замість DLSS.";
-      if (g.old_opti) desc += "\nСтарий FSR 4 / OptiScaler від AutoFPS у цій грі буде замінено.";
     }
   }
 
@@ -1174,11 +1172,6 @@ function FsrTab() {
                 load();
               }}
             />
-          </PanelSectionRow>
-        )}
-        {appid !== null && g && !g.enabled && g.old_opti && !canEnable && (
-          <PanelSectionRow>
-            <ActionButton danger disabled={!!busy} onClick={disable}>{busy || "Прибрати старий OptiScaler AutoFPS"}</ActionButton>
           </PanelSectionRow>
         )}
       </PanelSection>
@@ -2136,6 +2129,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           onChange={(v) => update("clean_picture", v)}
         />
         <Ue5Section st={st} update={update} />
+        <LessonsNote st={st} />
         <AToggle
           label="Пропуск заставок"
           description="Без логотипів видавця й рушія на старті. Відомі ігри (Lies of P, Jedi: Survivor, Ghost of Tsushima, God of War, Days Gone, Silent Hill 2, Starfield, Fallout 4, Skyrim…) — перевірений спосіб, інші на Unreal — загальний. Ігри з античитом не чіпаються. Вимкнути — повертає як було"

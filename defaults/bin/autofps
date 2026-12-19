@@ -8,7 +8,7 @@
 # 3) помічає генерацію кадрів MAKO (mako-run стоїть у параметрах запуску перед AutoFPS)
 #
 # Головне правило: гра має запуститися ЗА БУДЬ-ЯКИХ умов. Тому:
-#  - якщо гра двічі поспіль впала в перші секунди, наступний запуск іде в безпечному режимі
+#  - якщо гра тричі поспіль впала в перші секунди, наступний запуск іде в безпечному режимі
 #    (safe: без MangoHud і без змін гри);
 #  - кожен крок пишеться в ~/.cache/autofps/wrapper.log.
 
@@ -114,6 +114,36 @@ if [ "$APPID" = 2694490 ] && [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1
       _POE_WARN=1 ;;
   esac
 fi
+# --- правила рушіїв і уроки падінь (engine_rules.json + lessons.json): MAKO для гри вимкнено уроком
+#     (гра закривалась з ним), додаткові аргументи запуску (Cyberpunk: --launcher-skip). Відповідь —
+#     лише рядки MAKO=off <чому> / ARG=<аргумент> / NOTE=<текст>; будь-яка помилка = правил немає.
+#     MAKO=off діє і в безпечному режимі (гра падала з MAKO), аргументи — лише в звичайному
+ER_ARGS=()
+if [ -f "$DIR/engine_rules.py" ]; then
+  _mk=0; [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ] && _mk=1
+  ER_OUT="$(AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout 5 python3 "$DIR/engine_rules.py" launch "$APPID" "$_mk" "$@" 2>>"$LOG")"
+  if [ "$_mk" = 1 ] && printf '%s\n' "$ER_OUT" | grep -q '^MAKO=off'; then
+    _l=":${VK_INSTANCE_LAYERS:-}:"
+    for _ly in VK_LAYER_MAKO_render VK_LAYER_MAKO_spatial_scaling; do
+      while [[ "$_l" == *":$_ly:"* ]]; do _l="${_l/:$_ly:/:}"; done
+    done
+    _l="${_l#:}"; _l="${_l%:}"
+    if [ -n "$_l" ]; then export VK_INSTANCE_LAYERS="$_l"; else unset VK_INSTANCE_LAYERS; fi
+    unset ENABLE_MAKO ENABLE_MAKO_SPATIAL_SCALING MAKO_SPLIT_LAYER_CHAIN; export DISABLE_MAKO=1
+    log "MAKO вимкнено для гри: $(printf '%s\n' "$ER_OUT" | sed -n 's/^MAKO=off //p' | head -1)"
+    _MAKO_LESSON=1
+  fi
+  if [ "$MODE" != "safe" ]; then
+    while IFS= read -r _a; do
+      [ -n "$_a" ] && ER_ARGS+=("$_a")
+    done <<<"$(printf '%s\n' "$ER_OUT" | sed -n 's/^ARG=//p')"
+  fi
+  while IFS= read -r _n; do
+    [ -n "$_n" ] && log "правило: $_n"
+  done <<<"$(printf '%s\n' "$ER_OUT" | sed -n 's/^NOTE=//p')"
+fi
+# запас, якщо правила не відповіли (python / json зламано): Cyberpunk 2077 без REDlauncher, як до 0.92
+if [ -z "${ER_OUT:-}" ] && [ "$APPID" = "1091500" ] && [ "$MODE" != "safe" ]; then ER_ARGS=(--launcher-skip); fi
 if [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ]; then AUTOFPS_EXT_FG=1; AUTOFPS_FG_TOOL=mako; fi
 if [ -n "$LSFGVK_PROFILE$LSFGVK_CONFIG$LSFG_PROCESS" ] || [ "$ENABLE_LSFG" = "1" ]; then
   log "увага: у грі шар Lossless (Decky LSFG-VK) — AutoFPS його не підтримує й генерацію не враховує"
@@ -124,6 +154,7 @@ export AUTOFPS_EXT_FG AUTOFPS_FG_TOOL
 #     стартує з ним і не отримає шар MAKO — попереджаємо (плагін покаже тост)
 rm -f "$CACHE/launcher_warn.json" 2>/dev/null
 [ "${_POE_WARN:-0}" = 1 ] && printf '{"t":%d,"appid":"%s","launcher":"poe2_vulkan"}\n' "$(date +%s)" "$APPID" >"$CACHE/launcher_warn.json" 2>/dev/null
+[ "${_MAKO_LESSON:-0}" = 1 ] && printf '{"t":%d,"appid":"%s","launcher":"mako_lesson"}\n' "$(date +%s)" "$APPID" >"$CACHE/launcher_warn.json" 2>/dev/null
 if [ -n "$NEXUS_ID" ] && pgrep -f 'xodus-nexus\.bin' >/dev/null 2>&1; then
   # друга копія Nexus передає першій лише кілька змінних — MAKO, MangoHud і ліміт до гри не дійдуть
   log "Nexus уже працює — MAKO / MangoHud / ліміт FPS не потраплять у гру (закрий Nexus)"
@@ -250,13 +281,15 @@ EXT_FG="$AUTOFPS_EXT_FG"
 WANT=0; FG_WANT=0
 log "mangohud=$USE_MANGO, генерація кадрів MAKO: $EXT_FG"
 
-printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_method":"%s","ext_fg":%d,"fg_tool":"%s","ll":%d}\n' \
-  "$APPID" "$$" "$(date +%s)" "$MODE" "$USE_MANGO" "$WANT" "$FG_WANT" "$OPTI_DLL" "$OPTI_METHOD" "$EXT_FG" "$AUTOFPS_FG_TOOL" "${OPTI_LL:-0}" >"$CACHE/current.json"
+printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_method":"%s","ext_fg":%d,"fg_tool":"%s","ll":%d,"session":"%s"}\n' \
+  "$APPID" "$$" "$(date +%s)" "$MODE" "$USE_MANGO" "$WANT" "$FG_WANT" "$OPTI_DLL" "$OPTI_METHOD" "$EXT_FG" "$AUTOFPS_FG_TOOL" "${OPTI_LL:-0}" "$AUTOFPS_SESSION" >"$CACHE/current.json"
 
-# --- Cyberpunk 2077: без лаунчера CD Projekt (REDlauncher чекає кнопки «Грати», а з OptiScaler
-#     у грі запуск через нього нестабільний) — гра стартує одразу
-if [ "$APPID" = "1091500" ] && [ "$MODE" != "safe" ]; then
-  case " $* " in *" --launcher-skip "*) ;; *) set -- "$@" --launcher-skip; log "Cyberpunk: --launcher-skip" ;; esac
+# --- аргументи запуску з правил рушіїв (Cyberpunk 2077: --launcher-skip — REDlauncher чекає кнопки
+#     «Грати», а з OptiScaler у грі запуск через нього нестабільний), лише якщо їх ще немає в команді
+if [ "$MODE" != "safe" ]; then
+  for _a in "${ER_ARGS[@]}"; do
+    case " $* " in *" $_a "*) ;; *) set -- "$@" "$_a"; log "правило: аргумент запуску $_a" ;; esac
+  done
 fi
 
 # --- запуск (дочірнім процесом, щоб знати, чи гра не впала одразу)
@@ -264,7 +297,20 @@ START=$(date +%s)
 # Вихід через меню Steam шле обгортці SIGTERM — без перехоплення вона гинула раніше за гру й
 # не виконувала дій після гри (журнал, роздільність 16:10, падіння). Тепер сигнал іде грі, а ми чекаємо.
 GAME_PID=""
-on_signal() { [ -n "$GAME_PID" ] && kill -TERM "$GAME_PID" 2>/dev/null; log "сигнал від Steam — завершую гру"; }
+STEAM_SIG=0
+# як закінчилась сесія — для уроків падінь (плагін після гри: швидке закриття, код, сигнал Steam,
+# увімкнені цього запуску MAKO / FSR 4 / обмежувач OptiScaler). Немає цього файлу для сесії з
+# current.json — обгортка не дожила до кінця гри (зависання / примусове перезавантаження)
+write_exit() {  # $1 — код виходу гри (-1 — гра ще закривається)
+  local dur=$(( $(date +%s) - START )) fast=0
+  [ "$dur" -lt "$FAST_EXIT" ] && [ "$IS_LAUNCHER" = 0 ] && [ "$STEAM_SIG" = 0 ] && fast=1
+  printf '{"appid":"%s","session":"%s","started":%d,"t":%d,"dur":%d,"rc":%d,"steam_sig":%d,"fast":%d,"fast_exit_s":%d,"mode":"%s","mako":%d,"hlx":"%s","ll":%d}\n' \
+    "$APPID" "$AUTOFPS_SESSION" "$START" "$(date +%s)" "$dur" "$1" "$STEAM_SIG" "$fast" "$FAST_EXIT" "$MODE" \
+    "${EXT_FG:-0}" "$OPTI_METHOD" "${OPTI_LL:-0}" >"$CACHE/last_exit.json" 2>/dev/null
+}
+# вихід через меню Steam: попередній last_exit.json одразу (steam_sig=1) — якщо Steam доб'є обгортку
+# раніше за кінець гри, плагін не прийме звичайний вихід за зависання
+on_signal() { STEAM_SIG=1; write_exit -1; [ -n "$GAME_PID" ] && kill -TERM "$GAME_PID" 2>/dev/null; log "сигнал від Steam — завершую гру"; }
 trap on_signal TERM INT HUP
 # фонова команда в bash без job control стартує з ігнорованими SIGINT/SIGQUIT — повертаємо
 # стандартну реакцію (Steam зупиняє гру саме через SIGINT)
@@ -284,6 +330,7 @@ done
 trap - TERM INT HUP
 DUR=$(( $(date +%s) - START ))
 log "гра завершилась через ${DUR} с, код $RC"
+write_exit "$RC"
 [ -f "$DIR/journal.py" ] && timeout 20 python3 "$DIR/journal.py" end "$APPID" "$DUR" "$RC" "$FAST_EXIT" >>"$LOG" 2>&1
 # --- після гри: роздільність у самій грі назад під екран консолі (16:10). Proton дописує
 #     реєстр уже після виходу гри (wineserver) — чекаємо, поки все закриється, у фоні,
@@ -302,10 +349,12 @@ if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ]; th
   ' "$DIR/res_fix.py" "$APPID" "$@" >>"$LOG" 2>&1 </dev/null
 fi
 
-# Одне швидке закриття — ще не падіння (користувач міг вийти сам: Steam завершує гру
-# сигналом, код 130 буває і при звичайному виході). Знижуємо режим після ДВОХ поспіль.
+# Одне-два швидкі закриття — ще не падіння (користувач міг вийти сам: Steam завершує гру
+# сигналом, код 130 буває і при звичайному виході; перший запуск — компіляція шейдерів / лаунчер).
+# Знижуємо режим після ТРЬОХ поспіль (0.92; до того — двох). Окремі втручання (MAKO на Vulkan тощо)
+# вимикають уроки падінь уже після першого швидкого закриття — див. engine_rules.py
 FAST_FILE="$CFG/fast_$APPID"
-if [ "$DUR" -ge "$FAST_EXIT" ] || [ "$IS_LAUNCHER" = 1 ]; then
+if [ "$DUR" -ge "$FAST_EXIT" ] || [ "$IS_LAUNCHER" = 1 ] || [ "$STEAM_SIG" = 1 ]; then   # вихід через Steam — не падіння
   rm -f "$FAST_FILE" 2>/dev/null
 else
   FAST_N="$( { tr -cd '0-9' <"$FAST_FILE"; } 2>/dev/null | head -c 3)"
@@ -313,7 +362,7 @@ else
   echo "$FAST_N" >"$FAST_FILE"
   log "швидке закриття №$FAST_N поспіль"
 fi
-if [ "$IS_LAUNCHER" = 0 ] && [ "$DUR" -lt "$FAST_EXIT" ] && [ "${FAST_N:-0}" -ge 2 ]; then
+if [ "$IS_LAUNCHER" = 0 ] && [ "$DUR" -lt "$FAST_EXIT" ] && [ "${FAST_N:-0}" -ge 3 ]; then
   rm -f "$FAST_FILE" 2>/dev/null
   case "$MODE" in
     *)      NEXT=safe ;;

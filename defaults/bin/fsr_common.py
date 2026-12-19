@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Спільне для FSR 4 Lite (hlx.py) та інших модулів: завантаження, sha256, античит, тека з .exe гри,
 правка OptiScaler.ini, REFramework (nightly praydog). Колись жило в optiscaler.py (старий OptiScaler
-AutoFPS прибрано в 0.87; його відкат — opti_legacy.py)."""
+AutoFPS прибрано в 0.87; модуль його відкату opti_legacy.py — у 0.92)."""
 import glob
 import hashlib
 import json
