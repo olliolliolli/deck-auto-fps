@@ -110,6 +110,20 @@ def _core(v):
                   "", _norm(v))
 
 
+RE_RT_LEAF = re.compile(r"(^|[^a-z])rt([^a-z]|$)|^rt(shadow|reflect|ao|ambient|gi|global|illum|sun|translucen"
+                        r"|quality|denois|light)|raytrac|pathtrac|hardwarert|dxr")
+
+
+def is_rt(key):
+    """Трасування променів за назвою КЛЮЧА (останній сегмент): RTShadows, RTReflections, RTAmbientOcclusion
+    (Ratchet & Clank), RayTracing, DXR… Ціла назва з шляхом не годиться («…\\Graphics\\RTShadows» →
+    «graphicsrtshadows» — «rt» посеред слова). На портативних RT лише вимикаємо, ніколи не вмикаємо."""
+    leaf = re.split(r"[\\/.:]", str(key))[-1]
+    leaf = re.sub(r"_h\d+$", "", leaf)
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", leaf).lower()
+    return bool(RE_RT_LEAF.search(spaced) or RE_RT_LEAF.search(leaf.lower()))
+
+
 def _name(key):
     """Назва для аналізу: без суфікса Unity (_h12345) і службових префіксів."""
     n = re.sub(r"_h\d+$", "", str(key))
@@ -1060,9 +1074,12 @@ class GenericAdapter:
             for k, (sc, tier, known) in settings.items():
                 lo, hi = TIER_SPAN[tier]
                 frac = min(1.0, max(0.0, (i - lo + 1) / float(hi - lo + 1)))
-                pref = any(w in _name(k) for w in PREFERENCE)
+                rt = is_rt(k)
+                pref = rt or any(w in _name(k) for w in PREFERENCE)
                 if known and not pref:
                     cap = len(sc) - 1
+                elif rt:
+                    cap = 0                 # трасування променів на 780M — завжди вимкнено (R&C: пам'ять → провал крізь світ)
                 else:                       # не вище за те, що гра сама колись записала
                     vals = [x for x in (seen.get(k), _core(cur.get(k, ""))) if x in sc]
                     cap = max(sc.index(x) for x in vals) if vals else 0
