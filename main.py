@@ -27,7 +27,6 @@ for _p in (os.path.join(_PLUGIN_DIR, "bin"), os.path.join(_PLUGIN_DIR, "defaults
         sys.path.insert(0, _p)
 import autofps_common as C  # noqa: E402
 import fsr_common as F  # noqa: E402
-import opti_legacy as LEG  # noqa: E402
 import power as P  # noqa: E402
 import hlx as H  # noqa: E402
 import mako as M  # noqa: E402
@@ -42,6 +41,7 @@ HOME = C.HOME
 CFG_DIR, CACHE_DIR, LOG_DIR = C.CFG_DIR, C.CACHE_DIR, C.LOG_DIR
 CURRENT_FILE, SETTINGS_FILE, GAMES_FILE = C.CURRENT_FILE, C.SETTINGS_FILE, C.GAMES_FILE
 LAST_GAME_FILE = os.path.join(os.path.dirname(C.CURRENT_FILE), "last_game.json")   # обгортка після гри
+LAST_EXIT_FILE = os.path.join(os.path.dirname(C.CURRENT_FILE), "last_exit.json")   # як закінчилась сесія (0.92)
 TUNE_FILE, PROFILES_DIR = C.TUNE_FILE, C.PROFILES_DIR
 APPS_FILE = os.path.join(CFG_DIR, "apps.json")
 # Обмежувач FPS усередині MangoHud (обгортка підключає цей файл; MangoHud стежить за ним через
@@ -108,6 +108,7 @@ def install_launcher():
 
 _read, _load_json, _save_json = C.read_text, C.load_json, C.save_json
 percentile, detect_device, window_stats = C.percentile, C.detect_device, C.window_stats
+MEM_ENGINES = ("unreal", "swarm", "generic")   # захист пам'яті (текстури ↓ після простою через підкачку)
 
 DEFAULT_SETTINGS = {
     "enabled": True,
@@ -422,7 +423,7 @@ class Plugin:
         try:   # «лише читання» вимкнено (загально чи для гри) — повернути запис заблокованим файлам
             tune = _load_json(TUNE_FILE, {})
             for k, e in tune.items():
-                if isinstance(e, dict) and e.get("locked") and not e.get("force_ini") and \
+                if isinstance(e, dict) and e.get("locked") and not e.get("force_ini") and not e.get("rule_lock") and \
                         not C.settings_for(k.split(":")[0], dict(self.settings)).get("lock_config", False):
                     C.unlock_files(e.pop("locked"))
                     decky.logger.info(f"знято «лише читання»: {k}")
@@ -510,6 +511,9 @@ class Plugin:
         # (до 0.87) — повернути оригінали ігор (у фоні, раз на старт)
         self.loop.call_later(10, lambda: None if getattr(self, "stopping", False)
                              else self._cleanup_pool.submit(self._cleanup_leftovers))
+        # сесія гри обірвалась без виходу (зависання → примусове перезавантаження): current.json лишився —
+        # урок і тост (у потоці: читання файлів і рушія гри не в циклі подій)
+        self.loop.run_in_executor(None, self._stale_session_safe)
         decky.logger.info(f"AutoFPS started on {self.device['label']}")
         self.task = asyncio.get_event_loop().create_task(self._loop())
         self._hotplug_start()
@@ -801,10 +805,151 @@ class Plugin:
         appid, started = str(self.appid), float(self.game_started)
         self._run_io(lambda: self._crash_job(appid, started, comm))
 
+    # ---------------- уроки падінь (engine_rules, 0.92)
+
+    def _end_flag(self, appid, started, sig):
+        """Сигнал падіння цієї сесії від перевірок після гри (потік io) — для _lessons_end (той самий потік, FIFO)."""
+        fl = getattr(self, "_end_flags", None)
+        if fl is None:
+            fl = self._end_flags = {}
+        fl.setdefault((str(appid), int(started)), set()).add(sig)
+        for k in list(fl)[:-8]:
+            fl.pop(k, None)
+
+    @staticmethod
+    def _last_exit_for(appid, started, session=""):
+        """last_exit.json обгортки, якщо він саме від цієї сесії (інакше {})."""
+        ex = _load_json(LAST_EXIT_FILE, {}) or {}
+        if not isinstance(ex, dict) or str(ex.get("appid")) != str(appid):
+            return {}
+        if session and ex.get("session"):
+            return ex if ex.get("session") == session else {}
+        try:
+            return ex if abs(float(ex.get("started", 0)) - float(started)) <= 10 else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _lessons_record(self, appid, started, cur, ex, signals):
+        """Записати сесію в уроки: що було ввімкнено цього запуску (атрибуція — по втручанню) і сигнали.
+        Повертає текст тосту або "". Виконується в потоці (читання файлів і exe рушія)."""
+        import engine_rules as ER
+        try:
+            tune = _load_json(TUNE_FILE, {}) or {}
+            te = next((e for k, e in tune.items() if str(k).split(":")[0] == str(appid) and isinstance(e, dict)), {})
+        except Exception:  # noqa: BLE001
+            te = {}
+        install = te.get("install") or H.load_game(str(appid)).get("install") or H.find_install(str(appid)) or None
+        compat = os.path.join(HOME, ".local/share/Steam/steamapps/compatdata", str(appid))
+        ctx = ER.context(str(appid), install, compat, adapter=str(te.get("engine") or ""),
+                         mako=bool(cur.get("ext_fg")))
+        active = ER.session_vars(str(cur.get("session") or ex.get("session") or ""))
+        if int(ex.get("mako", cur.get("ext_fg") or 0) or 0):
+            active["mako"] = 1
+        method = str(ex.get("hlx") or cur.get("opti_method") or "")
+        if method.startswith("hlx"):
+            active["hlx"] = method
+        ll = int(ex.get("ll", cur.get("ll") or 0) or 0)
+        if ll:
+            active["ll"] = ll
+        try:
+            build = str(_load_json(os.path.join(CFG_DIR, "builds.json"), {}).get(str(appid)) or "")
+        except Exception:  # noqa: BLE001
+            build = ""
+        msg = ER.record_session(str(appid), ctx, active, signals, build)
+        decky.logger.info(f"уроки: {appid} сигнали {signals or '—'}, втручання {sorted(active)}"
+                          + (f" — {msg}" if msg else ""))
+        return msg
+
+    def _lessons_end(self):
+        """Після гри: як вона закінчилась (last_exit.json обгортки + звіти UE + systemd-coredump) → уроки."""
+        if not self.appid:
+            return
+        appid, started, cur = str(self.appid), float(self.game_started), dict(self.cur_info or {})
+
+        def job():
+            try:
+                ex = self._last_exit_for(appid, started, str(cur.get("session") or ""))
+                signals = sorted((getattr(self, "_end_flags", {}) or {}).pop((appid, int(started)), set()))
+                if not ex:
+                    signals.append("abnormal_end")      # обгортка не дописала кінець сесії
+                else:
+                    steam = int(ex.get("steam_sig") or 0)
+                    if int(ex.get("fast") or 0) and not steam and "abnormal_end" not in signals:
+                        signals.append("fast_exit")
+                    if int(ex.get("rc") or 0) in (134, 136, 139) and not steam:
+                        signals.append("rc")             # SIGABRT / SIGFPE / SIGSEGV (код 128 + сигнал)
+                    try:
+                        import ue_tweaks as UE
+                        if "uecc" not in signals and UE.session_crash(appid, started, float(ex.get("t") or 0) or None):
+                            signals.append("uecc")
+                    except Exception:  # noqa: BLE001
+                        pass
+                msg = self._lessons_record(appid, started, cur, ex, sorted(set(signals)))
+                if msg:
+                    self._notify("AutoFPS: урок з падіння",
+                                 msg + ". Повернути: меню AutoFPS → «Ще» → «Графіка ігор» → «Увімкнути для цієї гри»")
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"уроки: {e!r}")
+        self._run_io(job)
+
+    @staticmethod
+    def _boot_time():
+        try:
+            with open("/proc/stat") as f:
+                for ln in f:
+                    if ln.startswith("btime"):
+                        return int(ln.split()[1])
+        except (OSError, ValueError, IndexError):
+            pass
+        return 0
+
+    def _stale_session_safe(self):
+        try:
+            return self._stale_session_check()
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"обірвана сесія: {e!r}")
+            return None
+
+    def _stale_session_check(self):
+        """Старт плагіна: current.json лишився, а обгортки вже немає і last_exit.json цієї сесії не записано —
+        гра закінчилась не виходом (зависання → примусове перезавантаження, як R&C 19.12 двічі). Раніше це
+        губилось; тепер — слабкий сигнал уроків (abnormal_end) для втручань цієї сесії і тост."""
+        cur = _load_json(CURRENT_FILE, None)
+        if not isinstance(cur, dict) or not cur.get("appid"):
+            return None
+        if self._detect_game():
+            return None                          # обгортка жива — гра йде (плагін перезапустився посеред гри)
+        appid, started = str(cur.get("appid")), float(cur.get("started") or 0)
+        ex = self._last_exit_for(appid, started, str(cur.get("session") or ""))
+        try:
+            os.replace(CURRENT_FILE, LAST_GAME_FILE)
+        except OSError:
+            pass
+        if ex:
+            return None                          # обгортка дожила до кінця гри — лише не прибрала current.json
+        boot = self._boot_time()
+        reboot = bool(boot and started and boot > started)
+        msg = ""
+        if cur.get("session"):                   # сесія обгортки 0.92+: відомо, що саме було ввімкнено
+            try:
+                msg = self._lessons_record(appid, started, cur, {}, ["abnormal_end"])
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"уроки (обірвана сесія): {e!r}")
+        when = time.strftime("%d.%m %H:%M", time.localtime(started)) if started else "?"
+        self._notify("AutoFPS: гра не завершилась нормально",
+                     f"{self._game_name(appid) or 'Гра ' + appid} (запуск {when}): "
+                     + ("система перезавантажилась посеред гри. " if reboot else "сесія обірвалась без виходу з гри. ")
+                     + (msg + ". " if msg else "Якщо повториться — AutoFPS вимкне для гри останні зміни. ")
+                     + "Збери діагностику в «Ще», якщо гра зависла")
+        return "abnormal_end"
+
     def _ue_crash_job(self, appid, started):
         try:
             import ue_tweaks as UE
-            if UE.crash_check(appid, started, log=decky.logger.info):
+            ex = self._last_exit_for(appid, started)
+            if UE.session_crash(appid, started, float(ex.get("t") or 0) or None):
+                self._end_flag(appid, started, "uecc")
+            if UE.crash_check(appid, started, log=decky.logger.info, ended=float(ex.get("t") or 0) or None):
                 self._notify("AutoFPS: UE5 твік вимкнено для цієї гри",
                              "Гра впала з ним (звіт у Saved/Crashes). Наступний запуск — без твіку. "
                              "Увімкнути знову: «Ще» → «Графіка ігор» → «Увімкнути для цієї гри»")
@@ -823,6 +968,7 @@ class Plugin:
             return
         sig = m.group(2)
         decky.logger.warning(f"гра {appid} ({comm}) впала: сигнал {sig}")
+        self._end_flag(appid, started, "coredump")
         g = H.load_game(appid)
         if g.get("ll_limit"):
             try:
@@ -1018,6 +1164,28 @@ class Plugin:
         except Exception:  # noqa: BLE001
             return False
 
+    def _lessons_status(self, appid=None):
+        """Для меню: що вимкнено для вибраної гри уроками падінь (0.92) — [{var, label, why, state}]."""
+        try:
+            import engine_rules as ER
+            a = str(self._profile_app(appid) or "")
+            return {"appid": a, "items": ER.lessons_for(a)} if a else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def lessons_allow(self, appid, var):
+        """«Увімкнути для цієї гри»: гравець бере ризик на себе — урок падіння для гри знято (з наступного
+        запуску). Впаде знову з цим — урок повернеться."""
+        try:
+            import engine_rules as ER
+            await self._blocking(ER.user_allow, str(appid), str(var), True)
+            if var == "ue5_tweak":
+                await self.ue5_enable_game(appid)
+            decky.logger.info(f"уроки: {appid} — гравець увімкнув «{var}» для гри")
+            return {"ok": True}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
     async def ue5_enable_game(self, appid):
         """«Увімкнути для цієї гри»: зняти позначку «падала з UE5 твіком» лише для цієї гри."""
         try:
@@ -1176,17 +1344,19 @@ class Plugin:
         self.last_apply = time.time()
 
     def _cleanup_leftovers(self):
+        try:   # кеш перевірки релізів старого OptiScaler (до 0.87) — ніхто вже не читає (0.92)
+            os.remove(os.path.join(CFG_DIR, "optiscaler.json"))
+            decky.logger.info("прибрано застарілий optiscaler.json")
+        except OSError:
+            pass
         try:
-            if LEG.enabled_games():
-                done, left = LEG.migrate(decky.logger.info, running=self.appid or (self._detect_game() or {}).get("appid"))
-                if done:
-                    self._notify("AutoFPS: старий OptiScaler прибрано",
-                                 f"FSR 4 / OptiScaler попередніх версій AutoFPS прибрано з {len(done)} ігор, оригінальні "
-                                 "файли повернуто. FSR 4 Lite вмикається у вкладці FSR 4")
-                if left:
-                    decky.logger.info(f"старий OptiScaler: відкат відкладено для {left}")
+            running = self.appid or (self._detect_game() or {}).get("appid")
+            gone = H.forget_removed(decky.logger.info, running=str(running or ""))
+            if gone:
+                self._notify("AutoFPS: прибрано залишки видалених ігор",
+                             f"FSR 4 Lite прибрано з {len(gone)} видалених зі Steam ігор: {', '.join(gone)[:80]}")
         except Exception as e:  # noqa: BLE001
-            decky.logger.warning(f"старий OptiScaler: {e!r}")
+            decky.logger.warning(f"залишки видалених ігор: {e!r}")
         try:
             gone = H.cleanup_leftovers(decky.logger.info,
                                        game_running=self.appid is not None or self._detect_game() is not None)
@@ -1811,6 +1981,7 @@ class Plugin:
             _save_json(os.path.join(CFG_DIR, "spl.json"), P.PowerCtl.spl)
 
     MEM_SWAP_GB = 3.0     # гра додала стільки підкачки…
+    # захист пам'яті — і для ігор без адаптера Unreal (0.92: R&C, generic:winreg — підкачка 6,5 ГБ без реакції)
     MEM_STALL_S = 5.0     # …і система справді простоювала через пам'ять (PSI full) — тоді знижуємо текстури
 
     @staticmethod
@@ -1844,7 +2015,7 @@ class Plugin:
         drop = {}
 
         def upd(e):
-            if not e.get("engine", "").startswith(("unreal", "swarm")) or not self.settings.get("autotune", True):
+            if not e.get("engine", "").startswith(MEM_ENGINES) or not self.settings.get("autotune", True):
                 return
             old = int(e.get("mem_drop", 0))
             if hungry:
@@ -1863,10 +2034,10 @@ class Plugin:
         except Exception:  # noqa: BLE001
             te = {}
         advisor_has_it = getattr(self, "sess", None) is not None and not int(te.get("mem_drop") or 0) \
-            and str(te.get("engine") or "").startswith(("unreal", "swarm"))
+            and str(te.get("engine") or "").startswith(MEM_ENGINES)
         if not hungry and not drop and spk_mem >= 5 and spk_mem >= spk * 0.3 and not advisor_has_it \
                 and self._mem_toast_due(self.appid):
-            ours = str(te.get("engine") or "").startswith(("unreal", "swarm")) and self.settings.get("autotune", True)
+            ours = str(te.get("engine") or "").startswith(MEM_ENGINES) and self.settings.get("autotune", True)
             self._notify("AutoFPS: ривки через нестачу пам'яті",
                          f"{spk_mem} з {spk} ривків збіглися з підкачкою. " +
                          ("Знизь у грі текстури на рівень — так вони зникнуть (якщо повториться, AutoFPS зробить це сам)"
@@ -3267,7 +3438,7 @@ class Plugin:
             return
         if p10 < med * 0.5:
             return                                   # ривки: шейдери, підвантаження
-        mean = sum(fps) / len(fps)              # середній FPS вікна (важкі й легкі сцени разом)
+        mean = C.hmean(fps)                     # середній FPS вікна: гармонійне = кадри / час (0.92; не завищене)
         if capped:
             # тримає ліміт: запас оцінюємо за навантаженням GPU (99% — запасу немає)
             est = mean * (min(1.4, 97.0 / max(gpu, 60.0)) if gpu is not None else 1.0)
@@ -3800,6 +3971,7 @@ class Plugin:
                                            ("замір графіки", save_short, ()),
                                            ("пам'ять", self._memory_check, ()),
                                            ("падіння", self._crash_check, ()),
+                                           ("уроки", self._lessons_end, ()),
                                            ("радник", self._advisor_end, ()),
                                            ("ризик HLX", self._hlx_risk_check, ()),
                                            ("boost", self._boost_end, ()),
@@ -3859,6 +4031,10 @@ class Plugin:
                 self._notify("AutoFPS: MAKO вимкнено в PoE2",
                              "На Vulkan гра закривається з MAKO. Для генерації кадрів: Options → Graphics → "
                              "Renderer → DirectX 12, потім перезапусти гру")
+            elif warn_now and warn.get("launcher") == "mako_lesson":
+                self._notify("AutoFPS: MAKO вимкнено для цієї гри",
+                             "Гра закривалась з генерацією кадрів MAKO — цей запуск без неї. Повернути: меню AutoFPS → "
+                             "«Ще» → «Графіка ігор» → «Увімкнути для цієї гри»")
             elif warn_now and warn.get("launcher") == "nexus":
                 self._notify("AutoFPS: Nexus уже був відкритий",
                              "Гра стартувала через відкритий Nexus — MAKO, ліміт FPS і заміри до неї не дійдуть. "
@@ -4459,6 +4635,7 @@ class Plugin:
             "limit_note": getattr(self, "limit_note", "") or "",
             "limit_via": ("mako" if self._use_mako_cap() else "mango" if self._mako_active() else "gamescope") if self.appid else None,
             "ue5_crashed": self._ue5_crashed(appid),
+            "lessons": self._lessons_status(appid),
             "ue5_crashed_appid": self._profile_app(appid) if self._ue5_crashed(appid) else None,
             "tune": self._tune_status(),
             "events": list(reversed(getattr(self, "events", []))),
@@ -4697,12 +4874,6 @@ class Plugin:
             self._on_loop(drop)
             self._emit("autofps_quiet_res")
             done.append(f"тихий режим: 1440×900 прибрано ({len(quiet_apps)})")
-        # старий OptiScaler AutoFPS (до 0.87), якщо ще лишився
-        for appid in LEG.enabled_games():
-            if appid == running:
-                skipped.append(f"OptiScaler {appid} (гра запущена)")
-                continue
-            safe(f"OptiScaler {appid}", lambda a=appid: LEG.uninstall(a, log) and None)
         if os.path.isfile(MAKO_CAP_FILE):
             if running:
                 skipped.append("ліміт MAKO (гра запущена — повернеться після неї)")
@@ -5173,16 +5344,6 @@ class Plugin:
     async def _blocking(self, fn, *args):
         return await asyncio.get_event_loop().run_in_executor(None, fn, *args)
 
-    async def opti_disable(self, appid):
-        """Старий FSR 4 / OptiScaler AutoFPS (до 0.87), якщо автоматичний відкат ще не встиг."""
-        if str(self.appid) == str(appid):
-            return {"ok": False, "error": "гра зараз запущена — закрий її й спробуй ще раз"}
-        try:
-            await self._blocking(LEG.uninstall, str(appid), decky.logger.info)
-            return {"ok": True}
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": str(e)}
-
     # ---------------- HLX FSR 4 Lite (HelixSR)
 
     def _game_info(self, appid):
@@ -5211,7 +5372,6 @@ class Plugin:
                 a, inst, name = self._game_info(appid)
                 st = H.status(a, inst, name)
                 if st["game"] is not None:
-                    st["game"]["old_opti"] = bool(LEG.load_game(a).get("enabled"))
                     if getattr(self, "_hlx_bg", None) == a and not st["game"].get("enabled"):
                         st["game"]["busy"] = "FSR 4 Lite ставиться у фоні (перевірений набір)"
                     ng = self._nexus_game(a) if SC.is_shortcut(a) else None
@@ -5906,9 +6066,10 @@ class Plugin:
             g = _load_json(fn, {})
             add(f"  {os.path.basename(fn)}: enabled={g.get('enabled')} route={g.get('route')} ver={g.get('version')} "
                 f"files={len(g.get('files') or [])} dir={g.get('dir')} error={g.get('error', '')}")
-        left = LEG.enabled_games()
-        if left:
-            add(f"  старий OptiScaler AutoFPS ще в іграх (відкат чекає на теку гри): {left}")
+
+        sec("Уроки падінь (lessons.json) і остання сесія")
+        add("  " + json.dumps(_load_json(os.path.join(CFG_DIR, "lessons.json"), {}), ensure_ascii=False)[:3000])
+        add("  last_exit: " + json.dumps(_load_json(LAST_EXIT_FILE, {}), ensure_ascii=False)[:400])
 
         sec("Режими запуску й падіння")
         for fn in sorted(glob.glob(os.path.join(CFG_DIR, "fg_*"))):

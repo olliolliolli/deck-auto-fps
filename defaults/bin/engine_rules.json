@@ -1,0 +1,63 @@
+{
+ "version": 1,
+ "rules": [
+  {"id": "rt-off", "status": "verified", "src": "0.90.1 Ratchet & Clank: RT 0→1 у драбині → підкачка 6,5 ГБ, 2 примусові перезавантаження 19.12",
+   "why": "трасування променів на 780M ніколи не вмикаємо",
+   "when": {}, "do": {"cap_rt": true}},
+
+  {"id": "never-above-user", "status": "verified", "src": "tune.json 19.12: EXODUS усе 0 → записано 1 у 5 групах; Stellar Blade x.CharacterObjectDetail/CharacterTextures 1→2",
+   "why": "кожне налаштування — не вище, ніж у гравця",
+   "when": {"adapter": "^(unreal|generic)"}, "do": {"never_raise": ["*"]}},
+
+  {"id": "ue5-lumen-deny", "status": "verified", "src": "0.59–0.60 NG2B: 0 FPS 2 хв / fatal error",
+   "why": "команди Lumen, що зупиняли рендер",
+   "when": {"engine": "unreal", "ue": "5"},
+   "do": {"deny_cvars": ["^r[.]Lumen[.]ScreenProbeGather[.]TracingOctahedronResolution$",
+                         "^r[.]LumenScene[.]Radiosity[.](ProbeSpacing|HemisphereProbeResolution)$",
+                         "^r[.]Lumen[.]Reflections[.]Allow$"],
+          "deny_force_cvars": ["^r[.]Lumen"]}},
+
+  {"id": "ue5-pso-disk-cache", "status": "inferred", "src": "0.86 EXODUS: *.ushaderprecache збігались із ACCESS_VIOLATION",
+   "why": "дисковий кеш PSO D3D12 під vkd3d-proton не потрібен",
+   "when": {"engine": "unreal", "ue": "5"},
+   "do": {"deny_cvars": ["^D3D12[.]PSO[.](DiskCache|DriverOptimizedDiskCache)$", "^r[.]ShaderPipelineCache[.]SaveBoundPSOLog$"]}},
+
+  {"id": "ue-save-overrides", "status": "verified", "src": "0.57–0.58.4 NG2B (SYSTEMSAVE.DAT.sav, видаляє Engine.ini) + PCGW ro",
+   "why": "гра відновлює графіку зі свого сейва — Engine.ini і GameUserSettings лише для читання з першого запуску",
+   "when": {"engine": "unreal", "ro": true, "ac": false},
+   "do": {"force_ini": true, "lock": true, "keep_engine_ini_lock": true}},
+
+  {"id": "ro-lock", "status": "inferred", "src": "PCGW «read-only» (game_facts.ro) за аналогією з NG2B",
+   "why": "вікі радить робити файл налаштувань лише для читання",
+   "when": {"ro": true, "ac": false}, "do": {"lock": true}},
+
+  {"id": "anticheat-no-file-mods", "status": "verified", "src": "0.61.1/0.75/0.90 SM2 EAC, PoE2 GGG: лише вручну на ризик",
+   "why": "у грі античит — Engine.ini, boot.config, заставки й FSR 4 лише вручну",
+   "when": {"ac": true},
+   "do": {"ue5_tweak": "off", "clean_picture": "off", "unity_tweak": "off", "intro_skip": "off", "hlx": "risk_only"}},
+
+  {"id": "mako-native-vulkan", "status": "inferred", "src": "12.12 PoE2 Vulkan + MAKO → закриття на першому кадрі (на DX12 працює)",
+   "why": "MAKO на власному Vulkan-рендерері гри — під наглядом: одне швидке закриття → MAKO для гри вимкнено",
+   "when": {"api": "vk_native", "mako": true}, "do": {"mako": "probation"}},
+
+  {"id": "re-engine-reframework", "status": "verified", "src": "0.55/0.64 Capcom RE Engine + HLX direct без REFramework падає",
+   "why": "RE Engine + FSR 4 Lite — завжди з REFramework (dinput8.dll)",
+   "when": {"engine": "re_engine|re engine", "route": "direct"}, "do": {"hlx_ref": true}},
+
+  {"id": "ggg-online", "status": "verified", "src": "0.85 PoE/PoE2: попередження форуму GGG про OptiScaler",
+   "why": "лише онлайн GGG: FSR 4 лише на ризик і без OptiScaler",
+   "when": {"appid": [238960, 2694490]}, "do": {"hlx": "risk_only", "hlx_route": "direct_only"}},
+
+  {"id": "redlauncher-skip", "status": "verified", "src": "0.56.5 Cyberpunk: REDlauncher чекав «Грати»",
+   "why": "пропустити лаунчер CD Projekt",
+   "when": {"appid": [1091500]}, "do": {"args": ["--launcher-skip"]}},
+
+  {"id": "generic-mem-rt-first", "status": "inferred", "src": "0.90.1 R&C (generic:winreg): захист пам'яті не діяв, бо лише для unreal/swarm",
+   "why": "нестача пам'яті в грі без адаптера Unreal: спершу трасування/волосся, далі текстури",
+   "when": {"adapter": "^generic:"}, "do": {"mem": "rt_first"}},
+
+  {"id": "own-dynres", "status": "inferred", "src": "19.12 Resonance (Asobo): ENGINESETTINGS DynamicSettings 1, TargetFrameRate 30",
+   "why": "гра сама змінює роздільність під свою ціль FPS — заміри графіки неточні",
+   "when": {"files": ["pfx:Documents/My Games/*/ENGINESETTINGS"]}, "do": {"dynres": true}}
+ ]
+}

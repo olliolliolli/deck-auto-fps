@@ -58,7 +58,9 @@ class ForceIni(unittest.TestCase):
         t = self.eng_text()
         self.assertIn("r.Shadow.MaxResolution=1024", t)          # тіні не нижче рівня 1
         self.assertNotIn("r.Lumen", t)                           # Lumen не чіпаємо
-        self.assertEqual(A.ue_cvars({"sg.ShadowQuality": "3"})["r.Shadow.CSM.MaxCascades"], "10")
+        # 0.92: рівень ≥ 3 не пишемо (наші «3» бували важчі за Epic гри) — лишається гра
+        self.assertNotIn("r.Shadow.CSM.MaxCascades", A.ue_cvars({"sg.ShadowQuality": "3"}))
+        self.assertEqual(A.ue_cvars({"sg.ShadowQuality": "2"})["r.Shadow.CSM.MaxCascades"], "4")
 
     def test_off_without_flag(self):
         self.a.entry = {"original": self.orig}

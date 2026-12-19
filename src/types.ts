@@ -41,6 +41,8 @@ export type Status = {
   limit_via?: "mako" | "mango" | "gamescope" | null;
   ue5_crashed?: boolean;
   ue5_crashed_appid?: string | null;
+  /** уроки падінь вибраної гри (0.92): що AutoFPS вимкнув сам */
+  lessons?: { appid: string; items: { var: string; label: string; why: string; state: string }[] } | null;
   fg_launchers?: { mako?: string };
   device: { id: string; label: string; tiers: number[]; max_hz: number; quality_target: number; res: [number, number]; vrr?: boolean };
   settings: Settings;

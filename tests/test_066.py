@@ -128,7 +128,7 @@ class Metric(unittest.TestCase):
     def test_window_stats(self):
         w = C.window_stats([60, 60, 30, 60])
         self.assertEqual(w["n"], 4)
-        self.assertAlmostEqual(w["avg"], 52.5)
+        self.assertAlmostEqual(w["avg"], 48.0)        # 0.92: гармонійне (кадри ÷ час), не 52,5
         self.assertLessEqual(w["p5"], w["p10"])
         self.assertEqual(C.window_stats([])["n"], 0)
 

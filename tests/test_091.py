@@ -705,7 +705,6 @@ class ReviewC5RevertAll(unittest.TestCase):
                    mock.patch.object(main, "TUNE_FILE", os.path.join(tmp, "tune.json")),
                    mock.patch.object(main, "GAMES_FILE", gf),
                    mock.patch.object(main, "MAKO_CAP_FILE", os.path.join(tmp, "mako.json")),
-                   mock.patch.object(main.LEG, "games_dir", lambda: os.path.join(tmp, "none")),
                    mock.patch.object(RF, "run", fake_run)]
             for pt in pts:
                 pt.start()
