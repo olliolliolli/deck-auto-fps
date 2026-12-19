@@ -122,7 +122,9 @@ class T(Base):
         ER.record_session("1895880", ctx, {"graphics_up": 1}, ["abnormal_end"])
         self.assertTrue(ER.allowed("1895880", "graphics_up", ctx)[0])       # один слабкий сигнал — ще не вирок
         ER.record_session("1895880", ctx, {"graphics_up": 1}, ["abnormal_end"])
-        self.assertFalse(ER.allowed("1895880", "graphics_up", ctx)[0])      # повтор з тими самими підозрами
+        # 0.95: повтор лише слабких сигналів — нагляд, а не вимкнення
+        ok, _why, watch = ER.allowed("1895880", "graphics_up", ctx)
+        self.assertTrue(ok and watch)
         self.assertTrue(ER.allowed("999", "graphics_up", dict(ctx, appid="999"))[0])
 
     def test_weak_signal_acts_on_retest(self):
@@ -132,6 +134,32 @@ class T(Base):
         self.assertEqual(ER.next_retest("5"), "mako")
         self.assertIn("mako", ER.record_session("5", ctx, {"mako": 1}, ["abnormal_end"]))   # повернений — слабкого досить
         self.assertEqual(ER._lessons()["games"]["5"]["off"]["mako"]["state"], "confirmed")
+
+    def test_hang_alone_does_not_confirm_retest(self):
+        # рев'ю 0.95: «зависла» / швидкий вихід з кодом 0 — не підтвердження винуватця
+        ctx = ER.context("7", adapter="generic:ini")
+        ER.record_session("7", ctx, {}, [])
+        ER.record_session("7", ctx, {"mako": 1, "hlx": "hlx-direct"}, ["coredump"])
+        self.assertEqual(ER.next_retest("7"), "mako")
+        ER.record_session("7", ctx, {"mako": 1}, ["hang"])
+        self.assertNotEqual((ER._lessons()["games"]["7"]["off"].get("mako") or {}).get("state"), "confirmed")
+        ER.record_session("7", ctx, {"mako": 1}, ["fast_exit0"])
+        self.assertNotEqual((ER._lessons()["games"]["7"]["off"].get("mako") or {}).get("state"), "confirmed")
+
+    def test_watch_does_not_override_class_lesson(self):
+        ctx = ER.context("8", adapter="generic:ini")
+        d = ER._lessons()
+        d["games"]["8"] = {"watch": {"mako": {"t": 1, "why": "на пробі"}}}
+        C.save_json(ER.lessons_file(), d)
+        self.assertTrue(ER.allowed("8", "mako", ctx)[0])           # лише нагляд — дозволено
+        for a in ("101", "102"):                                    # дві інші ігри класу сильно падали з MAKO
+            ER.record_session(a, ER.context(a, adapter="generic:ini"), {}, [])
+            ER.record_session(a, ER.context(a, adapter="generic:ini"), {"mako": 1}, ["coredump"])
+        if ER.scope_key(ER.context("101", adapter="generic:ini")) == ER.scope_key(ctx):
+            ok = ER.allowed("8", "mako", ctx)[0]
+            cl = ER._lessons()["classes"].get(ER.scope_key(ctx), {}).get("mako", {})
+            if len(cl.get("games") or {}) >= ER.CLASS_CONFIRM_GAMES:
+                self.assertFalse(ok)
 
     def test_retest_queue_not_stuck(self):
         ctx = ER.context("6", adapter="generic:ini")

@@ -103,7 +103,8 @@ def start_cap(appid, ext_fg):
     """Ліміт MangoHud (справжні кадри гри) на цей запуск — той, який виставить плагін. 0 — без нього.
     MangoHud перечитує файл при кожній зміні й перезапускає журнал — посеред гри це валило ігри."""
     s = settings_for(str(appid))
-    saved = (load_json(GAMES_FILE, {}).get(str(appid)) or {})
+    games = load_json(GAMES_FILE, {}) or {}
+    saved = (games.get(str(appid)) or {})
     if not s.get("enabled", True):
         return 0
     if not ext_fg and not saved.get("mango_cap"):
@@ -136,7 +137,10 @@ def start_cap(appid, ext_fg):
         return max(1, min(int(mode), max_hz // mult))
     if mode == "vrr":
         return max_hz // mult
-    return int(saved.get("base") or 0)
+    # 0.95: у тихому режимі рівень пишеться під окремим ключем (<appid>@quiet / @max_quiet)
+    q = quiet_for(s, saved)
+    lvl = (games.get(f"{appid}@{q}") or {}) if q != "off" else {}
+    return int(lvl.get("base") or saved.get("base") or 0)
 
 
 def lock_files(paths):
@@ -219,6 +223,110 @@ def save_json(path, data):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
     os.replace(tmp, path)
+
+
+def save_json_durable(path, data):
+    """Як save_json, але з fsync файлу й теки (0.95): запис переживе примусове перезавантаження одразу
+    після нього — гра на відеопам'яті зависає намертво за секунди, кінця гри може не бути."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    import threading
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass                                   # тека без fsync (Windows у тестах) — файл уже на диску
+
+
+# tune.json пишуть цикл подій плагіна (_record_tune), його потоки (_gtt_tick, _quiet_mark) і обгортка
+# (autotune.py — окремий процес). Кожен робить «прочитав → змінив → записав»: без замка одна зміна
+# перетирала іншу (губились mem_drop і позначки GTT). RLock — для потоків плагіна (вкладені виклики
+# дозволено), flock на окремому файлі — між процесами. flock чекаємо обмежено: цикл подій не має
+# «висіти» (0,3 с), потоки — до 3 с; не дочекались — пишемо без нього (як до 0.95), а не стоїмо.
+import contextlib  # noqa: E402
+import threading as _threading  # noqa: E402
+
+_TUNE_RLOCK = _threading.RLock()
+_tune_local = _threading.local()       # глибина вкладення в цьому потоці (flock — лише на зовнішньому рівні)
+
+
+def _flock(lock_path, timeout):
+    try:
+        import fcntl
+    except ImportError:
+        return None                            # Windows (тести) — лише RLock
+    try:
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return None
+    import time as _t
+    end = _t.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if _t.monotonic() >= end:
+                os.close(fd)
+                return None
+            _t.sleep(0.02)
+
+
+try:
+    import fcntl as _fcntl_probe  # noqa: F401
+    _HAVE_FCNTL = True
+except ImportError:                                # Windows (тести)
+    _HAVE_FCNTL = False
+
+
+def lock_log(msg):
+    """Журнал проблем із замком tune.json; плагін підміняє на decky.logger.warning."""
+    try:
+        import sys
+        sys.stderr.write(msg + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@contextlib.contextmanager
+def tune_lock(path=None, timeout=None):
+    """Замок на load-modify-save tune.json (і для потоків, і між процесами). Спершу flock (обмежене
+    очікування), потім RLock: RLock ніколи не тримають, поки чекають flock, — інший потік (і цикл подій)
+    чекає на нього лише коротку секцію «прочитав → змінив → записав»."""
+    if timeout is None:
+        timeout = 0.3 if _threading.current_thread() is _threading.main_thread() else 3.0
+    depth = getattr(_tune_local, "depth", 0)
+    fd = _flock((path or TUNE_FILE) + ".lock", timeout) if depth == 0 else None
+    if depth == 0 and fd is None and _HAVE_FCNTL:
+        lock_log("tune.json: не дочекався замка між процесами — пишу без нього")
+    # без безмежного очікування: потік, що застряг у ядрі (D) посеред запису, не має повісити цикл подій
+    got = _TUNE_RLOCK.acquire(timeout=5.0 if _threading.current_thread() is _threading.main_thread() else 30.0)
+    if not got:
+        lock_log("tune.json: замок зайнятий надто довго — пишу без нього")
+    _tune_local.depth = depth + 1
+    try:
+        yield
+    finally:
+        _tune_local.depth = depth
+        if got:
+            _TUNE_RLOCK.release()
+        if fd is not None:
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+            os.close(fd)
 
 
 def hmean(vals, floor_frac=0.5):
