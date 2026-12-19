@@ -405,19 +405,14 @@ function AdviceCard({ appid, running }: { appid: number | null; running: boolean
             {it.action.label ?? "Застосувати"}
           </FButton>
         )}
-        <FButton
-          disabled={busy}
-          style={{ flex: 1, minWidth: 0, padding: "6px 0", borderRadius: "10px", fontSize: "12px", background: C.pill }}
-          onClick={() => act(() => adviceDismiss(appid, it.id, 7))}
-        >
-          Не зараз
-        </FButton>
+        {/* 0.95.1: дві кнопки відмови без дії виглядали однаково — є дія: «Не треба»; лише порада: «Зрозуміло».
+            Обидві ховають саме цю пораду, доки ситуація не зміниться (інша підкачка, інші вати) */}
         <FButton
           disabled={busy}
           style={{ flex: 1, minWidth: 0, padding: "6px 0", borderRadius: "10px", fontSize: "12px", background: C.pill }}
           onClick={() => act(() => adviceDismiss(appid, it.id, null))}
         >
-          Не показувати
+          {it.action ? "Не треба" : "Зрозуміло"}
         </FButton>
       </Focusable>
     </div>

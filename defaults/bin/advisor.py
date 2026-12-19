@@ -18,6 +18,9 @@ TOAST_GAP_S = 86400         # тост — не частіше одного на
 SAMPLE_S = 5
 
 
+MEM_ENGINES = ("unreal", "swarm", "generic")   # рушії, де AutoFPS сам знижує текстури (як у main.py)
+
+
 def _med(xs):
     xs = sorted(x for x in xs if x is not None)
     if not xs:
@@ -226,14 +229,16 @@ def advise(rec, ctx):
     mem = rec.get("mem") or {}
     grew = (mem.get("swap_med") or 0) - (mem.get("swap_min") or 0)
     if (grew >= 2.0 or mem.get("spikes_mem", 0) >= 5) and not int(tune.get("mem_drop") or 0):
-        unreal = str(tune.get("engine") or "").startswith(("unreal", "swarm"))
+        # 0.95.1: AutoFPS сам знижує текстури в усіх іграх, де веде графіку (Unreal, Swarm, загальний адаптер:
+        # R&C — реєстр). Без кнопки дії порада мала дві однакові кнопки відмови
+        ours = str(tune.get("engine") or "").startswith(MEM_ENGINES)
         out.append(_item(
             "textures", "Текстури на рівень нижче",
             f"Гра тримала +{grew:.1f} ГБ у підкачці, ривків через пам'ять: {mem.get('spikes_mem', 0)}. "
-            + ("AutoFPS знизить лише текстури з наступного запуску" if unreal
+            + ("Натисни — AutoFPS знизить лише текстури з наступного запуску" if ours
                else "Знизь у меню гри якість текстур на рівень — ривки зникнуть"),
             f"mem:{round(grew)}:{mem.get('spikes_mem', 0) // 5}",
-            action={"kind": "mem_drop", "label": "Знизити текстури"} if unreal else None, prio=40))
+            action={"kind": "mem_drop", "label": "Знизити текстури"} if ours else None, prio=40))
 
     # 3. Рендер 50 % (FSR 4 Lite через OptiScaler) — коли GPU у стелі, а графіку вже знижено
     hlx = rec.get("hlx") or {}
