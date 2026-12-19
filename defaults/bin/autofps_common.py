@@ -629,6 +629,66 @@ def quality_target(settings, device, game=None):
     return base
 
 
+# ------------------------------------------------------------------ 0.96: позначки з терміном
+# Єдиний механізм для обмежень, які плагін вивчає сам (частота GPU «лише авто», «не тягне» зі сходинки,
+# підозри уроків…): у кожної — час останнього підтвердження (t), кількість підтверджень (n) і номер сесії
+# (s), коли її поставили. Повторна перевірка — раз на every сесій або days днів; кожне нове підтвердження
+# подовжує інтервал (до ×3), щоб справжнє обмеження не перевірялось без кінця. Старі позначки без часу
+# (до 0.96) — «датовані зараз» при першому читанні: термін рахується з моменту оновлення плагіна.
+MARK_MAX_MULT = 3
+
+
+def mark_get(store, name, now=None, sess=0, create=True):
+    """Позначка name у store["marks"] (dict) або None. create — створити (датована now), якщо її ще немає."""
+    if not isinstance(store, dict):
+        return None
+    marks = store.get("marks")
+    if not isinstance(marks, dict):
+        if not create:
+            return None
+        marks = store["marks"] = {}
+    m = marks.get(name)
+    if not isinstance(m, dict):
+        if not create:
+            return None
+        import time as _t
+        m = marks[name] = {"t": int(now if now is not None else _t.time()), "n": 1, "s": int(sess or 0)}
+    return m
+
+
+def mark_hit(store, name, now=None, sess=0):
+    """Нове підтвердження обмеження: n+1, час і сесія — зараз. Повертає позначку."""
+    import time as _t
+    now = int(now if now is not None else _t.time())
+    fresh = not isinstance((store.get("marks") or {}).get(name) if isinstance(store, dict) else None, dict)
+    m = mark_get(store, name, now, sess)
+    if not fresh:
+        m["n"] = int(m.get("n") or 1) + 1
+        m["t"], m["s"] = now, int(sess or 0)
+    return m
+
+
+def mark_due(m, sess, now, every, days):
+    """Час повторної перевірки: минуло every·k сесій або days·k днів (k — підтвердження, до MARK_MAX_MULT)."""
+    if not isinstance(m, dict):
+        return False
+    k = max(1, min(MARK_MAX_MULT, int(m.get("n") or 1)))
+    try:
+        if every and int(sess or 0) - int(m.get("s") or 0) >= every * k:
+            return True
+        return bool(days) and float(now) - float(m.get("t") or now) >= days * k * 86400
+    except (TypeError, ValueError):
+        return False
+
+
+def mark_clear(store, name):
+    marks = store.get("marks") if isinstance(store, dict) else None
+    if isinstance(marks, dict):
+        marks.pop(name, None)
+        if not marks:
+            store.pop("marks", None)
+
+
 if __name__ == "__main__":
     import sys
     # обгортка: autofps_common.py start_cap <appid> <ext_fg 0|1>
