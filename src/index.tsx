@@ -562,9 +562,11 @@ function ScalingSection() {
 
 const TABS = [
   { id: "game", label: "Гра" },
-  { id: "fsr", label: "FSR 4" },
+  { id: "fsr", label: "FSR" },
   { id: "mako", label: "MAKO" },
-  { id: "more", label: "Ще" },
+  { id: "mode", label: "Режим" },
+  { id: "gfx", label: "Графіка" },
+  { id: "svc", label: "Сервіс" },
 ];
 let lastTab = "game";
 const tabListeners = new Set<(t: string) => void>();
@@ -586,8 +588,11 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
           style={{
             flex: 1,
             minWidth: 0,
-            padding: "6px 2px",
-            fontSize: "12px",
+            padding: "6px 1px",
+            fontSize: "11.5px",
+            whiteSpace: "nowrap",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
             fontWeight: 700,
             borderRadius: "9px",
             background: tab === t.id ? C.accent : "transparent",
@@ -2019,7 +2024,8 @@ function UpdatesSection() {
   );
 }
 
-function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
+/** Режим: керування, живлення, тихий режим, енергія, телевізор, звук. */
+function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
   const s = st.settings;
   const ac = !!st.power?.ac;
   const other: keyof Settings = ac ? "bat_mode" : "ac_mode";
@@ -2122,22 +2128,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           />
         </MoreBlock>
       </PanelSection>
-      <PanelSection title="Графіка ігор">
-        <AToggle
-          label="Чиста картинка"
-          description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпаються. З наступного запуску гри"
-          checked={!!s.clean_picture}
-          onChange={(v) => update("clean_picture", v)}
-        />
-        <Ue5Section st={st} update={update} />
-        <LessonsNote st={st} />
-        <AToggle
-          label="Пропуск заставок"
-          description="Без логотипів видавця й рушія на старті. Відомі ігри (Lies of P, Jedi: Survivor, Ghost of Tsushima, God of War, Days Gone, Silent Hill 2, Starfield, Fallout 4, Skyrim…) — перевірений спосіб, інші на Unreal — загальний. Ігри з античитом не чіпаються. Вимкнути — повертає як було"
-          checked={!!s.skip_intros}
-          onChange={(v) => update("skip_intros", v)}
-        />
-      </PanelSection>
+      <EnergySection st={st} />
       <PanelSection title="Телевізор">
         <AToggle
           label="Авто для телевізора"
@@ -2153,6 +2144,32 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           options={[1080, 1440, 2160].map((h) => ({ id: String(h), label: h === 2160 ? "4K" : `${h}p` }))}
           value={String(s.tv_max_height ?? 1080)}
           onPick={(v) => update("tv_max_height", Number(v))}
+        />
+      </PanelSection>
+      <SoundSection />
+    </>
+  );
+}
+
+/** Графіка: загальні налаштування графіки ігор і вибрана гра. */
+function GfxTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
+  const s = st.settings;
+  return (
+    <>
+      <PanelSection title="Графіка ігор">
+        <AToggle
+          label="Чиста картинка"
+          description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпаються. З наступного запуску гри"
+          checked={!!s.clean_picture}
+          onChange={(v) => update("clean_picture", v)}
+        />
+        <Ue5Section st={st} update={update} />
+        <LessonsNote st={st} />
+        <AToggle
+          label="Пропуск заставок"
+          description="Без логотипів видавця й рушія на старті. Відомі ігри (Lies of P, Jedi: Survivor, Ghost of Tsushima, God of War, Days Gone, Silent Hill 2, Starfield, Fallout 4, Skyrim…) — перевірений спосіб, інші на Unreal — загальний. Ігри з античитом не чіпаються. Вимкнути — повертає як було"
+          checked={!!s.skip_intros}
+          onChange={(v) => update("skip_intros", v)}
         />
       </PanelSection>
       <PanelSection title="Вибрана гра">
@@ -2181,8 +2198,19 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           </PanelSectionRow>
         )}
       </PanelSection>
+    </>
+  );
+}
+
+/** Сервіс: оновлення, самоперевірка, прибирання, Xbox, діагностика, журнал дій. */
+function ServiceTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
+  void update;
+  return (
+    <>
+      <UpdatesSection />
       <HealthPanel appid={st.appid ?? st.tune?.appid ?? null} />
       <CleanupSection gameRunning={!!st.appid} />
+      <NexusSection />
       <PanelSection>
         <PanelSectionRow>
           <ActionButton
@@ -2196,10 +2224,6 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         </PanelSectionRow>
         <RevertAllButton />
       </PanelSection>
-      <EnergySection st={st} />
-      <NexusSection />
-      <UpdatesSection />
-      <SoundSection />
       {st.events.length > 0 && (
         <PanelSection title="Останні дії">
           {st.events.slice(0, 4).map((e, i) => (
@@ -2374,7 +2398,9 @@ function Content() {
       {tab === "game" && <GameTab st={st} update={update} />}
       {tab === "fsr" && <FsrTab />}
       {tab === "mako" && <MakoTab />}
-      {tab === "more" && <MoreTab st={st} update={update} />}
+      {(tab === "mode" || tab === "more") && <ModeTab st={st} update={update} />}
+      {tab === "gfx" && <GfxTab st={st} update={update} />}
+      {tab === "svc" && <ServiceTab st={st} update={update} />}
     </div>
   );
 }
@@ -2658,7 +2684,7 @@ export default definePlugin(() => {
         </div>
         <div style={{ flex: 1, fontWeight: 700 }}>AutoFPS</div>
         <FButton
-          onClick={() => openTab("more")}
+          onClick={() => openTab("mode")}
           style={{ width: "34px", minWidth: "34px", height: "30px", padding: 0, display: "flex", alignItems: "center", justifyContent: "center" }}
         >
           <FaCog size={16} />
