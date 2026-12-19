@@ -551,6 +551,9 @@ class Plugin:
     # ---------------- state
 
     def _reset_game_state(self):
+        self.gtt_peak = 0.0       # пік заповнення GTT (частка ліміту) за сесію
+        self.gtt_hit = False      # цієї сесії вже знизили текстури через GTT
+        self.gtt_t = 0.0
         self.applied_key = None
         self.mako_cap_sent = None
         self.mako_cap_key = None
@@ -2086,12 +2089,14 @@ class Plugin:
             if not e.get("engine", "").startswith(MEM_ENGINES) or not self.settings.get("autotune", True):
                 return
             old = int(e.get("mem_drop", 0))
+            if getattr(self, "gtt_hit", False):
+                return                          # уже знизили під час гри через GTT (_gtt_tick)
             if hungry:
                 e["mem_ok"] = 0
                 if old < 1:                     # не більше ніж на рівень (2 рівні — «мило» в Stellar Blade)
                     e["mem_drop"] = old + 1
                     drop["n"] = old + 1
-            elif old and dur >= 600:
+            elif old and dur >= 600 and getattr(self, "gtt_peak", 0.0) < self.GTT_OK:
                 e["mem_ok"] = int(e.get("mem_ok", 0)) + 1
                 if e["mem_ok"] >= 3:            # 3 довгі сесії без простою — текстури назад на рівень
                     e["mem_drop"], e["mem_ok"] = old - 1, 0
@@ -2119,6 +2124,70 @@ class Plugin:
                          "з наступного запуску текстури на рівень нижче")
 
     MEM_TOAST_GAP_S = 7 * 86400
+
+    # Відеопам'ять 780M — це GTT у системній RAM (VRAM лише 512 МБ), ліміт ~8 ГБ. R&C 19.12 (тричі): за 4 хв
+    # GTT 8058 з 8192 МБ → головний потік гри застряг у ядрі (ttm_global_swapout, стан D), gamescope завис,
+    # kill -9 не діє — лише перезавантаження. Кінець гри не настає, тому реагуємо ПІД ЧАС гри й одразу пишемо.
+    GTT_WARN = 0.90       # частка ліміту — знизити текстури з наступного запуску й попередити
+    GTT_OK = 0.80         # сесія з піком нижче — «пам'ять у нормі» (можна повертати текстури)
+    GTT_MAX_DROP = 2
+    _gtt_paths = None
+
+    @classmethod
+    def _gtt(cls):
+        """(зайнято, ліміт) GTT у байтах або None (немає amdgpu)."""
+        if cls._gtt_paths is None:
+            import glob
+            cls._gtt_paths = sorted(glob.glob("/sys/class/drm/card*/device/mem_info_gtt_total"))
+        for p in cls._gtt_paths:
+            try:
+                with open(p) as f:
+                    total = int(f.read().strip())
+                with open(p[:-len("total")] + "used") as f:
+                    used = int(f.read().strip())
+            except (OSError, ValueError):
+                continue
+            if total > 0:
+                return used, total
+        return None
+
+    def _gtt_tick(self, now):
+        """Раз на 2 с під час гри: GTT ≥ 90 % ліміту — знижка текстур одразу в tune.json і тост «збережись»."""
+        if not self.appid or now - getattr(self, "gtt_t", 0.0) < 2:
+            return
+        self.gtt_t = now
+        g = self._gtt()
+        if not g:
+            return
+        used, total = g
+        frac = used / total
+        self.gtt_peak = max(getattr(self, "gtt_peak", 0.0), frac)
+        if frac < self.GTT_WARN or getattr(self, "gtt_hit", False):
+            return
+        self.gtt_hit = True
+        appid = self.appid
+
+        def job():
+            drop = {}
+
+            def upd(e):
+                if not str(e.get("engine", "")).startswith(MEM_ENGINES) or not self.settings.get("autotune", True):
+                    return
+                old = int(e.get("mem_drop", 0))
+                e["mem_ok"] = 0
+                e["gtt_hit"] = int(time.time())
+                if old < self.GTT_MAX_DROP:
+                    e["mem_drop"] = old + 1
+                    drop["n"] = old + 1
+            self._modify_tune(appid, upd)
+            decky.logger.info(f"відеопам'ять: GTT {used / 2**30:.2f} з {total / 2**30:.2f} ГБ ({frac:.0%}) — "
+                              f"mem_drop={drop.get('n', '-')}")
+            self._notify("AutoFPS: відеопам'ять майже вичерпана",
+                         f"Гра зайняла {used / 2**30:.1f} з {total / 2**30:.1f} ГБ відеопам'яті. Збережись: коли вона "
+                         "заповнюється, гра на цій консолі зависає намертво. "
+                         + ("З наступного запуску текстури нижче" if drop
+                            else "Знизь у грі текстури, тіні або роздільність"))
+        self._run_io(job)
 
     def _mem_toast_due(self, appid):
         """Тост «ривки через пам'ять» — не частіше разу на 7 днів на гру (advice_state.json)."""
@@ -4062,6 +4131,10 @@ class Plugin:
             T("радник", self._advisor_tick, now)
         except Exception:  # noqa: BLE001
             decky.logger.exception("радник: зразок")
+        try:
+            T("відеопам'ять", self._gtt_tick, now)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"gtt: {e!r}")
 
         if str(cur.get("appid")) != str(self.appid) or cur.get("pid") != self.pid:
             if self.appid is not None:
