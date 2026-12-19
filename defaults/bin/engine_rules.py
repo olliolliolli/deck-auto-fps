@@ -33,6 +33,9 @@ NO_CONFIRM = {"hang", "fast_exit0"}             # самі по собі не п
 # fast_exit0 (швидке закриття з кодом 0 — часто сам гравець, 0.95)
 CLASS_CONFIRM_GAMES = 2                          # стільки РІЗНИХ ігор — і урок діє на весь клас
 PROBATION_TTL = 60 * 86400
+# 0.96: підозра цієї гри (одне падіння, не підтверджене) без зміни збірки — не назавжди: через SUSPECT_TTL
+# пункт стає в чергу повторної перевірки (retest, по одному за запуск); нагляд (watch) — просто знімається
+SUSPECT_TTL = 30 * 86400
 LEVEL = {"on": 0, "probation": 1, "risk_only": 2, "off": 3}   # злиття: суворіше перемагає
 
 
@@ -465,6 +468,7 @@ def record_session(appid, ctx, active, signals, build=""):
         g["retest"] = [v for v in (g.get("retest") or []) if v in g["off"]]
     if build:
         g["build"] = build
+    expire_suspects(g, now)
     strong = [s for s in (signals or []) if s in STRONG]
     rt = list(g.get("retest") or [])
     # «зависла» / швидкий вихід з кодом 0 — надто слабко, щоб назвати винуватцем пункт на повторній перевірці
@@ -535,6 +539,37 @@ def record_session(appid, ctx, active, signals, build=""):
         msg = "гра впала після кількох змін — вимкнув усі, повертатиму по одній за запуск: " + ", ".join(g["retest"])
     C.save_json(lessons_file(), d)
     return msg
+
+
+def expire_suspects(g, now=None):
+    """0.96: підозри гри з терміном. «suspect» (одне падіння, не підтверджене) старше SUSPECT_TTL — у кінець черги
+    retest (повернеться на перевірку по одному за запуск, як після падіння з кількома змінами); нагляд (watch)
+    старше SUSPECT_TTL — знято. Підтверджені (confirmed) лишаються до зміни збірки гри. Запис без часу (до 0.96) —
+    «датований зараз». Повертає список пунктів, поставлених на перевірку."""
+    now = int(now if now is not None else time.time())
+    off = g.get("off") or {}
+    rt = list(g.get("retest") or [])
+    back = []
+    for v, o in off.items():
+        if not isinstance(o, dict):
+            continue
+        if not o.get("t"):
+            o["t"] = now
+            continue
+        if o.get("state") == "suspect" and v not in rt and now - float(o["t"]) >= SUSPECT_TTL:
+            o["retest_t"] = now
+            rt.append(v)
+            back.append(v)
+    if back:
+        g["retest"] = rt
+    w = g.get("watch")
+    if isinstance(w, dict):
+        for v, o in list(w.items()):
+            if isinstance(o, dict) and not o.get("t"):
+                o["t"] = now
+            elif isinstance(o, dict) and now - float(o.get("t") or now) >= SUSPECT_TTL:
+                w.pop(v, None)
+    return back
 
 
 def next_retest(appid):

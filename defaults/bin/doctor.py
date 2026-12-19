@@ -296,7 +296,7 @@ def fix(fix_id, install_launcher=None):
         C.save_json(C.SETTINGS_FILE, st)
         return True, "Керування FPS увімкнено"
     if kind == "reset_mode" and appid.isdigit():
-        for fn in (f"mode_{appid}", f"fast_{appid}"):
+        for fn in (f"mode_{appid}", f"fast_{appid}", f"safeprobe_{appid}"):
             try:
                 os.remove(os.path.join(C.CFG_DIR, fn))
             except OSError:

@@ -358,11 +358,23 @@ fi
 # Знижуємо режим після ТРЬОХ поспіль (0.92; до того — двох). Окремі втручання (MAKO на Vulkan тощо)
 # вимикають уроки падінь уже після першого швидкого закриття — див. engine_rules.py
 FAST_FILE="$CFG/fast_$APPID"
+# 0.96: проба звичайного режиму після тижня в безпечному (плагін ставить safeprobe_<appid>): нормальна сесія —
+# проба вдалася; перше ж швидке закриття — одразу назад у безпечний (без трьох спроб)
+SAFE_PROBE="$CFG/safeprobe_$APPID"
 if [ "$DUR" -ge "$FAST_EXIT" ] || [ "$IS_LAUNCHER" = 1 ] || [ "$STEAM_SIG" = 1 ]; then   # вихід через Steam — не падіння
   rm -f "$FAST_FILE" 2>/dev/null
+  if [ -f "$SAFE_PROBE" ] && [ "$DUR" -ge "$FAST_EXIT" ]; then
+    rm -f "$SAFE_PROBE" 2>/dev/null
+    log "проба звичайного режиму вдалася — безпечний режим знято"
+  fi
 else
   FAST_N="$( { tr -cd '0-9' <"$FAST_FILE"; } 2>/dev/null | head -c 3)"
   FAST_N=$(( 10#${FAST_N:-0} + 1 ))
+  if [ -f "$SAFE_PROBE" ]; then
+    rm -f "$SAFE_PROBE" 2>/dev/null
+    FAST_N=3
+    log "проба звичайного режиму: гра знову закрилась на старті — назад у безпечний"
+  fi
   echo "$FAST_N" >"$FAST_FILE"
   log "швидке закриття №$FAST_N поспіль"
 fi

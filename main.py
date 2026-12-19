@@ -695,6 +695,21 @@ class Plugin:
         self.hang_t = 0.0
         self.live_sm_s = self.live_tm_s = 0.0   # секунди чистої (не завмерлої, не завантаження) гри
         self.quiet_next = None    # тихий режим: зміна «з наступного запуску» в цій сесії вже є (res / gfx)
+        # 0.96: арбітр одного просідання — одна зміна «з наступного запуску» за сесію і журнал рішень
+        self.arb = None           # {"kind": gfx | res | limit, "why": …}
+        self.arb_log = []
+        self.tune_changed = False  # графіку цього запуску змінено (ще не перевірена наступною сесією)
+        self.tdp_rescued = False  # у цій сесії живлення піднімали через просідання
+        self.tdp_probe = None     # пробний спуск збереженого живлення (назва позначки) у цій сесії
+        self.gpu_probe_from = None  # пробний спуск збереженої частоти GPU: з якої частоти
+        self.sess_probe = False   # у цій сесії вже був пробний спуск (живлення або частота GPU)
+        self.sess_est = []        # оцінка FPS кожного 10-с вікна гри (як у замірі графіки) — зсув після підбору
+        self.sess_gpu = []        # навантаження GPU тих самих вікон
+        self.gtt_hist = []        # [(t, частка GPU)] за ~60 с — прогноз заповнення відеопам'яті
+        self.gtt_fc_done = False
+        self.mem_dropped_now = False  # 0.96: _memory_check знизив текстури в кінці цієї сесії
+        self.gpu_clk_hist = []    # [(t, МГц)] частота GPU під навантаженням (≥ 85 %) за 60 с — телеметрія
+        self.gpu_clk_meds, self.gpu_drop_max = [], 0.0
         self.tm_log_t = 0.0
         self.ttm_t = self.hb_t = 0.0
         self._ttm_d = {}          # потік гри в стані D на ttm: tid → з якого часу
@@ -2207,7 +2222,8 @@ class Plugin:
         ≥ 2 хв чистої гри і в цьому запуску такої зміни ще не було — одна зміна за запуск, щоб уроки й ефект
         відносились до конкретної зміни (R&C 19.12: за хвилину і 900p, і «знижую до 7/8» — на завмерлих кадрах)."""
         return not getattr(self, "hung", False) and self._live_s() >= self.QUIET_LIVE_S \
-            and getattr(self, "quiet_next", None) is None
+            and getattr(self, "quiet_next", None) is None \
+            and (getattr(self, "arb", None) or {}).get("kind") != "limit"
 
     def _quiet_mark(self, kind, detail):
         """Тихий режим, а гра на тихому живленні не тримає ціль (kind="fps") або APU довго гарячіший за
@@ -2224,8 +2240,10 @@ class Plugin:
         if self._quiet_res_ok():
             if self._quiet_set_res(True, detail):    # 1440×900 — перший крок «графіки нижче»
                 self.quiet_next = "res"
+                self._arb_claim("res", f"тихий режим: {detail}")
             return
         self.quiet_next = "gfx"
+        self._arb_claim("gfx", f"тихий режим: {detail}")
         if getattr(self, "tuning", False):
             # підбір графіки іде: позначку допише сам замір (_record_tune) — без гонки за tune.json
             self.quiet_tune_mark = kind
@@ -2254,6 +2272,7 @@ class Plugin:
     def _quiet_mark_done(self, kind, detail, lvl, lowered, hot_full=False):
         if not lowered and getattr(self, "quiet_next", None) == "gfx":
             self.quiet_next = None                   # знижувати не було куди — зміни з наступного запуску немає
+            self._arb_release("gfx")
         if lowered:
             decky.logger.info(f"тихий режим: {detail} — графіка на сходинку нижче з наступного запуску "
                               f"(зараз {lvl + 1})")
@@ -2298,20 +2317,23 @@ class Plugin:
         cond = self._tune_cond(entry)
         hist = [h for h in entry.get("history", []) if isinstance(h, dict) and AT.cond_ok(h, cond)]
         plan = AT.quiet_plan(value, target, lvl, steps, hist, native=not getattr(self, "quiet_res_on", False),
-                             res_ok=self._quiet_res_ok(), can_up=nxt is not None, rough=rough)
+                             res_ok=self._quiet_res_ok(), can_up=nxt is not None, rough=rough,
+                             step=entry.get("eng_gain"))
         done = getattr(self, "quiet_plans", None)
         if done is None:
             done = self.quiet_plans = set()
         key = (plan, self.tdp_cur)
         if plan in ("ok", "lower_gfx") or key in done:
             return False
-        if plan == "res900" and getattr(self, "quiet_next", None) is not None:
+        if plan == "res900" and (getattr(self, "quiet_next", None) is not None
+                                 or getattr(self, "arb", None) is not None):
             return False                             # зміна з наступного запуску вже є — одна за запуск
         done.add(key)
         why = f"≈{value:.0f} FPS при цілі {target} на {self._tdp_label()}"
         if plan == "res900":
             if self._quiet_set_res(True, f"вимоглива гра ({why})"):
                 self.quiet_next = "res"
+                self._arb_claim("res", f"тихий режим, підбір графіки: {why}")
         elif plan == "power_up":
             self._quiet_power_up(nxt, why)
         else:
@@ -2550,6 +2572,9 @@ class Plugin:
                 e["mem_ok"] = int(e.get("mem_ok", 0)) + 1
                 if e["mem_ok"] >= 3:            # 3 довгі сесії без простою — текстури назад на рівень
                     e["mem_drop"], e["mem_ok"] = old - 1, 0
+                    if old - 1 <= 0:                # 0.96: пам'ять у нормі — і масштаб рендеру назад
+                        for k in ("mem_render", "mem_ineffective", "mem_check"):
+                            e.pop(k, None)
         self._modify_tune(self.appid, upd)
         spk, spk_mem = getattr(r, "spikes", 0), getattr(r, "spikes_mem", 0)
         try:
@@ -2569,11 +2594,92 @@ class Plugin:
                           f"ривки {spk} (через пам'ять {spk_mem})"
                           f" — mem_drop={drop.get('n', '-')}")
         if drop:
+            self.mem_dropped_now = True
             self._notify("AutoFPS: гра вичерпала пам'ять",
-                         f"Підкачка доходила до {r.swap_peak:.1f} ГБ (зазвичай {med:.1f} ГБ), {spk_mem} ривків через це — "
-                         "з наступного запуску текстури на рівень нижче")
+                         f"Підкачка доходила до {r.swap_peak:.1f} ГБ (зазвичай {med:.1f} ГБ), {spk_mem} ривків через це — " +
+                         ("з наступного запуску текстури на рівень нижче" if not te.get("mem_noop") else
+                          "а налаштувань текстур, які AutoFPS може знизити, у цій грі немає. Знизь у грі роздільність "
+                          "рендеру або увімкни апскейлер"))
 
     MEM_TOAST_GAP_S = 7 * 86400
+    MEM_EFFECT_MIN = 0.05     # 0.96: знижка текстур має зменшити пік GTT щонайменше на 5 % — інакше mem_ineffective
+
+    def _mem_effect_end(self):
+        """0.96: перевірка дії mem_drop. Сесія, у якій текстури знизили (GTT ≥ 90 % чи простій через пам'ять), лишає
+        mem_check (пік до знижки); наступна сесія з цією знижкою порівнює пік: не впав щонайменше на 5 % —
+        mem_ineffective і наступний крок (1440×900 у тихому режимі, інакше масштаб рендеру, інакше — порада)."""
+        if not getattr(self, "appid", None) or not self.settings.get("autotune", True):
+            return
+        peak = float(getattr(self, "gtt_peak", 0.0) or 0.0)
+        if peak <= 0:
+            return                                   # GTT не читається — нема з чим порівнювати
+        dur = time.time() - float(self.game_started or 0)
+        started = int(self.game_started or 0)
+        dropped = bool(getattr(self, "gtt_hit", False) or getattr(self, "mem_dropped_now", False))
+        res = {}
+
+        def upd(e):
+            if not str(e.get("engine", "")).startswith(MEM_ENGINES):
+                return
+            now = int(time.time())
+            mc = e.get("mem_check")
+            if isinstance(mc, dict) and int(mc.get("t") or 0) < started \
+                    and int(e.get("mem_drop") or 0) == int(mc.get("drop") if mc.get("drop") is not None else -1) \
+                    and e.get("applied_level") is not None \
+                    and (dur >= 600 or peak >= float(mc.get("peak") or 0) * (1 - self.MEM_EFFECT_MIN)):
+                e.pop("mem_check", None)
+                p0 = float(mc.get("peak") or 0)
+                if p0 and peak >= p0 * (1 - self.MEM_EFFECT_MIN):
+                    e["mem_ineffective"] = {"t": now, "drop": mc.get("drop"), "peak0": round(p0, 3),
+                                            "peak1": round(peak, 3), "noop": bool(e.get("mem_noop"))}
+                else:
+                    e.pop("mem_ineffective", None)
+                    res["eff"] = (p0, peak)
+            if dropped:
+                e["mem_check"] = {"drop": int(e.get("mem_drop") or 0), "peak": round(peak, 3), "t": now}
+            mi = e.get("mem_ineffective")
+            if isinstance(mi, dict) and not mi.get("step"):
+                keys = ((e.get("ladder_vals") or {}).get("k") or []) if isinstance(e.get("ladder_vals"), dict) else []
+                res["pending"] = dict(mi)
+                res["render_ok"] = any(k in keys for k in ("sg.ResolutionQuality", "scale")) and not e.get("mem_render")
+        self._modify_tune(self.appid, upd)
+        if res.get("eff"):
+            decky.logger.info(f"відеопам'ять: знижка текстур подіяла — пік {res['eff'][0]:.0%} → {res['eff'][1]:.0%}")
+        if res.get("pending"):
+            self._mem_next_step(res)
+
+    def _mem_next_step(self, res):
+        """Текстури не допомогли (mem_ineffective): ОДИН наступний крок з наступного запуску (через арбітра) — чесний тост."""
+        mi = res["pending"]
+        why = f"пік відеопам'яті {float(mi.get('peak0') or 0):.0%} → {float(mi.get('peak1') or 0):.0%}"
+        head = ("У цій грі немає налаштувань текстур, які AutoFPS може знизити" if mi.get("noop")
+                else "Текстури нижче не зменшили відеопам'ять") + f" ({why})"
+        appid = str(self.appid)
+        if self._quiet() != "off" and self._quiet_res_ok():
+            if getattr(self, "quiet_next", None) is not None or not self._arb_claim("res", f"відеопам'ять: {why}") \
+                    or not self._quiet_set_res(True, f"відеопам'ять ({why})"):
+                return                               # зміна з наступного запуску вже є — наступний крок пізніше
+            self.quiet_next, step = "res", "res"
+            text = head + ". З наступного запуску вихід 1440×900 — перезапусти гру"
+        elif res.get("render_ok"):
+            if getattr(self, "quiet_next", None) is not None or \
+                    not self._arb_claim("gfx", f"відеопам'ять: {why} — масштаб рендеру нижче"):
+                return
+            self.quiet_next, step = "gfx", "render"
+            text = head + ". З наступного запуску масштаб рендеру на крок нижче — перезапусти гру"
+        else:
+            step = "advice"
+            text = head + ". Знизь у грі роздільність рендеру (або увімкни апскейлер FSR) — це зменшує відеопам'ять"
+
+        def fn(e):
+            m = e.get("mem_ineffective")
+            if isinstance(m, dict):
+                m["step"] = step
+            if step == "render":
+                e["mem_render"] = 1
+        self._modify_tune(appid, fn)
+        decky.logger.info(f"відеопам'ять: {head} — наступний крок: {step}")
+        self._notify("AutoFPS: відеопам'ять", text)
 
     # Відеопам'ять 780M — це GTT у системній RAM (VRAM лише 512 МБ), ліміт ~8 ГБ. R&C 19.12 (тричі): за 4 хв
     # GTT 8058 з 8192 МБ → головний потік гри застряг у ядрі (ttm_global_swapout, стан D), gamescope завис,
@@ -2613,11 +2719,43 @@ class Plugin:
         frac = used / total
         self.gtt_frac = frac
         self.gtt_peak = max(getattr(self, "gtt_peak", 0.0), frac)
-        if frac < self.GTT_WARN or not self._gtt_claim():
+        hist = [x for x in (getattr(self, "gtt_hist", None) or []) if now - x[0] <= self.GTT_FC_WIN_S]
+        self.gtt_hist = hist + [(now, frac)]
+        eta = None
+        if frac < self.GTT_WARN:
+            # 0.96: прогноз — за швидкістю росту за ~60 с: уже ≥ 80 % і до 98 % лишилось < 3 хв — та сама позначка й
+            # попередження «збережись», що й при 90 % (один раз за сесію), поки ще є час
+            eta = self._gtt_eta(self.gtt_hist) if frac >= self.GTT_FC_MIN and not getattr(self, "gtt_fc_done", False) \
+                else None
+            if eta is None or eta >= self.GTT_FC_ETA_S:
+                return
+            self.gtt_fc_done = True
+        if not self._gtt_claim():
             return
         appid = self.appid
         # 0.95: не через чергу io — там може стояти повільний steamosctl / xprop, а до зависання секунди
-        self._urgent(lambda: self._gtt_mark(appid, used, total))
+        self._urgent(lambda: self._gtt_mark(appid, used, total, eta=eta))
+
+    GTT_FC_MIN = 0.80         # прогноз заповнення GTT — лише від цієї частки…
+    GTT_FC_FULL = 0.98        # …час до цієї частки…
+    GTT_FC_ETA_S = 180        # …менше за це — попередження наперед
+    GTT_FC_WIN_S = 60
+
+    @classmethod
+    def _gtt_eta(cls, hist):
+        """Секунди до GTT_FC_FULL за нахилом (найменші квадрати) по вікну ~60 с; None — не росте або замало точок."""
+        if len(hist) < 5 or hist[-1][0] - hist[0][0] < 20:
+            return None
+        n = len(hist)
+        mt = sum(t for t, _ in hist) / n
+        mf = sum(f for _, f in hist) / n
+        stt = sum((t - mt) ** 2 for t, _ in hist)
+        if not stt:
+            return None
+        slope = sum((t - mt) * (f - mf) for t, f in hist) / stt
+        if slope <= 0:
+            return None
+        return max(0.0, (cls.GTT_FC_FULL - hist[-1][1]) / slope)
 
     def _gtt_claim(self):
         """Позначка GTT — раз за сесію (цикл подій і потік спостереження можуть дійти одночасно)."""
@@ -2640,7 +2778,7 @@ class Plugin:
         threading.Thread(target=safe, name="afps-urgent", daemon=True).start()
         return None
 
-    def _gtt_mark(self, appid, used=None, total=None, why="", toast=True):
+    def _gtt_mark(self, appid, used=None, total=None, why="", toast=True, eta=None):
         """Гра дійшла до ліміту відеопам'яті (або застрягла в ядрі на ttm): позначка в gtt_hits.json ЗАВЖДИ
         (будь-який рушій, вимкнений автопідбір, немає запису в tune.json — 0.95), з fsync; далі знижка текстур
         з наступного запуску (tune.json, лише рушії з MEM_ENGINES) і тост."""
@@ -2649,7 +2787,7 @@ class Plugin:
             self._gtt_hits_add(appid, t)
         except OSError as e:
             decky.logger.warning(f"gtt_hits.json: {e!r}")
-        drop = {}
+        drop, info = {}, {}
         autotune = bool((getattr(self, "settings", None) or {}).get("autotune", True))
 
         def upd(e):
@@ -2658,27 +2796,39 @@ class Plugin:
                 return
             old = int(e.get("mem_drop", 0))
             e["mem_ok"] = 0
+            info["noop"] = bool(e.get("mem_noop"))
             if old < self.GTT_MAX_DROP:
                 e["mem_drop"] = old + 1
                 drop["n"] = old + 1
         self._modify_tune(appid, upd)
         what = why or (f"GTT {used / 2**30:.2f} з {total / 2**30:.2f} ГБ ({used / total:.0%})" if used and total
                        else "ліміт відеопам'яті")
+        if eta is not None:
+            what += f", за швидкістю росту до межі ~{eta / 60:.0f} хв"
         decky.logger.info(f"відеопам'ять: {what} — mem_drop={drop.get('n', '-')}")
         if not toast:
             return drop
-        if used and total:
+        # 0.96: чесно — «текстури нижче» лише якщо знижка справді щось змінює в грі (mem_noop — ні)
+        if drop.get("n") and not info.get("noop"):
+            nxt = "З наступного запуску текстури нижче"
+        elif info.get("noop"):
+            nxt = ("Налаштувань текстур, які AutoFPS може знизити, у цій грі немає — знизь у грі роздільність рендеру "
+                   "або увімкни апскейлер")
+        else:
+            nxt = "Знизь у грі текстури, тіні або роздільність"
+        if used and total and eta is not None:
+            self._notify("AutoFPS: відеопам'ять заповнюється — збережись",
+                         f"Гра зайняла {used / 2**30:.1f} з {total / 2**30:.1f} ГБ відеопам'яті й займає далі: за ~"
+                         f"{max(1, round(eta / 60))} хв дійде до межі, а тоді гра на цій консолі зависає намертво. "
+                         + nxt)
+        elif used and total:
             self._notify("AutoFPS: відеопам'ять майже вичерпана",
                          f"Гра зайняла {used / 2**30:.1f} з {total / 2**30:.1f} ГБ відеопам'яті. Збережись: коли вона "
-                         "заповнюється, гра на цій консолі зависає намертво. "
-                         + ("З наступного запуску текстури нижче" if drop
-                            else "Знизь у грі текстури, тіні або роздільність"))
+                         "заповнюється, гра на цій консолі зависає намертво. " + nxt)
         else:
             self._notify("AutoFPS: гра застрягла на відеопам'яті",
                          "Гра чекає в ядрі на відеопам'ять (ttm) — так вона зависає намертво. Якщо за хвилину не "
-                         "відвисне, утримуй кнопку живлення. "
-                         + ("З наступного запуску текстури нижче" if drop
-                            else "Знизь у грі текстури, тіні або роздільність"))
+                         "відвисне, утримуй кнопку живлення. " + nxt)
         return drop
 
     # ---------------- 0.95: гра зависла (кадри завмерли) — причина без root і пульс сесії
@@ -2892,7 +3042,7 @@ class Plugin:
                 "fps": round(sorted(rec)[len(rec) // 2], 1) if rec else None,
                 "frozen_s": round(float(getattr(self.reader, "frozen_s", 0.0) or 0.0), 1),
                 "hung": bool(self.hung), "gtt_peak": round(float(self.gtt_peak or 0.0), 3),
-                "profile": prof, "temp": tel.get("temp")}
+                "profile": prof, "temp": tel.get("temp"), **self._gpu_clk_telemetry(now)}
         psi0, hung = getattr(self, "psi0", None), bool(self.hung)
         comm, wpid = self._game_comm(), self.pid
 
@@ -2920,6 +3070,21 @@ class Plugin:
             except OSError as e:
                 decky.logger.warning(f"heartbeat: {e!r}")
         self._watch_submit(job)
+
+    def _gpu_clk_telemetry(self, now):
+        """Частота GPU під навантаженням (≥ 85 %) за останні 10 с і її падіння від максимуму за 60 с (0.96, телеметрія:
+        гіпотеза рецензента — витіснення відеопам'яті перед зависанням знижує частоту; нічого на цьому не вирішуємо).
+        gpu_set — наша фіксована частота (тоді падіння — від нас, а не від драйвера)."""
+        hist = [x for x in (getattr(self, "gpu_clk_hist", None) or []) if now - x[0] <= 60]
+        self.gpu_clk_hist = hist
+        cur = [c for t, c in hist if now - t <= 10]
+        if not cur:
+            return {"gpu_mhz": None, "gpu_drop60": None, "gpu_set": getattr(self, "gpu_cur", None)}
+        med = percentile(cur, 0.5)
+        drop = max(0.0, max(c for _t, c in hist) - med)
+        self.gpu_clk_meds = (getattr(self, "gpu_clk_meds", None) or [])[-719:] + [med]
+        self.gpu_drop_max = max(float(getattr(self, "gpu_drop_max", 0.0) or 0.0), drop)
+        return {"gpu_mhz": round(med), "gpu_drop60": round(drop), "gpu_set": getattr(self, "gpu_cur", None)}
 
     def _mem_toast_due(self, appid):
         """Тост «ривки через пам'ять» — не частіше разу на 7 днів на гру (advice_state.json)."""
@@ -3368,6 +3533,8 @@ class Plugin:
             # (probe) ще не перевіряла тихіші сходинки — пробний спуск від неї (легка гра — до «Тихий»)
             idx = self._tdp_clamp(self._quiet_pair_idx())
             probe = bool((self._qgame().get("quiet_pair") or {}).get("probe"))
+            if not probe and want == "auto" and self._tdp_probe_start(idx):
+                return                       # 0.96: пара перевірена, але давно — пробний спуск на сходинку
             down = probe and want == "auto" and self._tdp_down(idx) is not None
             self.tdp_state = "descending" if down else "settled"
             self._tdp_set(idx, "(тихий режим: пара для цієї гри" +
@@ -3379,11 +3546,30 @@ class Plugin:
         if idx is not None:
             self.tdp_state = "settled"
             lim = self._tdp_clamp(idx)       # збережене з турбо / вище стелі — не обходить тихий режим
+            if lim == idx and self._tdp_probe_start(lim):
+                return
             self._tdp_set(lim, "(збережене для цієї гри)" if lim == idx else
                           f"(збережене {self.pw.label(idx)} — обмежено тихим режимом)")
         else:
             self.tdp_state = "descending"
             self._tdp_set(top, "(старт підбору)")
+
+    def _tdp_probe_start(self, idx):
+        """0.96: збережене живлення лише росло (спуску назад не було). Раз на PROBE_EVERY довгих сесій, що тримали ціль
+        із запасом, — пробний спуск на ОДНУ сходинку: не втримає — назад (і наступна проба рідше)."""
+        name = f"tdp:{self.tdp_key}"
+        d1 = self._tdp_down(idx)
+        if d1 is None or getattr(self, "hot", False) or not self._probe_due(name):
+            return False
+        d2 = self._tdp_down(d1)
+        self.tdp_state = "descending"
+        self.tdp_floor = d2 if d2 is not None else -1      # не нижче за одну сходинку
+        self.tdp_probe = name
+        self.sess_probe = True               # одна проба за сесію (живлення або частота GPU) — ефект відноситься до неї
+        self._probe_reset(name)
+        decky.logger.info(f"живлення: {self.PROBE_EVERY}+ довгих сесій із запасом — пробний спуск з {self.pw.label(idx)}")
+        self._tdp_set(idx, "(збережене — пробую на сходинку тихіше)")
+        return True
 
     def _tdp_save(self):
         if not self.appid or self.tdp_cur is None:
@@ -3469,6 +3655,15 @@ class Plugin:
             pass
         self._tdp_set(nxt, "(тихий режим: лише в цій сесії, графіка нижче з наступного запуску)" if temp
                       else "(не тримало FPS)")
+        self.tdp_rescued = True
+        if getattr(self, "tdp_probe", None) and self.tdp_state == "descending":
+            decky.logger.info(f"живлення: пробний спуск не вдався — назад на {self._tdp_label()}")
+            self._probe_result(self.tdp_probe, False)
+            self.tdp_probe = None
+            self.tdp_state = "settled"
+            self._tdp_save()
+            self.tdp_samples = []
+            return True
         if temp:
             self.quiet_temp = True
             if self.tdp_state == "descending":
@@ -3679,6 +3874,13 @@ class Plugin:
             if nxt is None or nxt <= self.tdp_floor:
                 self.tdp_state = "settled"
                 self._tdp_save()
+                if getattr(self, "tdp_probe", None):
+                    self._probe_result(self.tdp_probe, True)
+                    self.tdp_probe = None
+                    self._notify(f"AutoFPS: {self._tdp_label()}",
+                                 f"Пробний спуск вдався: гра тримає {self._fps_goal_text()} і на тихішому живленні. "
+                                 "Запам'ятав для цієї гри")
+                    return
                 self._notify(f"AutoFPS: {self._tdp_label()}",
                              f"Гра тримає {self._fps_goal_text()} навіть на найтихішому живленні")
                 return
@@ -3868,6 +4070,33 @@ class Plugin:
         g.setdefault("gpu", {})[self.gpu_key] = self.gpu_cur or "auto"
         _save_json(GAMES_FILE, self.games)
 
+    def _gpu_fail_retest(self, g, saved):
+        """0.96: «лише авто» для частоти GPU (gpu_fail ≥ 2, gpu_starved або збережене «auto») — не назавжди: через
+        GPU_RETEST_SESS сесій або GPU_RETEST_DAYS днів (після кожного нового підтвердження — рідше, до ×3) позначки
+        знімаються, і частоту підбираємо знову. Стара позначка без часу — «датована зараз». True — знято."""
+        flagged = bool(g.get("gpu_starved")) or int(g.get("gpu_fail") or 0) >= 2 or saved == "auto"
+        if not flagged or not getattr(self, "appid", None):
+            return False
+        gg = self.games.setdefault(str(self.appid), {})
+        fresh = not isinstance((gg.get("marks") or {}).get("gpu_fail"), dict)
+        m = C.mark_get(gg, "gpu_fail", sess=self._sess_n())
+        if fresh:
+            _save_json(GAMES_FILE, self.games)
+            return False
+        if not C.mark_due(m, self._sess_n(), time.time(), self.GPU_RETEST_SESS, self.GPU_RETEST_DAYS):
+            return False
+        gg.pop("gpu_starved", None)
+        gg.pop("gpu_fail", None)
+        gd = gg.get("gpu")
+        if isinstance(gd, dict):
+            for k in [k for k, v in gd.items() if v == "auto"]:
+                gd.pop(k, None)
+        m["retest_t"] = int(time.time())
+        _save_json(GAMES_FILE, self.games)
+        decky.logger.info(f"частота GPU: «лише авто» з {time.strftime('%d.%m', time.localtime(m.get('t') or 0))} — "
+                          "перевіряю фіксовану частоту знову")
+        return True
+
     def _gpu_threshold(self):
         ref = self.gpu_ref[0] if self.gpu_ref else None
         if self._vrr():
@@ -3888,10 +4117,12 @@ class Plugin:
         _lo, hi = self._gpu_range()
         if self.gpu_cur >= hi:
             self._gpu_set(None, f"({why} навіть на {hi} МГц)")
+            C.mark_hit(self.games.setdefault(str(self.appid), {}), "gpu_fail", sess=self._sess_n())
         else:
             self._gpu_set(min(hi, self.gpu_cur + self.GPU_STEP), f"({why})")
         self._gpu_save()
         self.tdp_samples = []
+        self.tdp_rescued = True              # 0.96: сесія не «із запасом»
         return True
 
     def _gpu_tick(self, now):
@@ -3909,10 +4140,22 @@ class Plugin:
             saved = g.get("gpu", {}).get(key)
             if saved and saved != "auto" and not lo <= int(saved) <= hi:
                 saved = None                # старе збереження поза безпечним діапазоном
-            if not saved and (g.get("gpu_fail", 0) >= 2 or g.get("gpu_starved")):
+            if self._gpu_fail_retest(g, saved):
+                saved = None                # 0.96: «лише авто» давно — перевіряємо частоту заново
+            elif not saved and (g.get("gpu_fail", 0) >= 2 or g.get("gpu_starved")):
                 # у цій грі фіксована частота вже не тримала (або душила CPU) — не мучимо гру
-                # новими спробами на кожній іншій сходинці графіки/живлення
+                # новими спробами на кожній іншій сходинці графіки/живлення (0.96: до повторної перевірки)
                 saved = "auto"
+            if saved and saved != "auto" and int(saved) - self.GPU_STEP >= lo and not self._vrr() \
+                    and not getattr(self, "sess_probe", False) and self._probe_due(f"gpu:{key}"):
+                # 0.96: збережена частота лише росла — пробний спуск на крок (не втримає — назад на збережену)
+                self._probe_reset(f"gpu:{key}")
+                self.gpu_state, self.gpu_ref, self.gpu_ref_clk = "descending", None, None
+                self.gpu_ok = self.gpu_probe_from = int(saved)
+                self.sess_probe = True
+                decky.logger.info(f"частота GPU: {self.PROBE_EVERY}+ довгих сесій із запасом — пробний спуск з {saved} МГц")
+                self._gpu_set(int(saved), "(збережене — пробую на крок нижче)")
+                return
             if saved:
                 self.gpu_state = "settled"
                 self._gpu_set(None if saved == "auto" else int(saved), "(збережене для цієї гри)")
@@ -3934,7 +4177,9 @@ class Plugin:
             # фіксована частота GPU «задушила» процесор (FPS падає, GPU простоює) — назад на авто.
             # 0.90: лише в чистій грі (після _perf_window) — меню, заставка чи пробудження після сну
             # більше не вимикають ручну частоту для гри назавжди
-            self.games.setdefault(str(self.appid), {})["gpu_starved"] = True
+            gg = self.games.setdefault(str(self.appid), {})
+            gg["gpu_starved"] = True
+            C.mark_hit(gg, "gpu_fail", sess=self._sess_n())   # 0.96: з терміном — перевірка знову через N сесій
             self._gpu_set(None, f"(CPU {cpu:.0f} МГц — процесор задушено)")
             self.gpu_state = "settled"
             self._gpu_save()
@@ -3983,6 +4228,20 @@ class Plugin:
                 # одне погане вікно — може бути важча сцена; перевіряємо ще раз на тій самій частоті
                 self.gpu_bad += 1
                 return
+            pf = getattr(self, "gpu_probe_from", None)
+            if holds and pf is not None and self.gpu_cur is not None and self.gpu_cur < pf:
+                self.gpu_bad, self.gpu_ok, self.gpu_state, self.gpu_probe_from = 0, self.gpu_cur, "settled", None
+                self._gpu_save()
+                self._probe_result(f"gpu:{self.gpu_key}", True)
+                decky.logger.info(f"частота GPU: пробний спуск вдався — {self.gpu_cur} МГц ({detail})")
+                return
+            if not holds and pf is not None and self.gpu_bad >= 1:
+                self.gpu_state, self.gpu_probe_from = "settled", None
+                self.gpu_ok = pf
+                self._gpu_set(pf, f"(пробний спуск не втримав: {detail})")
+                self._gpu_save()
+                self._probe_result(f"gpu:{self.gpu_key}", False)
+                return
             if holds:
                 self.gpu_bad = 0
                 self.gpu_ok = self.gpu_cur
@@ -3997,6 +4256,7 @@ class Plugin:
                 return
             self.gpu_state = "settled"
             if self.gpu_ok:
+                C.mark_clear(self.games.setdefault(str(self.appid), {}), "gpu_fail")   # фіксована частота тримає
                 self._gpu_set(self.gpu_ok, f"(на {self.gpu_cur} не тримало: {detail})")
                 ref = f" (на авто тримав ~{self.gpu_ref_clk:.0f})" if self.gpu_ref_clk else ""
                 msg = (f"Найнижча частота GPU, з якою кадри рівні: {self.gpu_ok} МГц{ref}. "
@@ -4007,6 +4267,7 @@ class Plugin:
                 gg["gpu_fail"] = gg.get("gpu_fail", 0) + 1
                 if starved:
                     gg["gpu_starved"] = True
+                C.mark_hit(gg, "gpu_fail", sess=self._sess_n())     # 0.96: «лише авто» з терміном
                 msg = ("Процесор задихався при фіксованій частоті — лишаю авто" if starved
                        else "Гра потребує повної частоти — лишаю авто")
             self._gpu_save()
@@ -4637,18 +4898,153 @@ class Plugin:
         # без номера (до 0.95 вона не знімалась ніколи) — не підтвердження
         seq = int(g.get("drop_seq") or 0)
         pend = g.get("drop_pending") or {}
-        save = bool(pend) and pend.get("seq") is not None and pend.get("session") != sess \
-            and int(pend["seq"]) == seq and new <= int(pend.get("base", new))
-        if save:
-            g.pop("drop_pending", None)
-            decky.logger.info(f"рівень {new} FPS: зниження вдруге поспіль — запам'ятав для гри")
+        hold = self._arb_hold_reason()
+        save = False
+        if hold:
+            # 0.96 (арбітр): графіку ще підбирають / щойно змінено / зміна з наступного запуску вже є — ліміт
+            # нижче лише на цю сесію, позначку зниження не ставимо (ланцюжок «двічі поспіль» переривається)
+            self._arb_note(f"ліміт {new} FPS лише на цю сесію — {hold}")
+        elif bool(pend) and pend.get("seq") is not None and pend.get("session") != sess \
+                and int(pend["seq"]) == seq and new <= int(pend.get("base", new)):
+            alt = self._arb_drop_confirmed(p10, why, pend.get("p10"))
+            if alt == "keep":
+                pass                                  # зміну відкладено — позначка лишається до наступної сесії
+            elif alt:
+                g.pop("drop_pending", None)
+            elif self._arb_claim("limit", f"зниження до {new} FPS вдруге поспіль"):
+                g.pop("drop_pending", None)
+                save = True
+                decky.logger.info(f"рівень {new} FPS: зниження вдруге поспіль — запам'ятав для гри")
         else:
-            g["drop_pending"] = {"base": new, "session": sess, "seq": seq + 1, "t": int(time.time())}
+            g["drop_pending"] = {"base": new, "session": sess, "seq": seq + 1, "t": int(time.time()),
+                                 "p10": round(p10, 1)}
+            self._arb_note(f"ліміт {new} FPS на цю сесію; запам'ятаю, якщо повториться в наступній")
         self.games[key] = g
         if not save:
             _save_json(GAMES_FILE, self.games)
         self.session_drops += 1
         self._lock(new, self.mult if self.sfg >= 2 else 1, now, "Знизив рівень", why, save=save)
+
+    # ---------------- 0.96: арбітр одного просідання
+    # Одна важка хвилина могла водночас дати нижчий ліміт FPS, 1440×900 / quiet_fail, нижчу сходинку графіки й дію
+    # _quiet_tune_tick — наступний запуск отримував подвійне зниження. Порядок: спершу живлення (як і було), далі
+    # нижчий ліміт лише на цю сесію, і щонайбільше ОДНА зміна «з наступного запуску» — графіка, 1440×900 або ліміт.
+    ARB_LABEL = {"gfx": "графіка нижче", "res": "вихід 1440×900", "limit": "нижчий ліміт FPS"}
+
+    def _arb_note(self, text):
+        """Рядок у журнал рішень сесії (у кінці — одним рядком у журнал плагіна й у sessions.jsonl → decision)."""
+        log = getattr(self, "arb_log", None)
+        if log is None:
+            log = self.arb_log = []
+        if not log or log[-1] != text:
+            log.append(text)
+            del log[:-12]
+        decky.logger.info(f"арбітр: {text}")
+
+    def _arb_claim(self, kind, why):
+        """Зайняти єдину зміну «з наступного запуску» цієї сесії. False — уже зайнята іншою."""
+        cur = getattr(self, "arb", None)
+        if cur and cur.get("kind") != kind:
+            self._arb_note(f"{self.ARB_LABEL.get(kind, kind)} — ні: з наступного запуску вже "
+                           f"{self.ARB_LABEL.get(cur['kind'], cur['kind'])} ({cur.get('why', '')})")
+            return False
+        if not cur:
+            self.arb = {"kind": kind, "why": why}
+            self._arb_note(f"з наступного запуску — {self.ARB_LABEL.get(kind, kind)}: {why}")
+        return True
+
+    def _arb_release(self, kind):
+        cur = getattr(self, "arb", None)
+        if cur and cur.get("kind") == kind:
+            self.arb = None
+
+    def _gfx_unverified(self):
+        """Графіку цього запуску ще підбирають або щойно змінено — наступна сесія її ще не перевірила."""
+        return bool(getattr(self, "tuning", False) or getattr(self, "tune_changed", False))
+
+    def _arb_hold_reason(self):
+        """Чому нижчий ліміт — лише на цю сесію (None — можна вести позначку «двічі поспіль»)."""
+        if getattr(self, "tuning", False):
+            return "графіку ще підбирають"
+        if getattr(self, "tune_changed", False):
+            return "графіку щойно змінено, спершу її перевірить наступна сесія"
+        cur = getattr(self, "arb", None)
+        if cur and cur.get("kind") != "limit":
+            return f"з наступного запуску вже {self.ARB_LABEL.get(cur['kind'], cur['kind'])}"
+        return None
+
+    def _arb_drop_confirmed(self, p10, why, prev=None):
+        """Зниження вдруге поспіль: що змінити з наступного запуску замість (або замість ні) ліміту.
+        max_quiet — ціль фіксована: 1440×900 / графіка нижче; інші режими — графіка, якщо її ще є куди знижувати,
+        інакше ліміт. Повертає True — вибрано іншу зміну, "keep" — відкладено, False — ліміт."""
+        q = self._quiet()
+        if q == "max_quiet" and self._quiet_can_lower():
+            self._quiet_mark("fps", f"двічі поспіль не тримала {self.base} FPS")
+            if getattr(self, "quiet_next", None) is not None:
+                return True
+            self._arb_note("тихий режим: 1440×900 / графіку нижче поки не можна (замало чистої гри) — ліміт не "
+                           "зберігаю, перевірю в наступній сесії")
+            return "keep"
+        if q != "max_quiet" and getattr(self, "quiet_gfx_can", False) and self.settings.get("autotune") \
+                and not self.device.get("tv"):
+            if getattr(self, "quiet_next", None) is not None or \
+                    not self._arb_claim("gfx", f"двічі поспіль не тримала {self.base} FPS — графіка, а не ліміт"):
+                return "keep"
+            self.quiet_next = "gfx"                  # одна зміна за запуск і для тихого режиму
+            self._gfx_reopen(p10, why, prev)
+            return True
+        return False
+
+    def _gfx_reopen(self, p10, why, prev=None):
+        """Підібрану графіку відкрити знову з поточної сходинки: просідання обох сесій (prev — хвилина минулої, з
+        drop_pending) — заміри цієї сходинки (history + last), як у підборі; старі заміри цієї й кращих сходинок
+        застаріли (гра стала важчою), тож геть — інакше середнє з ними знову дало б «тягне»."""
+        appid, cond, target = str(self.appid), self._tune_cond(), C.quality_target(self.settings, self.device,
+                                                                                    self._qgame())
+
+        def fn(e):
+            if e.get("applied_level") is None:
+                return
+            lvl = int(e["applied_level"])
+            now = int(time.time())
+            hist = [h for h in e.get("history") or [] if isinstance(h, dict) and int(h.get("level", -1)) > lvl]
+            hist.append({"level": lvl, "p10": round(float(prev if prev else p10), 1), "c": cond, "capped": False})
+            e["history"] = hist
+            e.pop("converged", None)
+            e.pop("unreachable", None)
+            e["ok"] = [x for x in e.get("ok") or [] if int(x) > lvl]
+            e["last"] = {"level": lvl, "p10": round(p10, 1), "target": target, "t": now, "c": cond, "capped": False}
+            e["reopen"] = {"t": now, "why": "drop", "p10": round(p10, 1)}
+        self._run_io(lambda: self._modify_tune(appid, fn))
+        decky.logger.info(f"графіка: {why} — підбір відкрито знову, сходинку нижче з наступного запуску")
+        self._notify("AutoFPS: графіка нижче з наступного запуску",
+                     f"Гра двічі поспіль не тримала {self.base} FPS — з наступного запуску графіка на сходинку нижча "
+                     "замість нижчого ліміту FPS. Перезапусти гру")
+
+    def _arb_save_probe(self, base):
+        """Замір без ліміту в сесії підбору графіки дав нижчий рівень, ніж збережений: лише на цю сесію (графіку ще
+        підбирають — інакше наступний запуск отримав би і нижчу графіку, і нижчий ліміт)."""
+        if not self._gfx_unverified():
+            return True
+        sv = self._saved_level()
+        try:
+            sb = int(sv.get("base")) if sv.get("device") == self.device["id"] and sv.get("base") else None
+        except (TypeError, ValueError):
+            sb = None
+        if sb is not None and base < sb:
+            self._arb_note(f"ліміт {base} FPS лише на цю сесію (збережено {sb}) — графіку ще підбирають")
+            return False
+        return True
+
+    def _arb_session_end(self):
+        """Кінець гри: рішення арбітра — одним рядком у журнал плагіна (у sessions.jsonl — поле decision)."""
+        log = getattr(self, "arb_log", None) or []
+        if log and getattr(self, "appid", None):
+            decky.logger.info(f"арбітр сесії {self.appid}: " + "; ".join(log))
+
+    def _arb_text(self):
+        log = getattr(self, "arb_log", None) or []
+        return "; ".join(log)[:600] if log else None
 
     DROP_CLEAN_S = 600      # чиста сесія: ≥ 10 хв гри на рівні без зниження — позначку зниження знімаємо
     UP_SESS_MIN_S = 300     # сесія з ≥ 5 хв гри рахується для проби вгору «раз на UP_EVERY_SESS сесій»
@@ -4675,6 +5071,231 @@ class Plugin:
             changed = True
         if changed:
             _save_json(GAMES_FILE, self.games)
+
+    # ---------------- 0.96: позначки з терміном — повторні перевірки (autofps_common.mark_*)
+    PROBE_LONG_S = 600      # довга сесія: ≥ 10 хв гри на рівні
+    PROBE_EVERY = 5         # пробний спуск збереженого живлення / частоти GPU — раз на стільки довгих сесій із запасом
+    PROBE_GPU_MAX = 90      # «із запасом»: медіана навантаження GPU сесії нижче (і ціль трималась)
+    GPU_RETEST_SESS = 10    # «лише авто» для частоти GPU (gpu_fail / gpu_starved) — перевірка знову через 10 сесій…
+    GPU_RETEST_DAYS = 14    # …або 14 днів
+    DRIFT_LO = 0.92         # зсув після підбору: хвилинне середнє нижче цілі × це дві сесії поспіль — підбір знову
+    DRIFT_HI = 1.25         # …вище цілі × це дві сесії поспіль — проба сходинки вище
+    DRIFT_MIN_MIN = 5       # щонайменше стільки хвилин чистої гри в сесії
+    SAFE_PROBE_DAYS = 7     # безпечний режим (гра тричі закривалась на старті) — проба звичайного через 7 днів
+    SAFE_PROBE_EVERY_S = 3600
+
+    def _sess_n(self):
+        g = (getattr(self, "games", None) or {}).get(str(getattr(self, "appid", "") or "")) or {}
+        return int(g.get("sess_n") or 0)
+
+    def _sess_held(self):
+        """Сесія тримала ціль із запасом: без зниження рівня, без підйому живлення, без зависання; середнє ≥ 97 %
+        рівня і GPU не впритул (медіана < PROBE_GPU_MAX)."""
+        if int(getattr(self, "session_drops", 0) or 0) or getattr(self, "tdp_rescued", False) \
+                or getattr(self, "hang_seen", False) or not getattr(self, "base", 0):
+            return False
+        avgs = [w[0] for w in getattr(self, "sess_win", None) or []]
+        if not avgs or (not self._vrr() and sum(avgs) / len(avgs) < self.base * 0.97):
+            return False
+        gpus = getattr(self, "sess_gpu", None) or []
+        return not gpus or percentile(gpus, 0.5) < self.PROBE_GPU_MAX
+
+    def _probe_marks(self):
+        """Позначки збережених «живлення / частота GPU», що діяли в цій сесії (для лічильника сесій із запасом)."""
+        out = []
+        if self.tdp_state == "settled" and self.tdp_key and self.tdp_cur is not None \
+                and not getattr(self, "quiet_temp", False) and not getattr(self, "thermal_owned", False):
+            out.append(f"tdp:{self.tdp_key}")
+        if self.gpu_state == "settled" and self.gpu_cur is not None and self.gpu_key:
+            out.append(f"gpu:{self.gpu_key}")
+        return out
+
+    def _probe_due(self, name):
+        """Час пробного спуску: PROBE_EVERY довгих сесій із запасом (після невдалих проб — рідше, до ×3)
+        і остання сесія теж тримала із запасом."""
+        g = (getattr(self, "games", None) or {}).get(str(self.appid)) or {}
+        m = C.mark_get(g, name, create=False)
+        if not m:
+            return False
+        k = max(1, min(C.MARK_MAX_MULT, int(m.get("n") or 1)))
+        return bool(m.get("last_ok")) and int(m.get("ok") or 0) >= self.PROBE_EVERY * k
+
+    def _probe_reset(self, name):
+        g = self.games.setdefault(str(self.appid), {})
+        m = C.mark_get(g, name, sess=self._sess_n())
+        m.update(ok=0, last_ok=False, probe_t=int(time.time()))
+        _save_json(GAMES_FILE, self.games)
+
+    def _probe_result(self, name, ok):
+        """Пробний спуск: вдався — позначка з нуля (n=1); ні — n+1 (наступна проба рідше)."""
+        if not name or not getattr(self, "appid", None):
+            return
+        g = self.games.setdefault(str(self.appid), {})
+        m = C.mark_get(g, name, sess=self._sess_n())
+        m["n"] = 1 if ok else min(C.MARK_MAX_MULT, int(m.get("n") or 1) + 1)
+        m["t"] = int(time.time())
+        _save_json(GAMES_FILE, self.games)
+
+    def _learn_session_end(self):
+        """Кінець гри (0.96): лічильник сесій гри (терміни позначок), «тримала із запасом» для збережених живлення й
+        частоти GPU, зсув після підбору графіки."""
+        if not getattr(self, "appid", None) or not getattr(self, "device", None):
+            return
+        played = 10 * len(getattr(self, "sess_win", None) or [])
+        g = self.games.setdefault(str(self.appid), {})
+        changed = False
+        if played >= self.UP_SESS_MIN_S:
+            g["sess_n"] = int(g.get("sess_n") or 0) + 1
+            changed = True
+        if played >= self.PROBE_LONG_S:
+            held = self._sess_held()
+            for name in self._probe_marks():
+                m = C.mark_get(g, name, sess=int(g.get("sess_n") or 0))
+                m["ok"] = int(m.get("ok") or 0) + 1 if held else 0
+                m["last_ok"] = held
+                changed = True
+        if changed:
+            _save_json(GAMES_FILE, self.games)
+        self._drift_session_end()
+
+    def _sess_minute_value(self):
+        """Хвилинне середнє сесії: медіана середніх по хвилинах (6 вікон по 10 с чистої гри); None — замало гри."""
+        est = list(getattr(self, "sess_est", None) or [])
+        mins = [sum(est[i:i + 6]) / 6 for i in range(0, len(est) - 5, 6)]
+        if len(mins) < self.DRIFT_MIN_MIN:
+            return None
+        return percentile(mins, 0.5)
+
+    def _drift_session_end(self):
+        """Зсув після підбору (0.96): графіку підібрано (converged), а гра дві сесії поспіль тримає хвилинне середнє
+        < 0.92 × цілі — підбір відкривається знову з поточної сходинки; ≥ 1.25 × цілі — проба сходинки вище (не вище
+        за налаштування гравця). Лише чиста гра: без завмерлих кадрів, не під час підбору, не на телевізорі."""
+        if getattr(self, "tuning", False) or getattr(self, "hang_seen", False) or self.device.get("tv") \
+                or not self.settings.get("autotune") or not getattr(self, "appid", None):
+            return
+        val = self._sess_minute_value()
+        if val is None:
+            return
+        appid, cond = str(self.appid), self._tune_cond()
+        target = C.quality_target(self.settings, self.device, self._qgame())
+        res = {}
+
+        def fn(e):
+            if not e.get("converged") or e.get("ineffective") or e.get("disabled") or e.get("user_override") \
+                    or e.get("applied_level") is None:
+                e.pop("drift", None)
+                return
+            lvl, steps = int(e["applied_level"]), int(e.get("steps") or 0)
+            floor = max(int(e.get("user_level") or 0), int(e.get("eco_min") or 0))
+            now = int(time.time())
+            d = e.get("drift") if isinstance(e.get("drift"), dict) else {}
+            # проба вгору після невдалої — не частіше ніж раз на 10 запусків / 14 днів (з кожною новою — рідше):
+            # інакше «запас → проба → не тягне → назад → запас» крутилось би кожні три сесії
+            dm = e.get("drift_marks") if isinstance(e.get("drift_marks"), dict) else {}
+            mk = C.mark_get(dm, "hi", create=False)
+            hi_ok = mk is None or C.mark_due(mk, int(e.get("runs") or 0), now, 10, 14)
+            if val < target * self.DRIFT_LO and lvl < steps - 1 and e.get("unreachable") != target:
+                pts = (list(d.get("pts") or []) if d.get("lo") else [])[-1:] + [round(val, 1)]
+                d = {"lo": int(d.get("lo") or 0) + 1, "pts": pts, "t": now}
+            elif val >= target * self.DRIFT_HI and lvl > floor and hi_ok:
+                pts = (list(d.get("pts") or []) if d.get("hi") else [])[-1:] + [round(val, 1)]
+                d = {"hi": int(d.get("hi") or 0) + 1, "pts": pts, "t": now}
+            else:
+                e.pop("drift", None)
+                return
+            if int(d.get("lo") or 0) >= 2:
+                # заміри на цій і кращих сходинках застаріли (гра стала важчою: інший рівень / оновлення)
+                hist = [h for h in e.get("history") or [] if isinstance(h, dict) and int(h.get("level", -1)) > lvl]
+                hist.append({"level": lvl, "p10": d["pts"][0], "c": cond, "capped": False})
+                e["history"] = hist
+                e["last"] = {"level": lvl, "p10": d["pts"][-1], "target": target, "t": now, "c": cond,
+                             "capped": False}
+                e["ok"] = [x for x in e.get("ok") or [] if int(x) > lvl]
+                for k in ("converged", "drift", "unreachable"):
+                    e.pop(k, None)
+                e["drift_reopen"] = {"t": now, "kind": "lo", "pts": d["pts"]}
+                res["kind"], res["pts"], res["lvl"], res["steps"] = "lo", d["pts"], lvl, steps
+            elif int(d.get("hi") or 0) >= 2:
+                up = lvl - 1
+                hist = [h for h in e.get("history") or [] if isinstance(h, dict) and int(h.get("level", -1)) >= lvl]
+                hist.append({"level": lvl, "p10": d["pts"][-1], "c": cond, "capped": True})
+                e["history"] = hist
+                for k in ("failed", "rough"):
+                    if k in e:
+                        e[k] = [x for x in e[k] if int(x) != up]
+                if isinstance(e.get("failed_sus"), dict):
+                    e["failed_sus"].pop(str(up), None)
+                for k in ("converged", "drift", "last"):
+                    e.pop(k, None)
+                e["level"] = up
+                e["drift_reopen"] = {"t": now, "kind": "hi", "from": lvl}
+                C.mark_hit(dm, "hi", now, int(e.get("runs") or 0))
+                e["drift_marks"] = dm
+                res["kind"], res["pts"], res["lvl"], res["steps"] = "hi", d["pts"], lvl, steps
+            else:
+                e["drift"] = d
+                res["kind"], res["pts"] = "wait", d["pts"]
+
+        def job():
+            self._modify_tune(appid, fn)
+            self._on_loop(lambda: self._drift_done(appid, target, res))
+        self._run_io(job)
+
+    def _drift_done(self, appid, target, res):
+        kind = res.get("kind")
+        if not kind:
+            return
+        pts = ", ".join(f"{p:.0f}" for p in res.get("pts") or [])
+        if kind == "wait":
+            decky.logger.info(f"графіка {appid}: хвилинне середнє {pts} FPS при цілі {target} — ще одна така сесія, "
+                              "і підбір відкриється знову")
+            return
+        steps = res.get("steps") or 0
+        if kind == "lo":
+            decky.logger.info(f"графіка {appid}: дві сесії поспіль {pts} FPS при цілі {target} — підбір знову "
+                              f"з поточної сходинки {res['lvl'] + 1}/{steps}")
+            self._notify("AutoFPS: графіку підберу знову",
+                         f"Дві сесії поспіль ≈{pts} FPS при цілі {target} — гра стала важчою. З наступного запуску "
+                         "графіку підберу знову (з поточної сходинки), а не знижуватиму ліміт FPS")
+        else:
+            decky.logger.info(f"графіка {appid}: дві сесії поспіль {pts} FPS при цілі {target} — проба сходинки "
+                              f"{res['lvl']}/{steps}")
+            self._notify("AutoFPS: є запас FPS",
+                         f"Дві сесії поспіль ≈{pts} FPS при цілі {target}. З наступного запуску спробую графіку на "
+                         "сходинку вищу (не вище твоїх налаштувань) — якщо не потягне, поверну")
+
+    def _safe_probe_tick(self, now):
+        """Безпечний режим (обгортка: гра тричі закривалась на старті → mode_<appid> = safe) знімався лише вручну. Через
+        SAFE_PROBE_DAYS — проба звичайного режиму (файл safeprobe_<appid>: одне швидке закриття — і назад у безпечний).
+        Між іграми, раз на годину, файли — у потоці io."""
+        if now - float(getattr(self, "safe_probe_t", 0.0) or 0.0) < self.SAFE_PROBE_EVERY_S:
+            return
+        self.safe_probe_t = now
+
+        def job():
+            done = []
+            for fn in glob.glob(os.path.join(CFG_DIR, "mode_*")):
+                appid = os.path.basename(fn).split("_", 1)[1]
+                try:
+                    if _read(fn).strip() != "safe" or now - os.path.getmtime(fn) < self.SAFE_PROBE_DAYS * 86400:
+                        continue
+                    with open(os.path.join(CFG_DIR, f"safeprobe_{appid}"), "w") as f:
+                        f.write(str(int(now)))
+                    with open(fn, "w") as f:
+                        f.write("full\n")
+                    done.append(appid)
+                except (OSError, AttributeError):
+                    continue
+            if done:
+                self._on_loop(lambda: self._safe_probe_done(done))
+        self._run_io(job)
+
+    def _safe_probe_done(self, apps):
+        for appid in apps:
+            decky.logger.info(f"безпечний режим {appid}: {self.SAFE_PROBE_DAYS}+ днів — наступний запуск звичайний (проба)")
+            self._notify("AutoFPS: пробую звичайний режим",
+                         f"{self._game_name(appid)}: безпечний режим стоїть понад {self.SAFE_PROBE_DAYS} днів. Наступний "
+                         "запуск — звичайний; якщо гра знову закриється на старті, безпечний режим повернеться сам")
 
     def _up_next(self):
         """Наступний рівень FPS гри вище поточного, на який можна пробувати (None — нікуди).
@@ -4743,7 +5364,7 @@ class Plugin:
                              f"Гра тримає {base} FPS, з генерацією ×{mult} буде {base * mult} FPS. "
                              "Перезапусти гру, щоб увімкнути")
         else:
-            self._lock(base, 1, now, why, detail)
+            self._lock(base, 1, now, why, detail, save=self._arb_save_probe(base))
 
     # ---------------- main loop
 
@@ -5021,7 +5642,10 @@ class Plugin:
                                            ("звіт падіння", self._report_crash, ()),
                                            ("замір графіки", save_short, ()),
                                            ("рівень FPS", self._level_session_end, ()),
+                                           ("навчання", self._learn_session_end, ()),
                                            ("пам'ять", self._memory_check, ()),
+                                           ("дія знижки текстур", self._mem_effect_end, ()),
+                                           ("арбітр", self._arb_session_end, ()),
                                            ("падіння", self._crash_check, ()),
                                            ("уроки", self._lessons_end, ()),
                                            ("радник", self._advisor_end, ()),
@@ -5036,6 +5660,7 @@ class Plugin:
                     self._reset_game_state()
                     self.reader.reset()
             T("живлення", self._power_tick, now)
+            T("безпечний режим", self._safe_probe_tick, now)
             return
         T("живлення", self._power_tick, now)
         try:
@@ -5119,6 +5744,8 @@ class Plugin:
             self.tuning = self._tuning_active(te)
             self.game_bound = (te or {}).get("bound")       # тихий режим: турбо лише для упору в процесор
             self.tune_level = (te or {}).get("applied_level")
+            self.tune_changed = bool(te and te.get("changed") and te.get("applied_level") is not None
+                                     and te.get("applied_values") != te.get("original"))
             self.quiet_gfx_can = bool(te and self.settings.get("autotune") and te.get("steps")
                                       and te.get("applied_level") is not None and not self.device.get("tv")
                                       and not te.get("ineffective") and not te.get("disabled")
@@ -5224,6 +5851,10 @@ class Plugin:
                 self.tm_raw.append((now, fps, gpu))
         for clk, cpu, load in self.reader.hw:
             self.gpu_hw.append((now, clk, cpu, load))
+            if clk and load is not None and load >= 85:
+                self.gpu_clk_hist.append((now, clk))     # 0.96: телеметрія частоти GPU під навантаженням
+        if len(self.gpu_clk_hist) > 600:                 # без пульсу сесії (до _main) — не росте безмежно
+            self.gpu_clk_hist = [x for x in self.gpu_clk_hist if now - x[0] <= 60]
         self.reader.hw = []
         if not idle_tail:
             self.sm_frames = getattr(self, "sm_frames", []) + [(now, *f) for f in getattr(self.reader, "frames", [])]
@@ -5409,6 +6040,13 @@ class Plugin:
             self.samples = [s for s in self.samples if now - s[0] <= 1]
             return
         self._sess_record(ws)
+        # 0.96: оцінка FPS вікна, як у замірі графіки (впритул у ліміт — за навантаженням GPU) — для «зсуву після
+        # підбору» (_drift_session_end) і «тримала ціль із запасом» (пробний спуск живлення / частоти GPU)
+        cap = self._tm_cap()
+        est = avg * min(1.4, 97.0 / max(gpu_avg, 60.0)) if cap and avg >= cap * 0.95 and gpu_avg is not None else avg
+        self.sess_est = (getattr(self, "sess_est", []) + [round(est, 1)])[-720:]
+        if gpu_avg is not None:
+            self.sess_gpu = (getattr(self, "sess_gpu", []) + [round(gpu_avg, 1)])[-720:]
 
         # Рішення — за СЕРЕДНІМ FPS за останню хвилину (6 вікон по 10 с), а не за найгіршою
         # секундою: у грі чергуються легкі й важкі сцени, коротка важка сцена — не привід
@@ -5430,6 +6068,9 @@ class Plugin:
         if self.bad_windows >= 1:
             if self.sfg < 2:
                 self._record_tune(minute, lower_only=True)
+                if getattr(self, "tuning", False):
+                    self._arb_note(f"хвилина {minute:.0f} FPS при {self.base}: замір сходинки графіки зсунуто нижче "
+                                   "(графіка — з наступного запуску за підбором)")
             self.mon_avgs = []
             self._step_down(now, minute)
             return
@@ -6351,7 +6992,7 @@ class Plugin:
         if not enabled:
             self._unlock_game_files(appid)   # без AutoFPS гра знову сама зберігає налаштування
         if enabled:  # нове увімкнення — знову повний режим
-            for fn in (f"mode_{appid}", f"fast_{appid}"):
+            for fn in (f"mode_{appid}", f"fast_{appid}", f"safeprobe_{appid}"):
                 try:
                     os.remove(os.path.join(CFG_DIR, fn))
                 except OSError:
@@ -6652,9 +7293,15 @@ class Plugin:
     def _session_health(self):
         """0.95: у кожен запис сесії — пік відеопам'яті, простій через пам'ять (PSI full) і чи гра зависала."""
         psi0, psi1 = getattr(self, "psi0", None), self._psi_full_s()
+        meds = getattr(self, "gpu_clk_meds", None) or []
         return {"gtt_peak": round(float(getattr(self, "gtt_peak", 0.0) or 0.0), 3),
                 "psi_stall_s": round(psi1 - psi0, 1) if psi0 is not None and psi1 is not None else None,
-                "hung": bool(getattr(self, "hang_seen", False))}
+                "hung": bool(getattr(self, "hang_seen", False)),
+                # 0.96: телеметрія (лише збір, рішень на ній немає): частота GPU під навантаженням і її найбільше
+                # падіння за 60 с — можливий ранній сигнал витіснення відеопам'яті перед зависанням
+                "gpu_mhz": round(percentile(meds, 0.5)) if meds else None,
+                "gpu_drop60_max": round(float(getattr(self, "gpu_drop_max", 0.0) or 0.0)) if meds else None,
+                "decision": self._arb_text()}
 
     def _advisor_tick(self, now):
         """Раз на 5 с чистої гри — зразок споживання (sysfs, <1 мс); частка MAKO — раз на 30 с у фоні."""

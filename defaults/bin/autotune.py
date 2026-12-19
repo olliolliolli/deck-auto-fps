@@ -1398,20 +1398,123 @@ STEP_GAIN = 0.09   # одна сходинка драбини ≈ +9% FPS, по�
 MARGIN = 1.04      # ціль + 4% запасу: важчі сцени не мають провалювати ліміт
 
 
-def _gain(hist):
-    """Приріст FPS на сходинку з замірів цієї гри (лог-лінійна регресія), інакше типовий."""
+def _slope(hist):
+    """Приріст FPS на сходинку за замірами (лог-лінійна регресія, множник) або None (менше двох сходинок)."""
     import math
     pts = {}
     for h in hist:
-        pts.setdefault(int(h["level"]), []).append(float(h["p10"]))
+        try:
+            pts.setdefault(int(h["level"]), []).append(float(h["p10"]))
+        except (KeyError, TypeError, ValueError):
+            continue
     if len(pts) < 2:
-        return 1 + STEP_GAIN
+        return None
     xs = sorted(pts)
     ys = [math.log(max(1.0, sum(pts[x]) / len(pts[x]))) for x in xs]
     mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
     sxx = sum((x - mx) ** 2 for x in xs)
-    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx if sxx else math.log(1 + STEP_GAIN)
-    return min(1.25, max(1.03, math.exp(b)))
+    return math.exp(sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx) if sxx else None
+
+
+def _gain(hist, step=None):
+    """Приріст FPS на сходинку з замірів цієї гри, інакше step (0.96: оцінка з ігор того самого рушія —
+    engine_gain), інакше типовий STEP_GAIN."""
+    g = _slope(hist)
+    if g is None:
+        return 1 + (step if step else STEP_GAIN)
+    return min(1.25, max(1.03, g))
+
+
+# 0.96: передбачення для нових ігор — з досвіду інших ігор на цьому пристрої
+ENGINE_GAIN_MIN = 0.04       # межі приросту на сходинку, оціненого з ігор рушія
+ENGINE_GAIN_MAX = 0.20
+ENGINE_MIN_GAMES = 2         # щонайменше стільки ігор з замірами на 2+ сходинках — інакше STEP_GAIN
+
+
+def _median(vals):
+    v = sorted(vals)
+    if not v:
+        return None
+    m = len(v) // 2
+    return v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2
+
+
+def _dev_of(key):
+    return str(key).split(":", 1)[1] if ":" in str(key) else ""
+
+
+def engine_gain(tune, engine, device_id, exclude=None, cond=None):
+    """Приріст FPS на сходинку для рушія engine: медіана по іграх цього рушія на тому самому пристрої
+    (у кожної — регресія за її замірами за її ж умовами, cond_ok; і сумісні з cond цього запуску),
+    у межах ENGINE_GAIN_MIN…MAX. Менше ENGINE_MIN_GAMES ігор — None (тоді STEP_GAIN)."""
+    if not engine or not isinstance(tune, dict):
+        return None
+    gains = []
+    for k, e in tune.items():
+        if k == exclude or not isinstance(e, dict) or e.get("engine") != engine or _dev_of(k) != device_id:
+            continue
+        hist = [h for h in e.get("history") or [] if isinstance(h, dict)
+                and cond_ok(h, e.get("cond")) and cond_ok(h, cond)]
+        g = _slope(hist)
+        if g is not None and g > 1.0:
+            gains.append(g - 1)
+    if len(gains) < ENGINE_MIN_GAMES:
+        return None
+    return round(min(ENGINE_GAIN_MAX, max(ENGINE_GAIN_MIN, _median(gains))), 3)
+
+
+def _same_class(e, scope, engine):
+    """Запис tune.json — гра того самого класу (engine_rules.scope_key); старі записи без scope — за адаптером."""
+    if scope and e.get("scope"):
+        return e.get("scope") == scope
+    return bool(engine) and e.get("engine") == engine
+
+
+def class_start(tune, scope, engine, device_id, target, n, exclude=None, step=None):
+    """Стартова сходинка нової гри: медіана відносної підібраної сходинки (converged) ігор того самого класу
+    на цьому пристрої з поправкою на ціль (інша ціль — зсув на ln(ціль/їхня)/ln(1+приріст) сходинок).
+    Не нижче за половину драбини (даних самої гри ще немає). Менше ENGINE_MIN_GAMES ігор — None."""
+    import math
+    if not isinstance(tune, dict) or n < 2:
+        return None
+    g = 1 + (step if step else STEP_GAIN)
+    est = []
+    for k, e in tune.items():
+        if k == exclude or not isinstance(e, dict) or _dev_of(k) != device_id or not e.get("converged") \
+                or e.get("ineffective") or not _same_class(e, scope, engine):
+            continue
+        try:
+            steps, lvl, t = int(e.get("steps") or 0), int(e.get("level")), float(e.get("target") or target)
+        except (TypeError, ValueError):
+            continue
+        if steps < 2 or t <= 0:
+            continue
+        est.append(lvl / (steps - 1) * (n - 1) + math.log(float(target) / t) / math.log(g))
+    if len(est) < ENGINE_MIN_GAMES:
+        return None
+    half = (n - 1) // 2
+    return max(0, min(half, int(round(_median(est)))))
+
+
+def gtt_hits_file():
+    return os.path.join(os.path.dirname(C.TUNE_FILE), "gtt_hits.json")
+
+
+def class_mem(tune, appid, scope, engine, device_id, exclude=None):
+    """Чи ігри того самого класу (або рушія, якщо класу запис не знає) вже доходили до ліміту відеопам'яті:
+    gtt_hits.json (0.95), позначка gtt_hit у tune.json. Повертає appid такої гри або ""."""
+    hits = C.load_json(gtt_hits_file(), {}) or {}
+    if not isinstance(hits, dict):
+        hits = {}
+    for k, e in (tune or {}).items():
+        a = str(k).split(":")[0]
+        if k == exclude or a == str(appid) or not isinstance(e, dict) or _dev_of(k) != device_id:
+            continue
+        if not _same_class(e, scope, engine):
+            continue
+        if hits.get(a) or e.get("gtt_hit"):
+            return a
+    return ""
 
 
 COND_KEYS = ("mult", "res", "quiet")   # умови, без збігу яких заміри не порівнюємо (0.95)
@@ -1467,12 +1570,13 @@ def ineffective_retest(entry):
     return True
 
 
-def predict_level(hist, target, n, fallback):
-    """Сходинка, на якій гра (за замірами) тягне target·MARGIN; без замірів — fallback."""
+def predict_level(hist, target, n, fallback, step=None):
+    """Сходинка, на якій гра (за замірами) тягне target·MARGIN; без замірів — fallback.
+    step — приріст на сходинку з ігор того самого рушія (0.96), коли в самої гри замало сходинок."""
 
     if not hist:
         return fallback
-    g = _gain(hist)
+    g = _gain(hist, step)
     best = None
     for lv in range(n):
         # прогноз від найближчого заміру
@@ -1509,7 +1613,8 @@ def clamp_render(ladder, out_h, min_h=None):
     return out
 
 
-def quiet_plan(value, target, lvl, steps, hist=None, native=True, res_ok=False, can_up=False, rough=False):
+def quiet_plan(value, target, lvl, steps, hist=None, native=True, res_ok=False, can_up=False, rough=False,
+               step=None):
     """Тихий режим (0.91), пріоритети: ціль рівно > найменша потужність > якість. Що робити, коли
     на поточній сходинці живлення замір (value — FPS гри) не дотягує:
       ok        — тримає;
@@ -1521,7 +1626,7 @@ def quiet_plan(value, target, lvl, steps, hist=None, native=True, res_ok=False, 
         return "ok"
     floor = max(0, int(steps or 0) - 1)
     lvl = min(int(lvl or 0), floor)
-    g = _gain(list(hist or []) + [{"level": lvl, "p10": value}])
+    g = _gain(list(hist or []) + [{"level": lvl, "p10": value}], step)
     at_floor = value * g ** (floor - lvl)                 # прогноз FPS на мінімальній графіці
     if native and res_ok:
         if at_floor * QUIET_RES_GAIN < target * 0.95 and can_up:
@@ -1533,7 +1638,7 @@ def quiet_plan(value, target, lvl, steps, hist=None, native=True, res_ok=False, 
 
 
 SIG_STATE = ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "start_scaled",
-             "quiet_fail", "ladder_vals", "level")
+             "quiet_fail", "ladder_vals", "level", "failed_sus", "drift")
 SIG_ARCHIVE_N = 3
 
 
@@ -1631,6 +1736,20 @@ def ladder_remap(entry, old, ladder):
         sets["ok"] -= sets.get("failed", set()) | sets.get("rough", set())   # злиті «тягне» і «ні» — обережно
     for k, v in sets.items():
         entry[k] = sorted(v)
+    fs = entry.get("failed_sus")
+    if isinstance(fs, dict):                  # 0.96: підозри «не тягне» — за тими самими новими номерами
+        nf = {}
+        for x, mk in fs.items():
+            try:
+                j = m.get(int(x))
+            except (TypeError, ValueError):
+                continue
+            if j is not None and j in sets.get("failed", set()):
+                nf[str(j)] = mk
+        if nf:
+            entry["failed_sus"] = nf
+        else:
+            entry.pop("failed_sus", None)
     for k in ("level", "applied_level", "user_level"):
         try:
             if entry.get(k) is not None and int(entry[k]) in m:
@@ -1703,6 +1822,69 @@ def first_guess(target, device, n):
     return max(0, min(n - 1, int(round(frac * (n - 1)))))
 
 
+SUS_RUNS = 10       # «не тягне» з одного заміру — підозра: через стільки запусків гри…
+SUS_DAYS = 14       # …або днів знімається (сходинку можна перевірити знову)
+FAILED_CONFIRM = 2  # стільки замірів на сходинці — «не тягне» підтверджено
+
+
+def sus_update(entry, hist):
+    """Сходинки failed (і rough) з менш ніж FAILED_CONFIRM замірів — підозри з терміном (failed_sus, позначки
+    autofps_common.mark_*); з FAILED_CONFIRM+ — підтверджені (підозру знято). Старі failed без позначки (до 0.96)
+    — «датовані зараз»."""
+    failed = set(int(x) for x in entry.get("failed") or [])
+    cnt = {}
+    for h in hist or []:
+        try:
+            cnt[int(h["level"])] = cnt.get(int(h["level"]), 0) + 1
+        except (KeyError, TypeError, ValueError):
+            continue
+    fs = entry.get("failed_sus") if isinstance(entry.get("failed_sus"), dict) else {}
+    store = {"marks": fs}
+    runs = int(entry.get("runs") or 0)
+    for lv in failed:
+        if cnt.get(lv, 0) >= FAILED_CONFIRM:
+            fs.pop(str(lv), None)
+        else:
+            C.mark_get(store, str(lv), sess=runs)
+    for k in [k for k in fs if not k.lstrip("-").isdigit() or int(k) not in failed]:
+        fs.pop(k, None)
+    if fs:
+        entry["failed_sus"] = fs
+    else:
+        entry.pop("failed_sus", None)
+
+
+def sus_expire(entry, now=None):
+    """Термін підозр «не тягне» минув — сходинки зняті з failed / rough (і з ok нічого не додаємо: підвищення —
+    лише через новий замір). Повертає множину знятих сходинок."""
+    fs = entry.get("failed_sus")
+    if not isinstance(fs, dict) or not fs:
+        return set()
+    now = time.time() if now is None else now
+    runs = int(entry.get("runs") or 0)
+    gone = set()
+    for k, mk in list(fs.items()):
+        try:
+            lv = int(k)
+        except (TypeError, ValueError):
+            fs.pop(k, None)
+            continue
+        if C.mark_due(mk, runs, now, SUS_RUNS, SUS_DAYS):
+            gone.add(lv)
+            fs.pop(k, None)
+    if gone:
+        for key in ("failed", "rough"):
+            if key in entry:
+                left = [x for x in entry[key] if int(x) not in gone]
+                if left or key == "failed":
+                    entry[key] = left
+                else:
+                    entry.pop(key, None)
+    if not fs:
+        entry.pop("failed_sus", None)
+    return gone
+
+
 def decide(entry, target, n, floor=0, quiet=False):
     """Повертає (нова_сходинка, пояснення). Змінює entry на місці.
     quiet — тихий режим (0.91): сходинки з quiet_fail (на стелі тихого живлення не тримали ціль або
@@ -1710,9 +1892,20 @@ def decide(entry, target, n, floor=0, quiet=False):
 
     Усі заміри гри (на будь-якій сходинці й за будь-якої цілі) — це модель «FPS від сходинки».
     Новий замір уточнює модель, і одразу стрибаємо на сходинку, що за прогнозом тягне ціль.
-    Межі: failed — сходинки, що ціль не тягнули, ok — що тягнули (для поточної цілі)."""
+    Межі: failed — сходинки, що ціль не тягнули, ok — що тягнули (для поточної цілі).
+    0.96: «не тягне» з одного заміру — лише підозра з терміном (failed_sus, SUS_RUNS запусків / SUS_DAYS днів);
+    підтверджене — щонайменше 2 заміри на сходинці (2 сесії)."""
     lvl = max(0, min(int(entry.get("level", 0)), n - 1))
     last = entry.pop("last", None)
+    floor_ = min(int(floor or 0), n - 1)
+    expired = sus_expire(entry)
+    if entry.get("converged") and not entry.get("ineffective") and lvl - 1 in expired and lvl - 1 >= floor_:
+        # підібрано на lvl, бо вища сходинка «не тягнула» — але з одного заміру, і термін підозри минув:
+        # перевіряємо її знову (підвищення лише через замір; не вище за налаштування гравця)
+        entry.pop("converged", None)
+        entry["level"] = lvl - 1
+        return lvl - 1, (f"Перевіряю знову сходинку {lvl}/{n}: «не тягне» було з одного заміру, "
+                         "термін підозри минув")
     if entry.get("converged") or entry.get("ineffective"):
         return lvl, entry.get("decision_note") or entry.get("note", "")
     hist = entry.setdefault("history", [])
@@ -1769,11 +1962,12 @@ def decide(entry, target, n, floor=0, quiet=False):
     else:
         entry.pop("rough", None)
     entry["failed"], entry["ok"] = sorted(failed), sorted(ok)
+    sus_update(entry, hist)
     qf = set(int(x) for x in entry.get("quiet_fail", [])) if quiet else set()
     failed, ok = failed | qf, ok - qf     # не в entry["failed"]: без тихого режиму позначки не діють
     low = f", але кадри нерівні (1% low {float(last['low1']):.0f})"         if lvl in rough and last and last.get("low1") is not None else ""
 
-    want = predict_level(hist, target, n, lvl)
+    want = predict_level(hist, target, n, lvl, entry.get("eng_gain"))
     lo = min(n - 1, max(failed) + 1) if failed else 0   # вище за якістю — вже не тягнули (не за драбину)
     lo = max(lo, min(int(floor or 0), n - 1))       # вище за налаштування гравця — ніколи
     hi = min(ok) if ok else n - 1                   # нижче за якістю — вже тягнули
@@ -1850,6 +2044,34 @@ def mem_limited(values, drop, adapter=None):
             except (TypeError, ValueError):
                 pass
     return out
+
+
+def mem_render(values, k, device=None):
+    """0.96: текстури нижче не зменшили пік відеопам'яті (mem_ineffective) — масштаб рендеру на k кроків нижче
+    (RES_SCALES; не нижче 50 %, у тихому режимі 1440×900 — не нижче 720p). Повертає (значення, нотатка або "")."""
+    out = dict(values)
+    lo = RES_SCALES[-1]
+    dev = device or {}
+    if dev.get("quiet_res") and dev.get("res"):
+        try:
+            lo = max(lo, int(-(-C.QUIET_MIN_RENDER_H * 100 // int(dev["res"][1]))))
+        except (TypeError, ValueError, IndexError):
+            pass
+    note = ""
+    for key in RENDER_KEYS:
+        if key not in out or out[key] is None:
+            continue
+        try:
+            cur = float(out[key])
+        except (TypeError, ValueError):
+            continue
+        lower = [s for s in RES_SCALES if s < cur and s >= lo]
+        if not lower:
+            continue
+        new = lower[min(max(1, int(k)), len(lower)) - 1]
+        out[key] = str(new) if isinstance(out[key], str) else new
+        note = f"Відеопам'ять: текстури не допомогли — масштаб рендеру {int(cur)} → {new} %"
+    return out, note
 
 
 def nearest_level(values, ladder):
@@ -2048,6 +2270,15 @@ def run(appid, args, device=None, log=print):
     # правила рушія (0.92): уроки інцидентів — трасування вимкнене, не вище за гравця, Engine.ini
     rules = rules_for(appid, install, compat, adapter, log)
     adapter.rules = rules
+    scope = ""
+    try:
+        if rules is not None and rules.ctx:
+            import engine_rules as ER
+            scope = ER.scope_key(rules.ctx)
+    except Exception as e:  # noqa: BLE001
+        log(f"клас гри: {e!r}")
+    if scope:
+        entry["scope"] = scope           # 0.96: клас гри — для передбачення нових ігор того самого класу
     if rules is not None:
         if rules.flag("force_ini") and adapter.engine == "unreal" and not entry.get("force_ini"):
             entry["force_ini"] = True        # гра відновлює графіку зі свого сейва — з першого запуску
@@ -2086,6 +2317,8 @@ def run(appid, args, device=None, log=print):
             adapter.update_max(entry.setdefault("extra_max", {}), ours=ours)
         except TypeError:                    # адаптер без параметра ours
             adapter.update_max(entry.setdefault("extra_max", {}))
+    first_run = "original" not in entry and not entry.get("history")
+    start_note = mem_note = ""
     if "original" not in entry:
         entry["original"] = adapter.read(cfg)
         if adapter.engine == "opti_ratio":
@@ -2202,6 +2435,14 @@ def run(appid, args, device=None, log=print):
     game = C.load_json(C.GAMES_FILE, {}).get(str(appid))
     # тихий режим з MAKO: ціль 40 лише на екрані консолі з VRR (телевізор — своя логіка)
     target = C.quality_target(settings, dict(device, tv=True) if C.external_display() else device, game)
+    # 0.96: приріст FPS на сходинку з ігор того самого рушія (поки в самої гри замало сходинок із замірами)
+    ref_cond = {"quiet": C.quiet_for(settings, game),
+                "res": "900p" if device.get("quiet_res") else "manual" if device.get("res_override") else "native"}
+    eg = engine_gain(tune, adapter.engine, device["id"], key, ref_cond)
+    if eg:
+        entry["eng_gain"] = eg
+    else:
+        entry.pop("eng_gain", None)
     allow_low = bool(settings.get("lowres_for_quality", True))
     if not allow_low and entry.get("track") == "lowres":
         for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "track",
@@ -2214,7 +2455,7 @@ def run(appid, args, device=None, log=print):
         hist = [h for h in entry.get("history") or [] if cond_ok(h, entry.get("cond"))]
         if hist:
             entry["level"] = predict_level(hist, target, int(entry.get("steps") or 12),
-                                           int(entry.get("level", 0)))
+                                           int(entry.get("level", 0)), entry.get("eng_gain"))
             entry["level"] = max(int(entry["level"]), int(entry.get("user_level") or 0), int(entry.get("eco_min") or 0))
         entry["target"] = target
 
@@ -2267,7 +2508,27 @@ def run(appid, args, device=None, log=print):
         entry["level"] = user_lvl if user_lvl is not None else first_guess(target, device, len(ladder))
         entry.pop("last", None)
         entry.pop("start_from_user", None)
+        # 0.96: ігри того самого класу на цьому пристрої вже підібрано — старт з їхньої типової сходинки
+        # (з поправкою на ціль), але не вище за налаштування гравця і не нижче за половину драбини
+        cs = class_start(tune, scope, adapter.engine, device["id"], target, len(ladder), key, entry.get("eng_gain"))
+        if cs is not None and (cs > int(entry["level"]) or user_lvl is None):
+            entry["level"] = cs
+            start_note = (f"Стартую зі сходинки {cs + 1}/{len(ladder)} — так підібрано іграм класу "
+                          f"{scope or adapter.engine} на цій консолі")
+            log(f"{appid}: {start_note}")
     entry["start_scaled"] = True
+    if first_run and not int(entry.get("mem_drop") or 0) and str(adapter.engine).startswith(("unreal", "swarm", "generic")) \
+            and settings.get("autotune", True):
+        # 0.96: ігри цього класу вже вичерпували відеопам'ять (GTT ~8 ГБ на 780M) — нова гра класу одразу з текстурами
+        # на рівень нижче (обмеження — вчимося автоматично; повернення — як і раніше, після 3 довгих сесій без простою)
+        other = class_mem(tune, appid, scope, adapter.engine, device["id"], key)
+        if other:
+            entry["mem_drop"] = 1
+            entry["mem_class"] = {"t": int(time.time()), "from": other, "scope": scope or adapter.engine}
+            mem_note = (f"Стартую з текстурами на рівень нижче: ігри рушія {scope or adapter.engine} "
+                        "вичерпували відеопам'ять")
+            log(f"{appid}: {mem_note} (гра {other})")
+    entry["runs"] = int(entry.get("runs") or 0) + 1      # 0.96: лічильник запусків — терміни підозр (failed_sus)
     if ineffective_retest(entry):
         log(f"{appid}: «налаштування не впливають» — перевіряю заново")
     quiet = C.quiet_for(settings, game) != "off"
@@ -2325,7 +2586,25 @@ def run(appid, args, device=None, log=print):
         else:
             level = max(0, min(int(prev_lvl), len(ladder) - 1))
             note = f"Графіку не підвищую ({why_up}). " + note
-    values = mem_limited(ladder[level], int(entry.get("mem_drop", 0)), adapter)
+    drop_n = int(entry.get("mem_drop", 0) or 0)
+    values = mem_limited(ladder[level], drop_n, adapter)
+    # 0.96: чесно про відеопам'ять — mem_drop нічого не змінив (у гри немає ключів текстур / волосся / тіней):
+    # mem_noop, і ні нотатки, ні тости не кажуть «текстури нижче»
+    if drop_n and values == ladder[level]:
+        entry["mem_noop"] = True
+        if mem_note:
+            mem_note = (f"Ігри рушія {scope or adapter.engine} вичерпували відеопам'ять, але налаштувань текстур, "
+                        "які AutoFPS може знизити, у цій грі немає")
+    else:
+        entry.pop("mem_noop", None)
+    if entry.get("mem_render"):
+        # текстури не зменшили пік відеопам'яті (mem_ineffective) — масштаб рендеру на крок нижче
+        values, rnote = mem_render(values, int(entry["mem_render"]), device)
+        if rnote:
+            mem_note = (mem_note + ". " if mem_note else "") + rnote
+    pre = ". ".join(x for x in (start_note, mem_note) if x)
+    if pre:
+        note = f"{pre}. {note}"
     adapter.write(cfg, values)
     # перевірка запису: прочитати файл назад — чи справді в ньому те, що ми записали
     try:
