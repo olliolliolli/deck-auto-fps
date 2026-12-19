@@ -419,7 +419,8 @@ def needs_ref(appid, install, route="direct"):
     try:
         import engine_rules as ER
         if ER.rules_ok():
-            return bool(ER.for_game(str(appid), install or None, route=route).flag("hlx_ref"))
+            ctx = ER.context(str(appid), install or None, route=route, scan_ue=False)   # exe UE не читаємо
+            return bool(ER.for_game(str(appid), ctx=ctx).flag("hlx_ref"))
     except Exception:  # noqa: BLE001
         pass
     return str(appid) in REF_GAMES
@@ -1076,13 +1077,22 @@ def forget_removed(log=print, running=""):
         if not appid.isdigit() or int(appid) >= 2 ** 31 or appid == str(running):
             continue                              # ярлики Nexus / Battle.net — не бібліотека Steam
         g = load_game(appid)
-        if not g.get("enabled") and not g.get("files"):
+        if not g.get("enabled"):
             continue
         inst = g.get("install") or ""
         lib = os.path.dirname(os.path.dirname(inst.rstrip("/"))) if inst else ""
         if not lib or not os.path.isdir(lib) or os.path.basename(lib) != "steamapps":
             continue                              # бібліотека недоступна — можливо, вийнята SD-карта
         if any(os.path.isfile(os.path.join(lb, f"appmanifest_{appid}.acf")) for lb in libs + [os.path.realpath(lib)]):
+            continue
+        if not os.path.isdir(inst):
+            # теки гри вже немає (Steam прибрав усе) — лише вимкнути запис; бекап не чіпаємо (раптом гру
+            # перенесли в бібліотеку, якої ми не бачимо — оригінали ще знадобляться)
+            with LOCK:
+                g.update(enabled=False, pending=False, error="гру видалено зі Steam — FSR 4 Lite вимкнено")
+                save_game(appid, g)
+            log(f"HLX: {appid} видалено зі Steam (теки гри немає) — запис вимкнено")
+            out.append(appid)
             continue
         with LOCK:
             for f in g.get("files") or []:

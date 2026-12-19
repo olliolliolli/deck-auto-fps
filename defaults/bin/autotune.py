@@ -1554,10 +1554,26 @@ def ladder_remap(entry, old, ladder):
             hist.append(dict(h, level=j))
     if "history" in entry:
         entry["history"] = hist
+    def weight(a, b):
+        """-1 — сходинка b легша за a, 1 — важча, 0 — та сама / не порівняти (числа по спільних ключах)."""
+        lo = hi = False
+        for k in set(a) & set(b):
+            try:
+                x, y = float(a[k]), float(b[k])
+            except (TypeError, ValueError):
+                continue
+            lo, hi = lo or y < x, hi or y > x
+        return -1 if lo and not hi else 1 if hi and not lo else 0
+
     sets = {}
     for k in ("failed", "ok", "rough", "quiet_fail"):
         if k in entry:
-            sets[k] = {m[int(x)] for x in entry[k] if int(x) in m}
+            # «не тягне» — лише на не легшу сходинку (злиття важчих з рівнем гравця не робить легшу «не тягне»),
+            # «тягне» — лише на не важчу
+            bad = k != "ok"
+            sets[k] = {m[int(x)] for x in entry[k] if int(x) in m and int(x) < len(old)
+                       and (weight(old[int(x)], ladder[m[int(x)]]) >= 0 if bad
+                            else weight(old[int(x)], ladder[m[int(x)]]) <= 0)}
     if "ok" in sets:
         sets["ok"] -= sets.get("failed", set()) | sets.get("rough", set())   # злиті «тягне» і «ні» — обережно
     for k, v in sets.items():
@@ -1598,6 +1614,15 @@ def rules_for(appid, install, compat, adapter, log=print):
     except Exception as e:  # noqa: BLE001
         log(f"правила рушіїв: {e!r}")
         return None
+
+
+def _rule_higher(v, o):
+    """Значення v вище за o (числа або слова однієї шкали); не порівняти — False."""
+    try:
+        import engine_rules as ER
+        return ER.higher(v, o) is True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def rule_allowed(appid, var, rules):
@@ -2052,6 +2077,7 @@ def run(appid, args, device=None, log=print):
     # з увімкненим «Залишати мої ручні налаштування» — більше не чіпаємо гру.
     respect = bool(settings.get("respect_manual_graphics", False))
     manual_note = ""
+    user_raised = False
     applied = entry.get("applied_values")
     if applied and changed_by_user(applied, adapter.read(cfg)):
         if respect:
@@ -2070,6 +2096,22 @@ def run(appid, args, device=None, log=print):
                           "start_scaled", "track", "native_result", "lowres_done"):
                     entry.pop(k, None)
                 manual_note = "Ти підвищив графіку в меню — це нова стеля, підбираю від неї. "
+            else:
+                manual_note = "Графіку змінено в меню гри — повертаю підібрану. "
+        elif rules is not None and rules.never_raise:
+            # never-above-user (0.92): стеля — налаштування гравця. Підвищив у меню гри → це нова стеля
+            # (інакше original, знятий один раз, назавжди тримав би графіку на старому рівні)
+            raised = []
+            for k, v in adapter.read(cfg).items():
+                o = entry["original"].get(k)
+                if o is not None and rules._never_raise(k) and _rule_higher(v, o):
+                    entry["original"][k] = v
+                    raised.append(k)
+            if raised:
+                entry.pop("converged", None)
+                manual_note = "Ти підвищив графіку в меню — це нова стеля, підбираю від неї. "
+                log(f"{appid}: гравець підвищив у меню {', '.join(raised[:6])} — нова стеля")
+                user_raised = True
             else:
                 manual_note = "Графіку змінено в меню гри — повертаю підібрану. "
         else:
@@ -2140,6 +2182,8 @@ def run(appid, args, device=None, log=print):
     user_lvl = nearest_level(entry["original"], ladder)
     if user_lvl is not None:
         entry["user_level"] = user_lvl
+        if user_raised:
+            entry["level"] = user_lvl           # нова стеля гравця — підбір від його налаштувань з меню
     if RE_FSR2_KEY in ladder[0] and not entry.get("start_scaled") and not entry.get("history"):
         # старт: найнижчий дозволений режим FSR за повних (портативних) налаштувань
         modes_n = sum(1 for st in ladder if all(st.get(k) == ladder[0].get(k) for k in ladder[0] if k != RE_FSR2_KEY))

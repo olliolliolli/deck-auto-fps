@@ -273,6 +273,22 @@ def _lower(v, o):
     return None
 
 
+def higher(v, o):
+    """True — v вище за o, False — не вище, None — не порівняти (різні шкали / не числа)."""
+    a, b = _num(v), _num(o)
+    if a is not None and b is not None:
+        return a > b
+    try:
+        import generic_settings as G
+        cv, co = G._core(v), G._core(o)
+    except Exception:  # noqa: BLE001
+        cv, co = str(v).lower(), str(o).lower()
+    for sc in _scales():
+        if cv in sc and co in sc:
+            return sc.index(cv) > sc.index(co)
+    return None
+
+
 # роздільність, рендер FSR, пресети — керують адаптери (NG2B: sg.ResolutionQuality=0 означає DLSS/FSR)
 NOT_CLAMPED = re.compile(r"(?i)resolution|scale|ratio|render|preset")
 ON_OFF = {"true": "false", "on": "off", "enabled": "disabled", "enable": "disable", "yes": "no"}
@@ -447,6 +463,14 @@ def record_session(appid, ctx, active, signals, build=""):
         if rt and rt[0] in act:                       # повернутий пункт пройшов чистий запуск
             (g.get("off") or {}).pop(rt[0], None)
             g["retest"] = rt[1:]
+        elif rt:
+            # повернутий пункт у цьому запуску не ввімкнувся (графіку не підвищували, MAKO вимкнув гравець) —
+            # інакше черга застрягла б і решта (FSR 4, MAKO) лишилась би вимкненою назавжди
+            if rt[0] == "graphics_up":
+                (g.get("off") or {}).pop(rt[0], None)  # «не підвищувати» перевірити не можна — знімаємо
+                g["retest"] = rt[1:]
+            else:
+                g["retest"] = rt[1:] + rt[:1]         # у кінець черги, наступним — інший
         C.save_json(lessons_file(), d)
         return ""
     clean = g.get("clean") or []
@@ -456,12 +480,15 @@ def record_session(appid, ctx, active, signals, build=""):
     ua = [v for v in (g.get("user_allow") or []) if v not in suspects]
     if g.get("user_allow") and len(ua) != len(g["user_allow"]):
         g["user_allow"] = ua
+    prev_crash = (g.get("crash") or [{}])[-1]
     g["crash"] = ((g.get("crash") or []) + [{"t": now, "sig": list(signals), "vars": act, "sus": suspects}])[-10:]
     offd = g.setdefault("off", {})
     msg = ""
-    if not strong and not (rt and rt[0] in act) and (last is None or len(suspects) != 1):
-        # слабкий сигнал (зависання / перезавантаження, код виходу) без чистого запуску для порівняння або з
-        # кількома змінами — не приписуємо нікому (0.92: R&C 19.12 — причиною було трасування, а не MAKO / FSR 4)
+    repeat = bool(suspects) and sorted(prev_crash.get("sus") or []) == sorted(suspects)
+    if not strong and not (rt and rt[0] in act) and not repeat:
+        # слабкий сигнал (зависання / перезавантаження, код виходу) діє лише з повтором — той самий набір
+        # підозр у попередньому падінні — або для пункту, що повертається на перевірку (0.92: R&C 19.12 —
+        # причиною було трасування, а не MAKO / FSR 4)
         C.save_json(lessons_file(), d)
         return ""
     if rt and rt[0] in act:

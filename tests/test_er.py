@@ -120,8 +120,40 @@ class T(Base):
         ctx = ER.context("1895880", adapter="generic:winreg")
         ER.record_session("1895880", ctx, {}, [])
         ER.record_session("1895880", ctx, {"graphics_up": 1}, ["abnormal_end"])
-        self.assertFalse(ER.allowed("1895880", "graphics_up", ctx)[0])
+        self.assertTrue(ER.allowed("1895880", "graphics_up", ctx)[0])       # один слабкий сигнал — ще не вирок
+        ER.record_session("1895880", ctx, {"graphics_up": 1}, ["abnormal_end"])
+        self.assertFalse(ER.allowed("1895880", "graphics_up", ctx)[0])      # повтор з тими самими підозрами
         self.assertTrue(ER.allowed("999", "graphics_up", dict(ctx, appid="999"))[0])
+
+    def test_weak_signal_acts_on_retest(self):
+        ctx = ER.context("5", adapter="generic:ini")
+        ER.record_session("5", ctx, {}, [])
+        ER.record_session("5", ctx, {"mako": 1, "hlx": "hlx-direct"}, ["coredump"])       # дві зміни — по одній
+        self.assertEqual(ER.next_retest("5"), "mako")
+        self.assertIn("mako", ER.record_session("5", ctx, {"mako": 1}, ["abnormal_end"]))   # повернений — слабкого досить
+        self.assertEqual(ER._lessons()["games"]["5"]["off"]["mako"]["state"], "confirmed")
+
+    def test_retest_queue_not_stuck(self):
+        ctx = ER.context("6", adapter="generic:ini")
+        ER.record_session("6", ctx, {}, [])
+        ER.record_session("6", ctx, {"graphics_up": 1, "mako": 1, "hlx": "hlx-scaler"}, ["coredump"])
+        self.assertEqual(ER._lessons()["games"]["6"]["retest"], ["graphics_up", "mako", "hlx"])
+        ER.record_session("6", ctx, {}, [])                  # графіку цього разу не підвищували — знято з черги
+        g = ER._lessons()["games"]["6"]
+        self.assertEqual(g["retest"], ["mako", "hlx"])
+        self.assertNotIn("graphics_up", g["off"])
+        ER.record_session("6", ctx, {}, [])                  # MAKO гравець вимкнув — у кінець, далі FSR 4
+        self.assertEqual(ER._lessons()["games"]["6"]["retest"], ["hlx", "mako"])
+        self.assertTrue(ER.allowed("6", "hlx", ctx)[0])
+        ER.record_session("6", ctx, {"hlx": "hlx-scaler"}, [])
+        self.assertEqual(ER._lessons()["games"]["6"]["retest"], ["mako"])
+        self.assertNotIn("hlx", ER._lessons()["games"]["6"]["off"])
+
+    def test_higher(self):
+        self.assertTrue(ER.higher("3", "2"))
+        self.assertFalse(ER.higher("2.000000", "2"))
+        self.assertTrue(ER.higher("Ultra", "Medium"))
+        self.assertIsNone(ER.higher("abc", "2"))
 
     def test_weak_signal_without_baseline_not_attributed(self):
         # R&C 19.12: перезавантаження посеред гри, чистого запуску для порівняння немає — MAKO / FSR 4 не винні

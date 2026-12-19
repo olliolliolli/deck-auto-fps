@@ -178,7 +178,9 @@ class RulesOnIncidents(Tmp):
         self.assertIn("ARG=--launcher-skip", self.launch("1091500", False))
         self.assertEqual(self.launch("1091500", False, ["x", "--launcher-skip"]), [])
         with open(WRAPPER, encoding="utf-8") as f:
-            self.assertNotIn('"1091500"', f.read())                  # хардкод перенесено в правило
+            s = f.read()
+        self.assertNotIn("Cyberpunk: --launcher-skip\"", s)                          # старий блок прибрано
+        self.assertIn('[ -z "${ER_OUT:-}" ] && [ "$APPID" = "1091500" ]', s)        # лише запас без правил
 
     def test_own_dynres_note(self):
         compat = os.path.join(self.tmp, "c")
@@ -262,8 +264,17 @@ class AutotuneRules(Tmp):
              "level": 3, "applied_level": 3, "converged": True}
         self.assertTrue(AT.ladder_remap(e, old, new))
         self.assertEqual([h["level"] for h in e["history"]], [0, 1])
-        self.assertEqual((e["failed"], e["ok"], e["level"]), ([0], [1], 1))
+        # «не тягнула» важча сходинка 2 → злита з легшою 1 рівня гравця: легша від цього не «не тягне»
+        self.assertEqual((e["failed"], e["ok"], e["level"]), ([], [1], 1))
         self.assertNotIn("converged", e)
+
+    def test_remap_ok_not_moved_to_heavier(self):
+        old = [{"a": "2"}, {"a": "1"}, {"a": "0"}]
+        new = [{"a": "2"}, {"a": "1"}]                     # низ обрізано: 0 → найближча 1 (важча)
+        e = {"history": [], "ok": [2], "failed": [0], "rough": [0]}
+        AT.ladder_remap(e, old, new)
+        self.assertEqual(e["ok"], [])                       # «тягне» на легшій ≠ «тягне» на важчій
+        self.assertEqual((e["failed"], e["rough"]), ([0], [0]))
 
     def test_legacy_sig_with_len_not_reset(self):
         e = {"ladder_sig": "12:False:hh2:[1920, 1200]:gpu", "history": [{"level": 2, "p10": 33}]}
@@ -302,6 +313,27 @@ class AutotuneRules(Tmp):
         self.assertFalse(AT._windows_game(compat, ["/x/launch-game"]))
         with mock.patch.dict(os.environ, {"AUTOFPS_COMPAT": compat}):
             self.assertTrue(AT._windows_game(compat, ["/x/launch-game"]))
+
+    def test_user_raise_in_menu_is_new_ceiling(self):
+        sg = {k: "1" for k in AT.UE_KEYS}
+        sg["sg.ResolutionQuality"] = "100"
+        install, compat, gus = self.ue_game(sg=sg)
+        e = self.run_at("5008520", install, compat)
+        self.assertEqual(e["original"]["sg.ShadowQuality"], "1")
+        os.chmod(gus, 0o644)                                       # гравець у меню гри: тіні 1 → 3
+        with open(gus, encoding="utf-8") as f:
+            text = f.read()
+        with open(gus, "w", encoding="utf-8") as f:
+            f.write(re.sub(r"sg\.ShadowQuality=\d", "sg.ShadowQuality=3", text))
+        e = self.run_at("5008520", install, compat)
+        self.assertEqual(e["original"]["sg.ShadowQuality"], "3")
+        self.assertIn("нова стеля", e["note"])
+        self.assertEqual(AT.read_ini_section(gus, "ScalabilityGroups")["sg.ShadowQuality"], "3")
+
+    def test_harmonic_mean_ignores_loading_frame(self):
+        # R&C 01:01: медіана 39,9, а один кадр завантаження обвалював гармонійне до 0,2
+        self.assertGreaterEqual(C.hmean([40.0] * 40 + [0.05]), 38.0)
+        self.assertGreaterEqual(C.window_stats([40.0] * 40 + [0.05])["avg"], 38.0)
 
     def test_harmonic_mean(self):
         self.assertAlmostEqual(C.hmean([60, 30]), 40.0)
@@ -364,7 +396,8 @@ class EngineIni(Tmp):
 def _rules_block():
     with open(WRAPPER, encoding="utf-8") as f:
         s = f.read()
-    return re.search(r"(ER_ARGS=\(\)\nif \[ \"\$MODE\" != \"safe\" \].*?\nfi\n)", s, re.S).group(1)
+    return re.search(r"(ER_ARGS=\(\)\nif \[ -f \"\$DIR/engine_rules.py\" \].*?\nfi\n[^\n]*\nif \[ -z [^\n]*\n)",
+                     s, re.S).group(1)
 
 
 class Wrapper(unittest.TestCase):
@@ -376,6 +409,8 @@ class Wrapper(unittest.TestCase):
         self.assertIn("last_exit.json", s)
         self.assertIn("# PoE2 на власному Vulkan-рендерері", s)          # блок PoE2 з renderer_type лишився
         self.assertIn('"session":"%s"', s)
+        self.assertIn('[ "$STEAM_SIG" = 1 ]; then', s)                    # вихід через Steam скидає лічильник
+        self.assertIn("on_signal() { STEAM_SIG=1; write_exit -1;", s)    # попередній last_exit при сигналі
         self.assertLess(s.index("last_exit.json\" 2>/dev/null"), s.index('mv -f "$CACHE/current.json"'))
         if shutil.which("bash"):
             self.assertEqual(subprocess.run(["bash", "-n", WRAPPER]).returncode, 0)
@@ -400,6 +435,22 @@ class Wrapper(unittest.TestCase):
             out = subprocess.run(["bash", "-c", script2], env=env, cwd=tmp, capture_output=True, text=True,
                                  encoding="utf-8").stdout
             self.assertIn("E=1 D= ", out)
+            # безпечний режим: MAKO=off діє, аргументи — ні
+            out = subprocess.run(["bash", "-c", script.replace("MODE=full", "MODE=safe")], env=env, cwd=tmp,
+                                 capture_output=True, text=True, encoding="utf-8").stdout
+            self.assertIn("E= D=1 L=VK_LAYER_MANGOHUD_overlay_x86_64 A= W=1", out)
+            # MAKO-шари spatial scaling і їхні змінні теж прибираються
+            env2 = dict(env, VK_INSTANCE_LAYERS="VK_LAYER_MAKO_spatial_scaling:VK_LAYER_MAKO_render",
+                        ENABLE_MAKO_SPATIAL_SCALING="1", MAKO_SPLIT_LAYER_CHAIN="1")
+            out = subprocess.run(["bash", "-c", script + 'echo "S=${ENABLE_MAKO_SPATIAL_SCALING:-}${MAKO_SPLIT_LAYER_CHAIN:-}."\n'],
+                                 env=env2, cwd=tmp, capture_output=True, text=True, encoding="utf-8").stdout
+            self.assertIn("L=UNSET", out)
+            self.assertIn("S=.", out)
+            # правила не відповіли (python зламано) — Cyberpunk однаково без REDlauncher
+            script3 = re.sub(r"python3\(\) \{[^\n]*\}", "python3() { :; }", script).replace("APPID=379720", "APPID=1091500")
+            out = subprocess.run(["bash", "-c", script3], env=env, cwd=tmp, capture_output=True, text=True,
+                                 encoding="utf-8").stdout
+            self.assertIn("A=--launcher-skip W=0", out)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -483,6 +534,64 @@ class Sessions(Tmp):
         self.assertTrue(asyncio.run(p.lessons_allow("379720", "mako"))["ok"])
         self.assertTrue(ER.allowed("379720", "mako", ctx)[0])
 
+    def test_lessons_end_without_last_exit_clears_current(self):
+        # обгортку вбили: main бачить кінець гри без last_exit — урок пишеться один раз, current.json прибрано,
+        # тож на старті плагіна та сама сесія не запишеться вдруге з хибним «перезавантаженням»
+        cur = {"appid": "5", "pid": 77, "started": 1000, "session": "77-1000"}
+        C.save_json(main.CURRENT_FILE, cur)
+        p = self.plugin()
+        p.appid, p.game_started, p.cur_info = "5", 1000.0, dict(cur)
+        p._detect_game = lambda: None
+        p._lessons_end()
+        self.assertFalse(os.path.exists(main.CURRENT_FILE))
+        self.assertEqual(ER._lessons()["games"]["5"]["crash"][-1]["sig"], ["abnormal_end"])
+        self.assertIsNone(p._stale_session_check())
+
+    def test_stale_race_new_game_started(self):
+        C.save_json(main.CURRENT_FILE, {"appid": "5", "pid": 1, "started": 100, "session": "1-100"})
+        p = self.plugin()
+        calls = []
+
+        def detect():                                      # поки перевіряли — стартувала нова гра
+            calls.append(1)
+            if len(calls) > 1:
+                C.save_json(main.CURRENT_FILE, {"appid": "6", "pid": 2, "started": 200, "session": "2-200"})
+            return None
+        p._detect_game = detect
+        orig = main._load_json
+
+        def load(path, default):
+            if path == main.LAST_EXIT_FILE:
+                detect()
+            return orig(path, default)
+        with mock.patch.object(main, "_load_json", load):
+            self.assertIsNone(p._stale_session_check())
+        self.assertEqual(C.load_json(main.CURRENT_FILE, {})["appid"], "6")   # чужий current.json не чіпали
+
+    def test_lessons_status_shows_class_lessons(self):
+        ctx = ER.context("1", adapter="generic:winreg")
+        for a in ("1", "2"):
+            ER.record_session(a, dict(ctx, appid=a), {}, [])
+            ER.record_session(a, dict(ctx, appid=a), {"hlx": "hlx-scaler"}, ["coredump"])
+        C.save_json(main.TUNE_FILE, {"3:legion_go_s": {"engine": "generic:winreg"}})
+        p = self.plugin()
+        p.device = {"id": "legion_go_s"}
+        p._profile_app = lambda a=None: "3"
+        st = p._lessons_status()
+        self.assertEqual([(x["var"], x["state"]) for x in st["items"]], [("hlx", "class")])
+
+    def test_uecc_on_steam_exit_not_strong(self):
+        p = self.plugin()
+        p.appid, p.game_started = "8", 1000.0
+        p.cur_info = {"appid": "8", "ext_fg": 1, "session": "9-1000"}
+        ER.record_session("8", ER.context("8"), {}, [])
+        p._end_flag("8", 1000, "uecc")                    # звіт UE на закритті через меню Steam
+        C.save_json(main.LAST_EXIT_FILE, {"appid": "8", "session": "9-1000", "started": 1001, "t": 5000,
+                                          "dur": 4000, "rc": 0, "steam_sig": 1, "fast": 0, "mako": 1})
+        p._lessons_end()
+        self.assertTrue(ER.allowed("8", "mako", ER.context("8"))[0])
+        self.assertEqual(ER._lessons()["games"]["8"]["clean"][-1]["vars"], {"mako": 1})
+
     def test_steam_exit_is_not_a_crash(self):
         p = self.plugin()
         p.appid, p.game_started = "379720", 1000.0
@@ -540,6 +649,32 @@ class Misc(Tmp):
         self.assertTrue(os.path.exists(os.path.join(c, "bin", "dxgi.dll")))
         self.assertFalse(H.load_game("2183900")["enabled"])
         self.assertTrue(H.load_game("200")["enabled"])
+
+    def test_removed_game_without_folder_only_disabled(self):
+        lib = os.path.join(C.HOME, ".local", "share", "Steam", "steamapps")
+        os.makedirs(os.path.join(lib, "common"))
+        bak = H._backup_dir("400")
+        self.write(os.path.join(bak, "x.dll"), "orig")
+        H.save_game("400", {"enabled": True, "install": os.path.join(lib, "common", "Gone"), "files": [{"rel": "x.dll"}]})
+        self.assertEqual(H.forget_removed(log=lambda *x: None), ["400"])
+        self.assertFalse(H.load_game("400")["enabled"])
+        self.assertTrue(os.path.exists(os.path.join(bak, "x.dll")))        # бекап не чіпаємо
+        self.assertEqual(H.forget_removed(log=lambda *x: None), [])        # повторно — нічого
+
+    def test_needs_ref_does_not_read_exe(self):
+        inst = os.path.join(self.tmp, "re")
+        self.write(os.path.join(inst, "re_chunk_000.pak"), "x")
+        with mock.patch.object(ER, "ue_version", side_effect=AssertionError("exe читати не можна")):
+            self.assertTrue(H.needs_ref("883710", inst))
+
+    def test_ue_marks_are_flags(self):
+        install, compat, gus = self.ue_game(ue=b"++UE5+Release-5.4")
+        self.write(os.path.join(os.path.dirname(gus), "Engine.ini"), "[SystemSettings]\n")
+        with mock.patch.dict(os.environ, {"AUTOFPS_SESSION": "s1"}), \
+                mock.patch.object(UE.T, "find_install", lambda a: install), \
+                mock.patch.object(UE.T, "find_compat", lambda a: compat):
+            UE.run_ue("apply", "5008520", [], log=lambda *a: None)
+        self.assertEqual(ER.session_vars("s1"), {"ue5_tweak": 1})   # прапорець, не кількість рядків
 
     def test_removed_game_on_unmounted_sd_untouched(self):
         H.save_game("300", {"enabled": True, "install": "/run/media/deck/SDCard/steamapps/common/X", "files": []})

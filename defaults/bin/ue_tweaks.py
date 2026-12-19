@@ -328,7 +328,7 @@ def run_ue(cmd, appid, args, log=print):
                          "locked": True}
     C.save_json(STATE_FILE, state)
     if ER is not None and n:
-        ER.mark(str(appid), "ue5_tweak", n)
+        ER.mark(str(appid), "ue5_tweak", 1)      # 1, не кількість рядків: інакше зміна набору — хибна підозра
     log(f"UE5 твік: {n} параметрів у {path}")
 
 
@@ -471,7 +471,7 @@ def run_clean(cmd, appid, args, log=print):
     n = apply_to(path, rules.filter_tweaks(CLEAN) if rules is not None else CLEAN,
                  CLEAN_BEGIN, CLEAN_END, lock=_locked(path))
     if ER is not None and n:
-        ER.mark(str(appid), "clean_picture", n)
+        ER.mark(str(appid), "clean_picture", 1)
     log(f"чиста картинка: {n} параметрів у {path}")
 
 

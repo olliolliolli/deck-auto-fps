@@ -221,11 +221,18 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
-def hmean(vals):
+def hmean(vals, floor_frac=0.5):
     """Середній FPS як кадри ÷ час (гармонійне середнє вибірок FPS): звичайне mean(1000/кадр) завищене —
-    повільні кадри тривають довше, а важать у ньому як швидкі (аудит 0.92: +1,5 %)."""
+    повільні кадри тривають довше, а важать у ньому як швидкі (аудит 0.92: +1,5 %).
+    Кадри повільніші за 2× медіанний (FPS < floor_frac · медіана) — завантаження / підвантаження, не гра:
+    один кадр 0,05 FPS обвалив би гармонійне до нуля (R&C 01:01: медіана 39,9, гармонійне 0,2)."""
     v = [float(x) for x in vals if x is not None and float(x) > 0]
-    return len(v) / sum(1.0 / x for x in v) if v else 0.0
+    if not v:
+        return 0.0
+    if floor_frac:
+        lo = percentile(v, 0.5) * floor_frac
+        v = [x for x in v if x >= lo] or v
+    return len(v) / sum(1.0 / x for x in v)
 
 
 def window_stats(vals):

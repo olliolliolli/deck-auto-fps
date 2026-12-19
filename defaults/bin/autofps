@@ -116,27 +116,34 @@ if [ "$APPID" = 2694490 ] && [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1
 fi
 # --- правила рушіїв і уроки падінь (engine_rules.json + lessons.json): MAKO для гри вимкнено уроком
 #     (гра закривалась з ним), додаткові аргументи запуску (Cyberpunk: --launcher-skip). Відповідь —
-#     лише рядки MAKO=off <чому> / ARG=<аргумент> / NOTE=<текст>; будь-яка помилка = правил немає
+#     лише рядки MAKO=off <чому> / ARG=<аргумент> / NOTE=<текст>; будь-яка помилка = правил немає.
+#     MAKO=off діє і в безпечному режимі (гра падала з MAKO), аргументи — лише в звичайному
 ER_ARGS=()
-if [ "$MODE" != "safe" ] && [ -f "$DIR/engine_rules.py" ]; then
+if [ -f "$DIR/engine_rules.py" ]; then
   _mk=0; [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ] && _mk=1
   ER_OUT="$(AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout 5 python3 "$DIR/engine_rules.py" launch "$APPID" "$_mk" "$@" 2>>"$LOG")"
   if [ "$_mk" = 1 ] && printf '%s\n' "$ER_OUT" | grep -q '^MAKO=off'; then
     _l=":${VK_INSTANCE_LAYERS:-}:"
-    while [[ "$_l" == *":VK_LAYER_MAKO_render:"* ]]; do _l="${_l/:VK_LAYER_MAKO_render:/:}"; done
+    for _ly in VK_LAYER_MAKO_render VK_LAYER_MAKO_spatial_scaling; do
+      while [[ "$_l" == *":$_ly:"* ]]; do _l="${_l/:$_ly:/:}"; done
+    done
     _l="${_l#:}"; _l="${_l%:}"
     if [ -n "$_l" ]; then export VK_INSTANCE_LAYERS="$_l"; else unset VK_INSTANCE_LAYERS; fi
-    unset ENABLE_MAKO; export DISABLE_MAKO=1
+    unset ENABLE_MAKO ENABLE_MAKO_SPATIAL_SCALING MAKO_SPLIT_LAYER_CHAIN; export DISABLE_MAKO=1
     log "MAKO вимкнено для гри: $(printf '%s\n' "$ER_OUT" | sed -n 's/^MAKO=off //p' | head -1)"
     _MAKO_LESSON=1
   fi
-  while IFS= read -r _a; do
-    [ -n "$_a" ] && ER_ARGS+=("$_a")
-  done <<<"$(printf '%s\n' "$ER_OUT" | sed -n 's/^ARG=//p')"
+  if [ "$MODE" != "safe" ]; then
+    while IFS= read -r _a; do
+      [ -n "$_a" ] && ER_ARGS+=("$_a")
+    done <<<"$(printf '%s\n' "$ER_OUT" | sed -n 's/^ARG=//p')"
+  fi
   while IFS= read -r _n; do
     [ -n "$_n" ] && log "правило: $_n"
   done <<<"$(printf '%s\n' "$ER_OUT" | sed -n 's/^NOTE=//p')"
 fi
+# запас, якщо правила не відповіли (python / json зламано): Cyberpunk 2077 без REDlauncher, як до 0.92
+if [ -z "${ER_OUT:-}" ] && [ "$APPID" = "1091500" ] && [ "$MODE" != "safe" ]; then ER_ARGS=(--launcher-skip); fi
 if [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ]; then AUTOFPS_EXT_FG=1; AUTOFPS_FG_TOOL=mako; fi
 if [ -n "$LSFGVK_PROFILE$LSFGVK_CONFIG$LSFG_PROCESS" ] || [ "$ENABLE_LSFG" = "1" ]; then
   log "увага: у грі шар Lossless (Decky LSFG-VK) — AutoFPS його не підтримує й генерацію не враховує"
@@ -291,7 +298,19 @@ START=$(date +%s)
 # не виконувала дій після гри (журнал, роздільність 16:10, падіння). Тепер сигнал іде грі, а ми чекаємо.
 GAME_PID=""
 STEAM_SIG=0
-on_signal() { STEAM_SIG=1; [ -n "$GAME_PID" ] && kill -TERM "$GAME_PID" 2>/dev/null; log "сигнал від Steam — завершую гру"; }
+# як закінчилась сесія — для уроків падінь (плагін після гри: швидке закриття, код, сигнал Steam,
+# увімкнені цього запуску MAKO / FSR 4 / обмежувач OptiScaler). Немає цього файлу для сесії з
+# current.json — обгортка не дожила до кінця гри (зависання / примусове перезавантаження)
+write_exit() {  # $1 — код виходу гри (-1 — гра ще закривається)
+  local dur=$(( $(date +%s) - START )) fast=0
+  [ "$dur" -lt "$FAST_EXIT" ] && [ "$IS_LAUNCHER" = 0 ] && [ "$STEAM_SIG" = 0 ] && fast=1
+  printf '{"appid":"%s","session":"%s","started":%d,"t":%d,"dur":%d,"rc":%d,"steam_sig":%d,"fast":%d,"fast_exit_s":%d,"mode":"%s","mako":%d,"hlx":"%s","ll":%d}\n' \
+    "$APPID" "$AUTOFPS_SESSION" "$START" "$(date +%s)" "$dur" "$1" "$STEAM_SIG" "$fast" "$FAST_EXIT" "$MODE" \
+    "${EXT_FG:-0}" "$OPTI_METHOD" "${OPTI_LL:-0}" >"$CACHE/last_exit.json" 2>/dev/null
+}
+# вихід через меню Steam: попередній last_exit.json одразу (steam_sig=1) — якщо Steam доб'є обгортку
+# раніше за кінець гри, плагін не прийме звичайний вихід за зависання
+on_signal() { STEAM_SIG=1; write_exit -1; [ -n "$GAME_PID" ] && kill -TERM "$GAME_PID" 2>/dev/null; log "сигнал від Steam — завершую гру"; }
 trap on_signal TERM INT HUP
 # фонова команда в bash без job control стартує з ігнорованими SIGINT/SIGQUIT — повертаємо
 # стандартну реакцію (Steam зупиняє гру саме через SIGINT)
@@ -311,13 +330,7 @@ done
 trap - TERM INT HUP
 DUR=$(( $(date +%s) - START ))
 log "гра завершилась через ${DUR} с, код $RC"
-# --- як закінчилась сесія — для уроків падінь (плагін після гри: швидке закриття, код, сигнал Steam,
-#     увімкнені цього запуску MAKO / FSR 4 / обмежувач OptiScaler). Немає цього файлу для сесії з
-#     current.json — обгортка не дожила до кінця гри (зависання / примусове перезавантаження)
-_FAST=0; [ "$DUR" -lt "$FAST_EXIT" ] && [ "$IS_LAUNCHER" = 0 ] && _FAST=1
-printf '{"appid":"%s","session":"%s","started":%d,"t":%d,"dur":%d,"rc":%d,"steam_sig":%d,"fast":%d,"fast_exit_s":%d,"mode":"%s","mako":%d,"hlx":"%s","ll":%d}\n' \
-  "$APPID" "$AUTOFPS_SESSION" "$START" "$(date +%s)" "$DUR" "$RC" "$STEAM_SIG" "$_FAST" "$FAST_EXIT" "$MODE" \
-  "${EXT_FG:-0}" "$OPTI_METHOD" "${OPTI_LL:-0}" >"$CACHE/last_exit.json" 2>/dev/null
+write_exit "$RC"
 [ -f "$DIR/journal.py" ] && timeout 20 python3 "$DIR/journal.py" end "$APPID" "$DUR" "$RC" "$FAST_EXIT" >>"$LOG" 2>&1
 # --- після гри: роздільність у самій грі назад під екран консолі (16:10). Proton дописує
 #     реєстр уже після виходу гри (wineserver) — чекаємо, поки все закриється, у фоні,
@@ -341,7 +354,7 @@ fi
 # Знижуємо режим після ТРЬОХ поспіль (0.92; до того — двох). Окремі втручання (MAKO на Vulkan тощо)
 # вимикають уроки падінь уже після першого швидкого закриття — див. engine_rules.py
 FAST_FILE="$CFG/fast_$APPID"
-if [ "$DUR" -ge "$FAST_EXIT" ] || [ "$IS_LAUNCHER" = 1 ]; then
+if [ "$DUR" -ge "$FAST_EXIT" ] || [ "$IS_LAUNCHER" = 1 ] || [ "$STEAM_SIG" = 1 ]; then   # вихід через Steam — не падіння
   rm -f "$FAST_FILE" 2>/dev/null
 else
   FAST_N="$( { tr -cd '0-9' <"$FAST_FILE"; } 2>/dev/null | head -c 3)"

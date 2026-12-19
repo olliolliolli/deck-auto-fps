@@ -872,19 +872,30 @@ class Plugin:
                 signals = sorted((getattr(self, "_end_flags", {}) or {}).pop((appid, int(started)), set()))
                 if not ex:
                     signals.append("abnormal_end")      # обгортка не дописала кінець сесії
+                    # current.json цієї сесії лишився (обгортку вбили) — прибрати, інакше на старті плагіна
+                    # _stale_session_check записав би ту саму сесію вдруге з хибним «перезавантаженням»
+                    left = _load_json(CURRENT_FILE, None)
+                    if isinstance(left, dict) and str(left.get("appid")) == appid and                             (left.get("session") or "") == (cur.get("session") or "") and not self._detect_game():
+                        try:
+                            os.replace(CURRENT_FILE, LAST_GAME_FILE)
+                        except OSError:
+                            pass
                 else:
                     steam = int(ex.get("steam_sig") or 0)
+                    if steam and "uecc" in signals:
+                        signals.remove("uecc")           # вихід через Steam: звіт UE на закритті — не падіння
                     if int(ex.get("fast") or 0) and not steam and "abnormal_end" not in signals:
                         signals.append("fast_exit")
                     if int(ex.get("rc") or 0) in (134, 136, 139) and not steam:
                         signals.append("rc")             # SIGABRT / SIGFPE / SIGSEGV (код 128 + сигнал)
                     try:
                         import ue_tweaks as UE
-                        if "uecc" not in signals and UE.session_crash(appid, started, float(ex.get("t") or 0) or None):
+                        if not steam and "uecc" not in signals and                                 UE.session_crash(appid, started, float(ex.get("t") or 0) or None):
                             signals.append("uecc")
                     except Exception:  # noqa: BLE001
                         pass
                 msg = self._lessons_record(appid, started, cur, ex, sorted(set(signals)))
+                self._lessons_ck = None
                 if msg:
                     self._notify("AutoFPS: урок з падіння",
                                  msg + ". Повернути: меню AutoFPS → «Ще» → «Графіка ігор» → «Увімкнути для цієї гри»")
@@ -921,6 +932,10 @@ class Plugin:
             return None                          # обгортка жива — гра йде (плагін перезапустився посеред гри)
         appid, started = str(cur.get("appid")), float(cur.get("started") or 0)
         ex = self._last_exit_for(appid, started, str(cur.get("session") or ""))
+        # гонка: поки читали, обгортка нової гри могла записати свій current.json — перечитати перед перенесенням
+        now_cur = _load_json(CURRENT_FILE, None)
+        if not isinstance(now_cur, dict) or now_cur.get("pid") != cur.get("pid") or                 now_cur.get("started") != cur.get("started") or self._detect_game():
+            return None
         try:
             os.replace(CURRENT_FILE, LAST_GAME_FILE)
         except OSError:
@@ -1169,7 +1184,19 @@ class Plugin:
         try:
             import engine_rules as ER
             a = str(self._profile_app(appid) or "")
-            return {"appid": a, "items": ER.lessons_for(a)} if a else None
+            if not a:
+                return None
+            # з контекстом гри — видно й уроки класу (падало в інших іграх рушія), на які посилається тост;
+            # кеш на ~30 с: у циклі подій лише glob і читання json, exe рушія — тільки з кешу
+            ck = getattr(self, "_lessons_ck", None)
+            if ck and ck[0] == a and time.time() - ck[1] < 30:
+                return ck[2]
+            te = (_load_json(TUNE_FILE, {}) or {}).get(f"{a}:{(getattr(self, 'device', None) or {}).get('id')}") or {}
+            install = te.get("install") or H.load_game(a).get("install") or None
+            ctx = ER.context(a, install, None, adapter=str(te.get("engine") or ""), scan_ue="cache")
+            res = {"appid": a, "items": ER.lessons_for(a, ctx)}
+            self._lessons_ck = (a, time.time(), res)
+            return res
         except Exception:  # noqa: BLE001
             return None
 
@@ -1179,6 +1206,7 @@ class Plugin:
         try:
             import engine_rules as ER
             await self._blocking(ER.user_allow, str(appid), str(var), True)
+            self._lessons_ck = None
             if var == "ue5_tweak":
                 await self.ue5_enable_game(appid)
             decky.logger.info(f"уроки: {appid} — гравець увімкнув «{var}» для гри")
