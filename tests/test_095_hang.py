@@ -181,13 +181,27 @@ class Frozen(Base):
         p = self.plugin()
         p.appid, p.game_started = APP, 1000.0
         p.cur_info = {"appid": APP, "session": "9-1000", "ext_fg": 1}
-        p.hang_seen = True
+        p.hang_seen, p.hung = True, True          # висіла до кінця — вбили через Steam
         C.save_json(main.LAST_EXIT_FILE, {"appid": APP, "session": "9-1000", "started": 1001, "t": 1400,
                                           "dur": 399, "rc": 130, "steam_sig": 1, "fast": 0, "mako": 1})
         got = []
         p._lessons_record = lambda appid, started, cur, ex, signals: (got.append(signals), "")[1]
         p._lessons_end()
         self.assertEqual(got, [["hang"]])
+
+    def test_short_freeze_then_alive_no_hang(self):
+        # рев'ю 0.95: 20 с без кадрів (довге завантаження), потім гра жила — не зависання
+        p = self.plugin()
+        p.appid, p.game_started = APP, 1000.0
+        p.cur_info = {"appid": APP, "session": "9-1000"}
+        p.hang_seen, p.hung = True, False
+        p.reader.frozen_max = 20.0
+        C.save_json(main.LAST_EXIT_FILE, {"appid": APP, "session": "9-1000", "started": 1001, "t": 1900,
+                                          "dur": 899, "rc": 0, "steam_sig": 0, "fast": 0})
+        got = []
+        p._lessons_record = lambda appid, started, cur, ex, signals: (got.append(signals), "")[1]
+        p._lessons_end()
+        self.assertEqual(got, [[]])
 
     def test_hang_with_gtt_no_lesson_signals(self):
         p = self.plugin()

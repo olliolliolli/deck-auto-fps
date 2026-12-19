@@ -521,6 +521,7 @@ class Plugin:
         os.makedirs(LOG_DIR, exist_ok=True)
         os.makedirs(PROFILES_DIR, exist_ok=True)
         self._log_handler = _own_log_setup()
+        C.lock_log = decky.logger.warning          # проблеми із замком tune.json — у журнал плагіна
         self.device = detect_device()
         existed = os.path.exists(SETTINGS_FILE)
         saved = _load_json(SETTINGS_FILE, None)
@@ -1022,7 +1023,10 @@ class Plugin:
             return
         appid, started, cur = str(self.appid), float(self.game_started), dict(self.cur_info or {})
         gtt = bool(getattr(self, "gtt_hit", False))
-        hang = bool(getattr(self, "hang_seen", False))
+        # 0.95 (рев'ю): завмирання 15 с, після якого гра ожила (довге завантаження, лаунчер без кадрів), —
+        # не зависання. Справжні зависання R&C тривали до кінця сесії
+        rd = getattr(self, "reader", None)
+        hang = bool(getattr(self, "hung", False)) or float(getattr(rd, "frozen_max", 0.0) or 0.0) >= 60
 
         def job():
             try:
@@ -4562,7 +4566,7 @@ class Plugin:
             **{k: old[k] for k in ("tdp", "tdp_w", "tdp_fps", "eco", "gpu", "gpu_fail", "gpu_starved",
                                    "drop_pending", "fg_advice", "quiet", "quiet_turbo", "quiet_pair",
                                    "quiet_res", "quiet_res_off", "tdp_apu", "drop_seq", "up_n",
-                                   "quiet_res_check") if k in old},
+                                   "quiet_res_check", "mango_cap", "mako_cap_off") if k in old},
             "base": base, "mult": mult,
             "native_p10": round(self.native_p10, 1),
             "device": self.device["id"], "updated": int(time.time()),
@@ -5225,7 +5229,9 @@ class Plugin:
             self.sm_frames = getattr(self, "sm_frames", []) + [(now, *f) for f in getattr(self.reader, "frames", [])]
         self.reader.frames = []
         if getattr(self, "hung", False):
-            # 0.95: гра зависла — ні замірів, ні рішень (живлення, ліміт, графіка, тихий режим), поки кадри не оживуть
+            # 0.95: гра зависла — ні замірів, ні рішень (живлення, ліміт, графіка, тихий режим), поки кадри не оживуть.
+            # Захист від перегріву — лишається (завмирання може бути хибним, а живлення — на max після проби)
+            T("перегрів", self._thermal_tick, now)
             self.message = "Гра не відповідає (кадри завмерли) — AutoFPS чекає"
             return
         self._trim(now)

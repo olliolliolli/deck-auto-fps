@@ -103,7 +103,8 @@ def start_cap(appid, ext_fg):
     """Ліміт MangoHud (справжні кадри гри) на цей запуск — той, який виставить плагін. 0 — без нього.
     MangoHud перечитує файл при кожній зміні й перезапускає журнал — посеред гри це валило ігри."""
     s = settings_for(str(appid))
-    saved = (load_json(GAMES_FILE, {}).get(str(appid)) or {})
+    games = load_json(GAMES_FILE, {}) or {}
+    saved = (games.get(str(appid)) or {})
     if not s.get("enabled", True):
         return 0
     if not ext_fg and not saved.get("mango_cap"):
@@ -136,7 +137,10 @@ def start_cap(appid, ext_fg):
         return max(1, min(int(mode), max_hz // mult))
     if mode == "vrr":
         return max_hz // mult
-    return int(saved.get("base") or 0)
+    # 0.95: у тихому режимі рівень пишеться під окремим ключем (<appid>@quiet / @max_quiet)
+    q = quiet_for(s, saved)
+    lvl = (games.get(f"{appid}@{q}") or {}) if q != "off" else {}
+    return int(lvl.get("base") or saved.get("base") or 0)
 
 
 def lock_files(paths):
@@ -278,6 +282,22 @@ def _flock(lock_path, timeout):
             _t.sleep(0.02)
 
 
+try:
+    import fcntl as _fcntl_probe  # noqa: F401
+    _HAVE_FCNTL = True
+except ImportError:                                # Windows (тести)
+    _HAVE_FCNTL = False
+
+
+def lock_log(msg):
+    """Журнал проблем із замком tune.json; плагін підміняє на decky.logger.warning."""
+    try:
+        import sys
+        sys.stderr.write(msg + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @contextlib.contextmanager
 def tune_lock(path=None, timeout=None):
     """Замок на load-modify-save tune.json (і для потоків, і між процесами). Спершу flock (обмежене
@@ -287,13 +307,19 @@ def tune_lock(path=None, timeout=None):
         timeout = 0.3 if _threading.current_thread() is _threading.main_thread() else 3.0
     depth = getattr(_tune_local, "depth", 0)
     fd = _flock((path or TUNE_FILE) + ".lock", timeout) if depth == 0 else None
-    _TUNE_RLOCK.acquire()
+    if depth == 0 and fd is None and _HAVE_FCNTL:
+        lock_log("tune.json: не дочекався замка між процесами — пишу без нього")
+    # без безмежного очікування: потік, що застряг у ядрі (D) посеред запису, не має повісити цикл подій
+    got = _TUNE_RLOCK.acquire(timeout=5.0 if _threading.current_thread() is _threading.main_thread() else 30.0)
+    if not got:
+        lock_log("tune.json: замок зайнятий надто довго — пишу без нього")
     _tune_local.depth = depth + 1
     try:
         yield
     finally:
         _tune_local.depth = depth
-        _TUNE_RLOCK.release()
+        if got:
+            _TUNE_RLOCK.release()
         if fd is not None:
             try:
                 import fcntl

@@ -27,7 +27,8 @@ RULES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine_ru
 VARS = ("ue5_tweak", "clean_picture", "intro_skip", "hlx", "ll", "mako", "force_ini", "graphics_up")
 # порядок повернення після падіння: спершу найменш підозріле
 RETEST_ORDER = ("intro_skip", "clean_picture", "graphics_up", "force_ini", "mako", "hlx", "ue5_tweak", "ll")
-STRONG = ("uecc", "coredump", "fast_exit")      # слабкі сигнали (abnormal_end, rc) класових уроків не дають
+STRONG = ("uecc", "coredump", "fast_exit")
+NO_CONFIRM = {"hang", "fast_exit0"}             # самі по собі не підтверджують пункт на повторній перевірці      # слабкі сигнали (abnormal_end, rc) класових уроків не дають
 # слабкі: abnormal_end (обгортка не дописала кінець), rc (код падіння), hang (кадри завмерли ≥ 15 с, 0.95),
 # fast_exit0 (швидке закриття з кодом 0 — часто сам гравець, 0.95)
 CLASS_CONFIRM_GAMES = 2                          # стільки РІЗНИХ ігор — і урок діє на весь клас
@@ -425,10 +426,6 @@ def allowed(appid, var, ctx=None, rules=None):
         if rt and rt[0] == var:
             return True, "повертаю на перевірку (по одному за запуск)", True
         return False, off.get("why", "гра падала з цим"), False
-    watch = (g.get("watch") or {}).get(var)
-    if watch and not mine:
-        # 0.95: двічі слабкий сигнал (зависання / обірвана сесія) з тими самими змінами — нагляд, не вимкнення
-        return True, watch.get("why", "на пробі: гра зависала з цим"), True
     if ctx is not None and not mine:
         cl = (d["classes"].get(scope_key(ctx)) or {}).get(var) or {}
         games = sorted(a for a in (cl.get("games") or {}) if a != appid)
@@ -445,6 +442,11 @@ def allowed(appid, var, ctx=None, rules=None):
             return False, "правило: " + ", ".join(rules.ids)[:80], False
         if lvl == "probation":
             return True, "правило: під наглядом", True
+    watch = (g.get("watch") or {}).get(var)
+    if watch and not mine:
+        # 0.95: двічі слабкий сигнал (зависання / обірвана сесія) з тими самими змінами — нагляд, не вимкнення.
+        # Перевіряється останнім: класові уроки й правила суворіші (рев'ю 0.95)
+        return True, watch.get("why", "на пробі: гра зависала з цим"), True
     return True, "", False
 
 
@@ -465,6 +467,8 @@ def record_session(appid, ctx, active, signals, build=""):
         g["build"] = build
     strong = [s for s in (signals or []) if s in STRONG]
     rt = list(g.get("retest") or [])
+    # «зависла» / швидкий вихід з кодом 0 — надто слабко, щоб назвати винуватцем пункт на повторній перевірці
+    rt_hit = bool(rt and rt[0] in act) and not set(signals or []) <= NO_CONFIRM
     if not signals:
         g["clean"] = ((g.get("clean") or []) + [{"t": now, "vars": act}])[-5:]
         if g.get("watch"):                            # чистий запуск з пунктом на нагляді — нагляд знято
@@ -498,7 +502,7 @@ def record_session(appid, ctx, active, signals, build=""):
     # відеопам'ять R&C 19.12, обірвана сесія) самі MAKO / FSR 4 не вимикають — лише нагляд (watch)
     prev_strong = any(s in STRONG for s in (prev_crash.get("sig") or []))
     repeat = same and prev_strong
-    if not strong and not (rt and rt[0] in act) and not repeat:
+    if not strong and not rt_hit and not repeat:
         # слабкий сигнал (зависання / перезавантаження, код виходу) діє лише з повтором — той самий набір
         # підозр у попередньому падінні — або для пункту, що повертається на перевірку (0.92: R&C 19.12 —
         # причиною було трасування, а не MAKO / FSR 4)
@@ -508,7 +512,7 @@ def record_session(appid, ctx, active, signals, build=""):
                 w[v] = {"t": now, "why": f"на пробі: гра двічі не завершилась нормально з цим ({', '.join(signals)})"}
         C.save_json(lessons_file(), d)
         return ""
-    if rt and rt[0] in act:
+    if rt_hit:
         culprit = rt[0]                               # упала саме після повернення — винуватця знайдено
         offd[culprit] = {"t": now, "state": "confirmed", "why": f"гра впала після повернення ({', '.join(signals)})"}
         g["retest"] = rt[1:]
