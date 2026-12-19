@@ -55,6 +55,12 @@ class FakePw:
     def label(self, i):
         return "—" if i is None else self.key(i)
 
+    snap = None
+
+    def snapshot(self):
+        # як справжній PowerCtl.snapshot(): рядки steamosctl, турбо — «enabled» / «disabled»
+        return dict(self.snap or {"profile": "low-power", "boost": "enabled"})
+
 
 def plugin(quiet="max_quiet", now=None):
     now = now or time.time()
@@ -228,7 +234,7 @@ class Priority(unittest.TestCase):
             self.assertTrue(q._quiet_tune_tick(25.0))
         self.assertEqual(q.sets[-1][0], 1)                    # без турбо: «Збалансований»
         self.assertEqual(q.games["7"]["quiet_pair"]["pw"], "p:balanced:n")
-        self.assertNotIn("quiet_res", q.games["7"])           # графіка під нову сходинку — від рідної
+        self.assertEqual(q.games["7"]["quiet_res"], "1440x900")   # 900p лишається — без коливань між запусками
         self.assertNotIn("history", entry2)
         self.assertNotIn("converged", entry2)
 
@@ -317,9 +323,10 @@ class PerGameAndMigration(unittest.TestCase):
         p.games["7"] = {"quiet": "off", "quiet_res": "1440x900"}
         self.assertEqual(p._quiet(), "off")
         self.assertEqual(p._tdp_top(), 4)
-        self.assertIsNone(C.quiet_res_for("7", p.settings, p.games, manual="", external=False))
+        self.assertIsNone(C.quiet_res_for("7", p.settings, p.games, manual="", external=False, applied=True))
         p.games["7"].pop("quiet")
-        self.assertEqual(C.quiet_res_for("7", p.settings, p.games, manual="", external=False), "1440x900")
+        self.assertEqual(C.quiet_res_for("7", p.settings, p.games, manual="", external=False, applied=True),
+                         "1440x900")
 
     def test_set_game_quiet_callable(self):
         import asyncio
@@ -371,11 +378,12 @@ class PerGameAndMigration(unittest.TestCase):
 class Resolution900(unittest.TestCase):
     def test_quiet_res_rules(self):
         s, g = {"quiet": "max_quiet"}, {"7": {"quiet_res": "1440x900"}, "8": {}}
-        self.assertEqual(C.quiet_res_for("7", s, g, manual="", external=False), "1440x900")   # вимоглива
-        self.assertIsNone(C.quiet_res_for("8", s, g, manual="", external=False))             # невимоглива — рідна
-        self.assertIsNone(C.quiet_res_for("7", s, g, manual="1280x800", external=False))     # вибір гравця
-        self.assertIsNone(C.quiet_res_for("7", s, g, manual="", external={"w": 3840}))      # ТВ — не чіпаємо
-        self.assertIsNone(C.quiet_res_for("7", {"quiet": "off"}, g, manual="", external=False))
+        ap = {"7", "8"}
+        self.assertEqual(C.quiet_res_for("7", s, g, manual="", external=False, applied=ap), "1440x900")  # вимоглива
+        self.assertIsNone(C.quiet_res_for("8", s, g, manual="", external=False, applied=ap))  # невимоглива — рідна
+        self.assertIsNone(C.quiet_res_for("7", s, g, manual="1280x800", external=False, applied=ap))  # вибір гравця
+        self.assertIsNone(C.quiet_res_for("7", s, g, manual="", external={"w": 3840}, applied=ap))   # ТВ — не чіпаємо
+        self.assertIsNone(C.quiet_res_for("7", {"quiet": "off"}, g, manual="", external=False, applied=ap))
 
     def test_res_ok_only_on_big_panel(self):
         p = plugin("max_quiet")
@@ -458,6 +466,448 @@ class LogFixes(unittest.TestCase):
         txt = " ".join(lg.output)
         self.assertIn("середнє нижче цілі", txt)
         self.assertNotIn("середнє тримає", txt)
+
+
+def windows(p, now, n, fps=40.0):
+    """n рівних 12-секундних вікон підбору живлення (справжній _tdp_tick)."""
+    for k in range(n):
+        t = now + k * 13
+        p.tdp_last = 0.0
+        p.tdp_samples = [(t - 11 + i, fps) for i in range(12)]
+        p._tdp_tick(t)
+
+
+def descender(now):
+    """max_quiet від батареї: справжній _tdp_tick без потоку io й телеметрії."""
+    p = plugin("max_quiet", now)
+    p.phase = "manual"
+    p._vrr = lambda: False
+    p._thermal_tick = lambda now: None
+    p._tdp_watts_record = lambda: None
+    p._smooth_power = lambda: "good"
+    p._run_io = lambda fn: None
+    p.tdp_check_t = now + 10 ** 6
+    p.mult = 1
+    p.sfg = 0
+    p.sm_power_t = now - 1000
+    return p
+
+
+class ReviewC1HoldOnly(unittest.TestCase):
+    """С1: знімок low-power з турбо «enabled» — це сходинка 0, стеля гравця не піднімає."""
+
+    def test_low_power_snapshot_with_boost_enabled(self):
+        p = plugin("max_quiet")
+        p.pw.snap = {"profile": "low-power", "boost": "enabled"}
+        self.assertEqual(p._tdp_current_index(), 0)                # справжній _tdp_current_index
+        p.pw.snap = {"profile": "balanced", "boost": "enabled"}
+        self.assertEqual(p._tdp_current_index(), 2)                # турбо-двійник є — турбо порівнюємо
+        p.pw.snap = {"profile": "custom", "boost": "enabled"}
+        self.assertIsNone(p._tdp_current_index())
+
+    def test_charger_low_power_player_not_raised(self):
+        p = plugin("max_quiet")
+        p.settings.update(stable_mode=False, auto_tdp="battery")
+        p.ac = True                                                # зарядка: живленням не керуємо
+        p._run_io = lambda fn: fn()
+        p._on_loop = lambda fn: fn()
+        p.pw.snap = {"profile": "low-power", "boost": "enabled"}
+        p._tdp_begin()
+        self.assertEqual((p.sets, p.tdp_state), ([], "off"))       # не 15 Вт — лишився low-power гравця
+
+    def test_ceiling_only_lowers(self):
+        p = plugin("max_quiet")
+        p.settings.update(stable_mode=False, auto_tdp="battery")
+        p.ac = True
+        p._run_io = lambda fn: fn()
+        p._on_loop = lambda fn: fn()
+        p.pw.snap = {"profile": "custom", "boost": "enabled"}      # невідомий профіль — не чіпаємо
+        p._tdp_begin()
+        self.assertEqual(p.sets, [])
+        p._quiet_hold_pending = False
+        p.pw.snap = {"profile": "performance", "boost": "enabled"}
+        p._tdp_begin()
+        self.assertEqual((p.sets[-1][0], p.tdp_state), (1, "max"))  # вище стелі — знижуємо до неї
+
+    def test_tuning_on_charger_measures_at_quiet_level(self):
+        p = plugin("max_quiet")
+        p.settings.update(stable_mode=False, auto_tdp="battery")
+        p.ac, p.tuning = True, True
+        p._vrr = lambda: False
+        with mock.patch.object(main, "_save_json"):
+            p._tdp_begin()
+        self.assertEqual((p.tdp_state, p.sets[-1][0]), ("max", 1))   # підбір графіки — на рівні тихого режиму
+        q = plugin("max_quiet")
+        q.settings.update(stable_mode=False, auto_tdp="battery")
+        q.ac, q.tuning = True, True
+        q._vrr = lambda: True                                        # VRR — профіль гравця, як раніше
+        q._run_io = lambda fn: None
+        q._tdp_begin()
+        self.assertEqual((q.sets, q.tdp_state), ([], "off"))
+
+
+class ReviewC2ProbeDescent(unittest.TestCase):
+    """С2: пара підбору графіки (15 Вт) — пробна; наступний запуск спускається нижче."""
+
+    def test_light_game_reaches_low_power(self):
+        now = time.time()
+        t = plugin("max_quiet", now)
+        t.tuning = True
+        with mock.patch.object(main, "_save_json"):
+            t._tdp_begin()                                         # сесія підбору графіки
+        self.assertTrue(t.games["7"]["quiet_pair"]["probe"])
+        p = descender(now)
+        p.games = t.games
+        self.assertEqual(p._tdp_wanted(), "auto")
+        with mock.patch.object(main, "_save_json"):
+            p._tdp_begin()
+            self.assertEqual((p.tdp_state, p.sets[-1][0]), ("descending", 1))
+            windows(p, now, 3)                                     # 3 рівні вікна — сходинка нижче
+            self.assertEqual(p.tdp_cur, 0)
+            windows(p, now + 100, 3)
+        self.assertEqual(p.tdp_state, "settled")
+        pair = p.games["7"]["quiet_pair"]
+        self.assertEqual(pair["pw"], "p:low-power:n")              # легка гра — «Тихий»
+        self.assertNotIn("probe", pair)
+
+    def test_checked_pair_does_not_descend(self):
+        p = descender(time.time())
+        p.games["7"] = {"quiet_pair": {"pw": "p:balanced:n", "lvl": 3, "dev": "legion_go_s"}}
+        p._tdp_begin()
+        self.assertEqual(p.tdp_state, "settled")
+
+    def test_failed_descent_returns_up_without_quiet_fail(self):
+        p = plugin("max_quiet")
+        p.games["7"] = {"quiet_pair": {"pw": "p:balanced:n", "lvl": 3, "dev": "legion_go_s", "probe": True}}
+        p.tdp_state, p.tdp_cur, p.quiet_gfx_can = "descending", 0, True
+        marks = []
+        p._quiet_mark = lambda kind, detail: marks.append(kind)
+        with mock.patch.object(main, "_save_json"):
+            self.assertTrue(p._tdp_rescue())
+        self.assertEqual(marks, [])                                # графіку не знижуємо
+        self.assertEqual((p.sets[-1][0], p.tdp_state), (1, "settled"))
+        self.assertFalse(p.quiet_temp)
+        self.assertEqual(p.games["7"]["quiet_pair"]["pw"], "p:balanced:n")
+        self.assertNotIn("probe", p.games["7"]["quiet_pair"])     # перевірено: наступного разу — без спуску
+
+
+class ReviewC3QuietFailCleared(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.tf = os.path.join(self.tmp, "tune.json")
+        for pt in (mock.patch.object(main, "TUNE_FILE", self.tf),
+                   mock.patch.object(main, "GAMES_FILE", os.path.join(self.tmp, "games.json")),
+                   mock.patch.object(main, "CFG_DIR", self.tmp)):
+            pt.start()
+            self.addCleanup(pt.stop)
+        main._save_json(self.tf, {"7:legion_go_s": {"level": 5, "steps": 12, "applied_level": 5, "converged": True,
+                                                    "quiet_fail": [4, 5], "quiet_hot": 2},
+                                  "8:legion_go_s": {"level": 2, "converged": True, "quiet_fail": [2]}})
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_retune(self):
+        import asyncio
+        p = plugin("max_quiet")
+        p.device["start_level"] = 4
+        p.appid = None
+        self.assertTrue(asyncio.run(p.retune("7"))["ok"])
+        e = main._load_json(self.tf, {})["7:legion_go_s"]
+        self.assertNotIn("quiet_fail", e)
+        self.assertNotIn("quiet_hot", e)
+
+    def test_set_game_resolution(self):
+        import asyncio
+        p = plugin("max_quiet")
+        asyncio.run(p.set_game_resolution(7, "1280x800"))
+        self.assertNotIn("quiet_fail", main._load_json(self.tf, {})["7:legion_go_s"])
+
+    def test_ladder_change(self):
+        e = {"ladder_sig": "12:False:hh2:[1920, 1200]:gpu", "quiet_fail": [3], "history": [1]}
+        AT.ladder_reset(e, "10:False:hh2:[1440, 900]:gpu")
+        self.assertNotIn("quiet_fail", e)
+        e2 = {"ladder_sig": "s", "quiet_fail": [3]}
+        AT.ladder_reset(e2, "s")
+        self.assertEqual(e2["quiet_fail"], [3])                    # драбина та сама — позначки лишаються
+
+    def test_mode_change_clears_all(self):
+        p = plugin("max_quiet")
+        p.phase = "idle"
+        p._run_io = lambda fn: fn()                                # у потоці io
+        p._after_setting("quiet", "quiet")
+        t = main._load_json(self.tf, {})
+        for k in ("7:legion_go_s", "8:legion_go_s"):
+            self.assertNotIn("quiet_fail", t[k])
+            self.assertNotIn("converged", t[k])
+        self.assertNotIn("quiet_hot", t["7:legion_go_s"])
+        self.assertEqual(t["7:legion_go_s"]["level"], 5)
+
+
+class ReviewC4Migration(unittest.TestCase):
+    def test_eco_trial_cancelled_and_lowres_dropped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sf, tf, gf = (os.path.join(tmp, n) for n in ("s.json", "t.json", "g.json"))
+            main._save_json(tf, {"7:legion_go_s": {"applied_level": 6, "level": 6, "eco_min": 6, "converged": True},
+                                 "9:legion_go_s": {"applied_level": 3, "level": 3, "track": "lowres"}})
+            main._save_json(gf, {"7": {"eco": {"state": "trial", "from_level": 4, "to_level": 6,
+                                               "from_tdp": {"legion_go_s:bat:40": "p:performance:n"}},
+                                       "tdp": {"legion_go_s:ac:40": "p:performance:b"}},
+                                 "8": {"eco": {"state": "kept", "from_level": 1}}})
+            p = main.Plugin.__new__(main.Plugin)
+            p.settings = {**main.DEFAULT_SETTINGS, "quiet": "off"}
+            with mock.patch.object(main, "SETTINGS_FILE", sf), mock.patch.object(main, "TUNE_FILE", tf), \
+                    mock.patch.object(main, "GAMES_FILE", gf):
+                p._migrate_quiet()
+            g, t = main._load_json(gf, {}), main._load_json(tf, {})
+        self.assertNotIn("eco", g["7"])
+        self.assertEqual(g["7"]["tdp"], {"legion_go_s:ac:40": "p:performance:b",
+                                         "legion_go_s:bat:40": "p:performance:n"})   # живлення як до економу
+        self.assertEqual(g["8"]["eco"]["state"], "kept")           # підтверджений економ — не чіпаємо
+        self.assertEqual(t["7:legion_go_s"]["level"], 4)
+        self.assertNotIn("eco_min", t["7:legion_go_s"])
+        self.assertNotIn("track", t["9:legion_go_s"])
+
+    def test_eco_trial_resets_quiet_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tf = os.path.join(tmp, "t.json")
+            main._save_json(tf, {"7:legion_go_s": {"level": 2, "steps": 12}})
+            p = plugin("max_quiet")
+            p.games = {"7": {"quiet_pair": {"pw": "p:balanced:n", "dev": "legion_go_s"}}}
+            with mock.patch.object(main, "TUNE_FILE", tf), mock.patch.object(main, "GAMES_FILE",
+                                                                             os.path.join(tmp, "g.json")):
+                p._eco_trial("7", {"steps": 1})
+        self.assertNotIn("quiet_pair", p.games["7"])
+
+
+class ReviewC5RevertAll(unittest.TestCase):
+    def test_quiet_res_reverted_before_drop(self):
+        import intro as IN
+        import ue_tweaks as UE
+        with tempfile.TemporaryDirectory() as tmp:
+            gf = os.path.join(tmp, "games.json")
+            main._save_json(gf, {"7": {"quiet_res": "1440x900"}, "8": {"base": 40}})
+            seen = []
+
+            def fake_run(a, args, log=print, restore=False, final=False, **k):
+                seen.append((a, restore, final, main._load_json(gf, {})[a].get("quiet_res")))
+                return 1
+            p = plugin("max_quiet")
+            p.appid = None
+            p.games = {"7": {"quiet_res": "1440x900"}}
+            p._detect_game = lambda: None
+            p._on_loop = lambda fn: fn()
+            pts = [mock.patch.object(main.H, "game_file", lambda a: os.path.join(tmp, "hlx", f"{a}.json")),
+                   mock.patch.object(UE, "STATE_FILE", os.path.join(tmp, "ue.json")),
+                   mock.patch.object(UE, "UNITY_STATE", os.path.join(tmp, "unity.json")),
+                   mock.patch.object(IN, "STATE_FILE", os.path.join(tmp, "intro.json")),
+                   mock.patch.object(main, "TUNE_FILE", os.path.join(tmp, "tune.json")),
+                   mock.patch.object(main, "GAMES_FILE", gf),
+                   mock.patch.object(main, "MAKO_CAP_FILE", os.path.join(tmp, "mako.json")),
+                   mock.patch.object(main.LEG, "games_dir", lambda: os.path.join(tmp, "none")),
+                   mock.patch.object(RF, "run", fake_run)]
+            for pt in pts:
+                pt.start()
+            try:
+                r = p._revert_all_sync()
+            finally:
+                for pt in pts:
+                    pt.stop()
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(seen, [("7", True, True, "1440x900")])  # відкат — поки quiet_res ще в games.json
+            self.assertNotIn("quiet_res", main._load_json(gf, {})["7"])
+        self.assertNotIn("quiet_res", p.games["7"])
+        self.assertIn("autofps_quiet_res", p.emits)
+
+
+class ReviewResFix(unittest.TestCase):
+    """Середні (1), (2), (4): res_fix і 1440×900 — лише замість більшої, без відкату поки діє, лише наша."""
+    REG = ('[Software\\\\Game\\\\Graphics] 1\n'
+           '"FullscreenWidth"=dword:{w:08x}\n'
+           '"FullscreenHeight"=dword:{h:08x}\n')
+
+    def setUp(self):
+        import shutil
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.drm = os.path.join(self.tmp, "drm")
+        for name, st, mode in (("card0-eDP-1", "connected", "1920x1200"), ("card0-DP-2", "disconnected", "")):
+            os.makedirs(os.path.join(self.drm, name))
+            with open(os.path.join(self.drm, name, "status"), "w") as f:
+                f.write(st)
+            with open(os.path.join(self.drm, name, "modes"), "w") as f:
+                f.write(mode)
+        self.compat = os.path.join(self.tmp, "compat")
+        os.makedirs(os.path.join(self.compat, "pfx"))
+        self.cfg = os.path.join(self.tmp, "cfg")
+        os.makedirs(self.cfg)
+        self.files = {n: os.path.join(self.cfg, n) for n in ("settings.json", "games.json", "steam.json")}
+        C.save_json(self.files["settings.json"], {"quiet": "max_quiet"})
+        self.games({"7": {"quiet_res": "1440x900"}})
+        C.save_json(self.files["steam.json"], ["7"])
+        for pt in (mock.patch.object(C, "CFG_DIR", self.cfg),
+                   mock.patch.object(C, "SETTINGS_FILE", self.files["settings.json"]),
+                   mock.patch.object(C, "GAMES_FILE", self.files["games.json"]),
+                   mock.patch.object(C, "QUIET_STEAM_FILE", self.files["steam.json"]),
+                   mock.patch.object(RF, "QUIET_MARK", os.path.join(self.cfg, "mark.json"))):
+            pt.start()
+            self.addCleanup(pt.stop)
+
+    def games(self, g):
+        C.save_json(self.files["games.json"], g)
+
+    def reg(self, w=None, h=None):
+        p = os.path.join(self.compat, "pfx", "user.reg")
+        if w:
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(self.REG.format(w=w, h=h))
+        with open(p, encoding="utf-8") as f:
+            txt = f.read()
+        import re
+        return tuple(int(x, 16) for x in re.findall(r"dword:([0-9a-f]{8})", txt))
+
+    def run_rf(self, restore=False, final=False):
+        RF.run("7", [], drm=self.drm, compat=self.compat, log=lambda m: None, restore=restore, final=final)
+
+    def test_only_replaces_bigger(self):
+        self.assertIsNone(RF.target_for(1280, 800, (1920, 1200), quiet=(1440, 900)))   # 1280×800 гравця
+        self.assertEqual(RF.target_for(1680, 1050, (1920, 1200), quiet=(1440, 900)), (1440, 900))
+
+    def test_session_keeps_900p_while_active_and_reverts_only_ours(self):
+        self.reg(1920, 1200)
+        self.run_rf()
+        self.assertEqual(self.reg(), (1440, 900))
+        self.run_rf(restore=True)                                  # після сесії — тихий режим ще діє
+        self.assertEqual(self.reg(), (1440, 900))
+        self.games({"7": {"quiet_res": "1440x900", "quiet": "off"}})   # вимкнено для гри
+        self.run_rf(restore=True)
+        self.assertEqual(self.reg(), (1920, 1200))                 # наше 1440×900 — назад
+        self.reg(1440, 900)                                        # тепер 1440×900 вибрав сам гравець
+        self.run_rf(restore=True)
+        self.run_rf()
+        self.assertEqual(self.reg(), (1440, 900))                  # не наше — не стираємо
+
+    def test_player_resolution_in_resolution_json_kept(self):
+        self.reg(1920, 1200)
+        self.run_rf()
+        C.save_json(os.path.join(self.cfg, "resolution.json"), {"7": "1440x900"})
+        self.run_rf(restore=True, final=True)
+        self.assertEqual(self.reg(), (1440, 900))
+
+    def test_revert_all_final(self):
+        self.reg(1920, 1200)
+        self.run_rf()
+        self.run_rf(restore=True, final=True)                      # «Повернути все» — навіть коли діє
+        self.assertEqual(self.reg(), (1920, 1200))
+
+    def test_steam_override_not_ours(self):
+        C.save_json(self.files["steam.json"], [])                  # у Steam своя роздільність гравця
+        self.assertIsNone(C.quiet_res_for("7", external=False))
+        self.reg(1920, 1200)
+        self.run_rf()
+        self.assertEqual(self.reg(), (1920, 1200))
+
+
+class ReviewMedium(unittest.TestCase):
+    def test_native_choice_turns_900p_off(self):
+        import asyncio
+        with tempfile.TemporaryDirectory() as tmp:
+            p = plugin("max_quiet")
+            p.games = {"7": {"quiet_res": "1440x900", "quiet_pair": {"pw": "p:balanced:n"}}}
+            with mock.patch.object(main, "TUNE_FILE", os.path.join(tmp, "t.json")), \
+                    mock.patch.object(main, "GAMES_FILE", os.path.join(tmp, "g.json")), \
+                    mock.patch.object(main, "CFG_DIR", tmp):
+                asyncio.run(p.set_game_resolution(7, "Default"))
+        self.assertTrue(p.games["7"]["quiet_res_off"])
+        self.assertNotIn("quiet_res", p.games["7"])
+        self.assertFalse(p._quiet_res_ok())                        # більше не пропонуємо 1440×900
+        self.assertIsNone(C.quiet_res_for("7", p.settings, {"7": {"quiet_res": "1440x900", "quiet_res_off": True}},
+                                          manual="", external=False, applied=True))
+        p._level_key = lambda: "7"
+        p.native_p10, p._fg_next = 40.0, (lambda appid, m: None)
+        with mock.patch.object(main, "_save_json"):
+            p._remember()
+        self.assertTrue(p.games["7"]["quiet_res_off"])             # _remember не губить вибір гравця
+
+    def test_steam_applied_reported_by_ui(self):
+        import asyncio
+        p = plugin("max_quiet")
+        p.games = {"7": {"quiet_res": "1440x900"}, "8": {"quiet_res": "1440x900"}}
+        saved = []
+        p._run_io = lambda fn: fn()
+        with mock.patch.object(main, "_save_json", lambda path, data: saved.append((path, data))):
+            self.assertTrue(asyncio.run(p.quiet_res_applied(["7"])))
+        self.assertEqual(saved, [(C.QUIET_STEAM_FILE, ["7"])])
+        self.assertTrue(p._quiet_res_active())
+        p.appid = "8"
+        self.assertFalse(p._quiet_res_active())                    # гравець має в Steam свою — не 900p
+        with mock.patch.object(main, "_load_json", lambda path, d: {}):
+            self.assertEqual(set(p._quiet_res_map(external=False)), {"7", "8"})   # що поставити — усім
+
+    def test_tune_tick_smooth_since_power_step(self):
+        now = time.time()
+        p = plugin("max_quiet", now)
+        p.tuning, p.tdp_state, p.tdp_cur = True, "max", 1
+        p.tm_saved_n, p.tm_gpu = 6, [97.0] * 5
+        p.game_started, p.sm_power_t = now - 600, now - 30
+        p._tune_entry = lambda appid=None: {"steps": 12, "level": 3, "applied_level": 3}
+        since = []
+        p._smooth = lambda t, span=None: (since.append(t), {})[1]
+        p._quiet_tune_tick(41.0)
+        self.assertEqual(since, [now - 30])                        # плавність — з останньої зміни живлення
+
+    def test_hot_marks_capped_per_game(self):
+        entry = {"steps": 12, "level": 3, "applied_level": 3, "quiet_hot": 1}
+        p = plugin("max_quiet")
+        p._run_io = lambda fn: fn()
+        p._on_loop = lambda fn: fn()
+        p._tune_entry = lambda appid=None: entry
+        p._modify_tune = lambda appid, fn: (fn(entry), True)[1]
+        p._fg_advise = lambda *a: None
+        p.games["7"] = {"quiet_res": "1440x900"}
+        p._quiet_mark("hot", "APU 79 °C")
+        self.assertEqual((entry["quiet_fail"], entry["quiet_hot"]), ([3], 2))
+        entry.update(level=4, applied_level=4)
+        p.quiet_marked = set()
+        p._quiet_mark("hot", "APU 79 °C")
+        self.assertEqual((entry["quiet_fail"], entry["quiet_hot"]), ([3], 2))   # третьої позначки немає
+        p.quiet_marked = set()
+        p._quiet_mark("fps", "не тримає")                          # FPS — без ліміту
+        self.assertEqual(entry["quiet_fail"], [3, 4])
+
+    def test_hot_mark_in_tuning_counted_once(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            tf = os.path.join(tmp, "tune.json")
+            p = plugin("max_quiet", now)
+            p.tuning, p.sfg, p.quiet_tune_mark = True, 0, "hot"
+            main._save_json(tf, {p._tune_key(): {"applied_level": 3, "level": 3}})
+            with mock.patch.object(main, "TUNE_FILE", tf):
+                p._record_tune(41.0)
+                p._record_tune(41.0)                               # замір щохвилини — рахуємо раз
+                e = main._load_json(tf, {})[p._tune_key()]
+                self.assertEqual((e["quiet_fail"], e["quiet_hot"]), ([3], 1))
+                main._save_json(tf, {p._tune_key(): {"applied_level": 5, "level": 5, "quiet_hot": 2}})
+                p._record_tune(41.0)
+                self.assertNotIn("quiet_fail", main._load_json(tf, {})[p._tune_key()])
+
+
+class ReviewMinor(unittest.TestCase):
+    def test_target_40_only_quiet_vrr_handheld(self):
+        dev = {"quality_target": 47, "vrr": True}
+        s = {"mode": "vrr", "bat_mode": "same", "quiet": "max_quiet", "last_fg_mult": 2}
+        self.assertEqual(C.quality_target(s, dev), 40)
+        self.assertEqual(C.quality_target(s, dev, {"quiet": "off"}), 47)            # тихий режим вимкнено для гри
+        self.assertEqual(C.quality_target(s, dict(dev, tv=True)), 47)               # телевізор
+        self.assertEqual(C.quality_target(dict(s, display_vrr=False), dev), 47)     # без VRR
+
+    def test_no_broken_continuations(self):
+        import re
+        for path in (os.path.join(ROOT, "main.py"), os.path.join(ROOT, "defaults", "bin", "autofps_common.py")):
+            with open(path, encoding="utf-8") as f:
+                for n, line in enumerate(f, 1):
+                    self.assertIsNone(re.search(r"\S {8,}(and|or) ", line), f"{path}:{n} злиплий перенос рядка")
 
 
 if __name__ == "__main__":

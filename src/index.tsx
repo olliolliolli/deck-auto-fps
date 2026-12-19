@@ -29,7 +29,7 @@ import { ProfileCard } from "./ui/ProfileCard";
 import { C } from "./ui/theme";
 import { Ue5Section } from "./ui/Ue5Section";
 import { ActionButton, AToggle, BigButton, Check, FButton, FooterNote, Label, MoreBlock, Note, Pills, Select } from "./ui/widgets";
-import { planQuietRes, QUIET_PREV } from "./quietRes";
+import { appliedQuietRes, planQuietRes, QUIET_PREV, settleQuietRes, type QuietOp } from "./quietRes";
 
 declare const SteamClient: any;
 
@@ -272,6 +272,7 @@ const setGameEnabled = callable<[appid: number, enabled: boolean], boolean>("set
 const setGameResolution = callable<[appid: number, res: string], boolean>("set_game_resolution");
 const setGameQuiet = callable<[appid: string, on: boolean], boolean>("set_game_quiet");
 const quietResState = callable<[], { want: Record<string, string>; tv: boolean; res: string }>("quiet_res_state");
+const quietResApplied = callable<[apps: string[]], boolean>("quiet_res_applied");
 const restoreOriginal = callable<[], boolean>("restore_original");
 const collectDiagnostics = callable<[], { ok: boolean; path?: string; error?: string }>("collect_diagnostics");
 const displayState = callable<[], DisplayState>("display_state");
@@ -2610,20 +2611,26 @@ export default definePlugin(() => {
       const cur: Record<string, string | null> = {};
       for (const id of new Set([...Object.keys(st.want), ...Object.keys(prev)])) {
         try {
-          cur[id] = String(await Promise.resolve(SteamClient.Apps.GetResolutionOverrideForApp(Number(id))));
+          const v = await Promise.resolve(SteamClient.Apps.GetResolutionOverrideForApp(Number(id)));
+          cur[id] = v ? String(v) : "Default";
         } catch {
-          cur[id] = null;
+          cur[id] = null;                                   // Steam не відповів — цю гру цього разу пропускаємо
         }
       }
-      const { ops, next } = planQuietRes(st.want, prev, cur);
-      for (const op of ops) {
+      const plan = planQuietRes(st.want, prev, cur);
+      const failed: QuietOp[] = [];
+      for (const op of plan.ops) {
         try {
-          SteamClient.Apps.SetAppResolutionOverride(Number(op.appid), op.res);
+          // може повернути проміс — відхилений теж ловимо (гру видалено, Steam відмовив)
+          await Promise.resolve(SteamClient.Apps.SetAppResolutionOverride(Number(op.appid), op.res));
         } catch {
-          /* гру видалено */
+          failed.push(op);
         }
       }
+      const next = settleQuietRes(plan.next, prev, failed);
       localStorage.setItem(QUIET_PREV, JSON.stringify(next));
+      // бекенду: де 1440×900 справді від нас (своя роздільність гравця в Steam — не 900p тихого режиму)
+      await quietResApplied(appliedQuietRes(st.want, next));
     } catch {
       /* бекенд недоступний — наступного разу */
     } finally {

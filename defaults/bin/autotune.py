@@ -1470,6 +1470,16 @@ def quiet_plan(value, target, lvl, steps, hist=None, native=True, res_ok=False, 
     return "lower_gfx"
 
 
+def ladder_reset(entry, sig, fsr2=False):
+    """Драбина змінилась (інша роздільність, міст FSR 4, упор у процесор) — підбір заново. Позначки тихого
+    режиму (quiet_fail) — теж: номери сходинок у новій драбині означають інше."""
+    if entry.get("ladder_sig") != sig and (entry.get("ladder_sig") or fsr2):
+        for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "start_scaled",
+                  "quiet_fail"):
+            entry.pop(k, None)
+    entry["ladder_sig"] = sig
+
+
 def first_guess(target, device, n):
     """Перший запуск без замірів: типова сходинка для цілі на цьому пристрої."""
     frac = 0.15 if target <= 30 else 0.35 if target <= 40 else 0.5 if target <= 48 else \
@@ -1893,7 +1903,9 @@ def run(appid, args, device=None, log=print):
         # напр. 47 ÷ 2 = 30 замість 47, коли Lossless уже вимкнено)
         settings = dict(settings, last_fg_mult=C.fg_multiplier_now(settings))
         log(f"генерація кадрів при запуску: ×{settings['last_fg_mult']}")
-    target = C.quality_target(settings, device)
+    game = C.load_json(C.GAMES_FILE, {}).get(str(appid))
+    # тихий режим з MAKO: ціль 40 лише на екрані консолі з VRR (телевізор — своя логіка)
+    target = C.quality_target(settings, dict(device, tv=True) if C.external_display() else device, game)
     allow_low = bool(settings.get("lowres_for_quality", True))
     if not allow_low and entry.get("track") == "lowres":
         for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "track",
@@ -1925,10 +1937,7 @@ def run(appid, args, device=None, log=print):
     # вона означала б «усе на мінімум» — масштабуємо пропорційно (один раз, до першого заміру).
     # Драбина змінилась (напр. увімкнено міст FSR 4 — з'явились кроки роздільності): підбір заново
     sig = f"{len(ladder)}:{RE_FSR2_KEY in ladder[0]}:hh2:{device.get('res')}:{entry.get('bound') or 'gpu'}"
-    if entry.get("ladder_sig") != sig and (entry.get("ladder_sig") or RE_FSR2_KEY in ladder[0]):
-        for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "start_scaled"):
-            entry.pop(k, None)
-    entry["ladder_sig"] = sig
+    ladder_reset(entry, sig, RE_FSR2_KEY in ladder[0])
     user_lvl = nearest_level(entry["original"], ladder)
     if user_lvl is not None:
         entry["user_level"] = user_lvl
@@ -1947,7 +1956,7 @@ def run(appid, args, device=None, log=print):
         entry.pop("last", None)
         entry.pop("start_from_user", None)
     entry["start_scaled"] = True
-    quiet = C.quiet_for(settings, C.load_json(C.GAMES_FILE, {}).get(str(appid))) != "off"
+    quiet = C.quiet_for(settings, game) != "off"
     level, note = decide(entry, target, len(ladder), max(int(entry.get("user_level") or 0), int(entry.get("eco_min") or 0)),
                          quiet=quiet)
     if adapter.engine == "opti_ratio" and "процесор" in (note or ""):
