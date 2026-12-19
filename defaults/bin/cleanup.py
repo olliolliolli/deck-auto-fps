@@ -337,7 +337,7 @@ def _data_sources():
     for k, v in (lg.items() if isinstance(lg, dict) else []):
         add(k, "lessons", jlen(v))
     for fn in glob.glob(_cfg("mode_*")) + glob.glob(_cfg("fast_*")) + glob.glob(_cfg("safeprobe_*")):
-        a = os.path.basename(fn).split("_", 1)[1]
+        a = os.path.basename(fn).rsplit("_", 1)[1]          # safeprobe_fail_<appid> — теж appid в кінці
         add(a, "mode", _fsize(fn))
     return out
 
@@ -391,7 +391,7 @@ def _drop_data(appid, log=print):
     if isinstance(ls, dict) and isinstance(ls.get("games"), dict) and a in ls["games"]:
         ls["games"].pop(a)                         # класові уроки (classes) лишаються — це досвід рушія
         C.save_json(_cfg("lessons.json"), ls)
-    for fn in (f"mode_{a}", f"fast_{a}", f"safeprobe_{a}"):
+    for fn in (f"mode_{a}", f"fast_{a}", f"safeprobe_{a}", f"safeprobe_fail_{a}"):
         try:
             os.remove(_cfg(fn))
         except FileNotFoundError:

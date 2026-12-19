@@ -1501,7 +1501,7 @@ def gtt_hits_file():
 
 
 def class_mem(tune, appid, scope, engine, device_id, exclude=None):
-    """Чи ігри того самого класу (або рушія, якщо класу запис не знає) вже доходили до ліміту відеопам'яті:
+    """Чи ігри того самого класу (scope; якщо клас нової гри невідомий — за адаптером) вже доходили до ліміту відеопам'яті:
     gtt_hits.json (0.95), позначка gtt_hit у tune.json. Повертає appid такої гри або ""."""
     hits = C.load_json(gtt_hits_file(), {}) or {}
     if not isinstance(hits, dict):
@@ -1510,7 +1510,8 @@ def class_mem(tune, appid, scope, engine, device_id, exclude=None):
         a = str(k).split(":")[0]
         if k == exclude or a == str(appid) or not isinstance(e, dict) or _dev_of(k) != device_id:
             continue
-        if not _same_class(e, scope, engine):
+        # клас нової гри відомий — лише точний збіг scope (UE5-переповнення не дає mem_drop легкій UE4-грі)
+        if (e.get("scope") != scope) if scope else not _same_class(e, scope, engine):
             continue
         if hits.get(a) or e.get("gtt_hit"):
             return a
@@ -1899,7 +1900,9 @@ def decide(entry, target, n, floor=0, quiet=False):
     last = entry.pop("last", None)
     floor_ = min(int(floor or 0), n - 1)
     expired = sus_expire(entry)
-    if entry.get("converged") and not entry.get("ineffective") and lvl - 1 in expired and lvl - 1 >= floor_:
+    qf0 = set(int(x) for x in entry.get("quiet_fail", [])) if quiet else set()
+    if entry.get("converged") and not entry.get("ineffective") and lvl - 1 in expired and lvl - 1 >= floor_ \
+            and lvl - 1 not in qf0:                  # тихий режим: на тихому живленні ця сходинка не тягнула
         # підібрано на lvl, бо вища сходинка «не тягнула» — але з одного заміру, і термін підозри минув:
         # перевіряємо її знову (підвищення лише через замір; не вище за налаштування гравця)
         entry.pop("converged", None)
@@ -2511,7 +2514,7 @@ def run(appid, args, device=None, log=print):
         # 0.96: ігри того самого класу на цьому пристрої вже підібрано — старт з їхньої типової сходинки
         # (з поправкою на ціль), але не вище за налаштування гравця і не нижче за половину драбини
         cs = class_start(tune, scope, adapter.engine, device["id"], target, len(ladder), key, entry.get("eng_gain"))
-        if cs is not None and (cs > int(entry["level"]) or user_lvl is None):
+        if cs is not None and cs > int(entry["level"]):   # лише ЗНИЖУЄ старт (рев'ю 0.96: не вище за first_guess)
             entry["level"] = cs
             start_note = (f"Стартую зі сходинки {cs + 1}/{len(ladder)} — так підібрано іграм класу "
                           f"{scope or adapter.engine} на цій консолі")

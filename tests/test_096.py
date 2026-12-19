@@ -80,7 +80,7 @@ class Base(unittest.TestCase):
         p.reader = main.LogReader()
         p._reset_game_state()
         p._game_name = lambda a: "Гра"
-        p.appid, p.game_started = APP, time.time() - 1800
+        p.appid, p.game_started, p.ac = APP, time.time() - 1800, False
         return p
 
     def tune(self):
@@ -578,36 +578,52 @@ class GttForecast(Base):
         self.assertAlmostEqual(main.Plugin._gtt_eta(h), (0.98 - h[-1][1]) / 0.001, delta=1)
         self.assertIsNone(main.Plugin._gtt_eta([(t, 0.85) for t in range(0, 60, 2)]))
 
-    def test_early_warning_once(self):
-        p = self.plugin()
-        calls = []
-        p._gtt_mark = lambda appid, used=None, total=None, why="", toast=True, eta=None: calls.append(eta)
+    def play(self, p, fracs, t0, phase=lambda i: "locked"):
+        """GTT по тіках раз на 2 с; чиста гра — справжній _gtt_clean (фаза, ≥ 10 кадрів у вікні 12 с)."""
         total = 8 * 2**30
-        t0 = time.time()
-        frac = [0.70]
+        p.base = 40
+        for i, f in enumerate(fracs):
+            now = t0 + 2 * i
+            p.phase = phase(i)
+            p.samples = [(now - k * 0.5, 40.0 + (k % 3), 95.0) for k in range(20)]
+            p._gtt = lambda f=f: (int(f * total), total)
+            p._gtt_tick(now)
 
-        def gtt():
-            return int(frac[0] * total), total
-        p._gtt = gtt
-        for i in range(70):                                      # +0,25 %/2 с ≈ 7,5 %/хв
-            frac[0] = 0.70 + 0.0025 * i
-            p._gtt_tick(t0 + 2 * i)
-        self.assertEqual(len(calls), 1)
-        self.assertIsNotNone(calls[0])
-        self.assertLess(calls[0], main.Plugin.GTT_FC_ETA_S)
-        self.assertTrue(p.gtt_hit)                               # та сама позначка, що й при 90 %
+    def test_early_warning_once_only_toast(self):
+        p = self.plugin()
+        self.put({"applied_level": 0, "level": 0, "steps": 12, "engine": "unreal"})
+        self.play(p, [0.70 + 0.0025 * i for i in range(70)], time.time())   # +0,25 %/2 с ≈ 7,5 %/хв
+        self.assertEqual(self.titles(p).count("AutoFPS: відеопам'ять заповнюється — збережись"), 1)
+        self.assertFalse(p.gtt_hit)                              # прогноз лише попереджає
+        self.assertEqual(C.load_json(os.path.join(self.cfg, "gtt_hits.json"), {}), {})
+        self.assertFalse(self.tune()[KEY].get("mem_drop"))
+
+    def test_loading_jump_then_plateau_no_mark(self):
+        p = self.plugin()
+        self.put({"applied_level": 0, "level": 0, "steps": 12, "engine": "unreal"})
+        fr = [0.80 + 0.006 * i for i in range(11)] + [0.86] * 60          # 0.80 → 0.86 за 20 с, далі плато
+        self.play(p, fr, time.time(), phase=lambda i: "warmup" if i < 11 else "locked")
+        self.assertEqual(p.events, [])
+        self.assertFalse(p.gtt_hit)
+        self.assertEqual(C.load_json(os.path.join(self.cfg, "gtt_hits.json"), {}), {})
+        self.assertFalse(self.tune()[KEY].get("mem_drop"))
+
+    def test_short_clean_window_no_warning(self):
+        p = self.plugin()
+        self.play(p, [0.80 + 0.006 * i for i in range(15)], time.time())   # < 45 с чистої гри
+        self.assertEqual(p.events, [])
+
+    def test_real_90_still_marks(self):
+        p = self.plugin()
+        self.put({"applied_level": 0, "level": 0, "steps": 12, "engine": "unreal"})
+        self.play(p, [0.91], time.time())
+        self.assertTrue(p.gtt_hit)
+        self.assertEqual(self.tune()[KEY]["mem_drop"], 1)
 
     def test_slow_growth_no_warning(self):
         p = self.plugin()
-        calls = []
-        p._gtt_mark = lambda *a, **k: calls.append(1)
-        total = 8 * 2**30
-        t0 = time.time()
-        for i in range(40):
-            f = 0.82 + 0.00005 * i
-            p._gtt = lambda f=f: (int(f * total), total)
-            p._gtt_tick(t0 + 2 * i)
-        self.assertEqual(calls, [])
+        self.play(p, [0.82 + 0.00005 * i for i in range(40)], time.time())
+        self.assertEqual(p.events, [])
 
 
 # ------------------------------------------------------------------ 5. перевірка дії mem_drop
@@ -616,7 +632,7 @@ class MemEffect(Base):
     def entry(self, **kw):
         e = {"applied_level": 0, "level": 0, "steps": 12, "engine": "unreal", "mem_drop": 1,
              "mem_check": {"drop": 1, "peak": 0.93, "t": int(time.time()) - 3 * DAY},
-             "ladder_vals": {"k": ["sg.ResolutionQuality", "sg.TextureQuality"], "v": []}}
+             "ladder_vals": {"k": ["sg.ResolutionQuality", "sg.TextureQuality"], "v": [["100", "2"], ["85", "1"]]}}
         e.update(kw)
         self.put(e)
 
@@ -643,6 +659,26 @@ class MemEffect(Base):
         e = self.tune()[KEY]
         self.assertEqual((e["mem_ineffective"]["step"], e["mem_render"]), ("render", 1))
         self.assertIn("Текстури нижче не зменшили", p.events[-1]["body"])
+
+    def test_render_at_900p_floor_is_advice(self):
+        p = self.plugin("quiet")
+        p.quiet_res_on = True
+        p.games[APP] = {"quiet_res": "1440x900"}                 # 900p уже стоїть — 1440×900 не крок
+        self.entry(ladder_vals={"k": ["sg.ResolutionQuality"], "v": [["80"]]})   # 720p — нижче нікуди
+        p.gtt_peak = 0.95
+        p._mem_effect_end()
+        e = self.tune()[KEY]
+        self.assertEqual(e["mem_ineffective"]["step"], "advice")
+        self.assertNotIn("mem_render", e)
+        self.assertNotIn("З наступного запуску масштаб", p.events[-1]["body"])
+
+    def test_res_step_single_toast(self):
+        p = self.plugin("max_quiet")
+        p.quiet_steam = set()
+        self.entry()
+        p.gtt_peak = 0.93
+        p._mem_effect_end()
+        self.assertEqual(len(p.events), 1)
 
     def test_effective_drop(self):
         p = self.plugin("off")
@@ -671,6 +707,275 @@ class GpuTelemetry(Base):
         t = p._gpu_clk_telemetry(now)
         self.assertEqual((t["gpu_mhz"], t["gpu_drop60"]), (2050, 650))
         self.assertEqual(p._session_health()["gpu_drop60_max"], 650)
+
+
+# ------------------------------------------------------------------ рев'ю 0.96
+
+BASH_OK = shutil.which("bash") and (sys.platform != "win32" or os.environ.get("AUTOFPS_BASH_TESTS"))
+
+
+class ReviewProbe(PowerProbe):
+    def ready(self, p, key_base=40):
+        """Проба живлення «на часі» для рівня key_base FPS."""
+        self.setup_power(p)
+        p.base = key_base
+        k = p._tdp_saved_key()
+        p.games[APP] = {"tdp": {k: "k2"}, "marks": {f"tdp:{k}": {"t": 1, "n": 1, "s": 0, "ok": 5, "last_ok": True}}}
+        return k
+
+    def test_key_change_mid_session_no_probe(self):
+        p = self.plugin()
+        k30 = self.ready(p, 30)
+        p.games[APP]["tdp"][k30.replace(":30", ":40")] = "k3"
+        p.base = 40
+        p._tdp_begin()                                           # перший ключ сесії — 40 FPS (проба не на часі)
+        self.assertEqual(p.tdp_state, "settled")
+        p.base, p.session_drops = 30, 1                          # _step_down → _lock → _tdp_begin з ключем 30
+        p.tdp_state = "off"
+        p._tdp_begin()
+        self.assertEqual(p.tdp_state, "settled")
+        self.assertFalse(p.sess_probe)
+        p.session_drops = 0                                      # і без зниження: ключ змінився — ні
+        p.tdp_state = "off"
+        p._tdp_begin()
+        self.assertEqual(p.tdp_state, "settled")
+
+    def test_one_probe_per_session(self):
+        p = self.plugin()
+        self.ready(p)
+        p._tdp_begin()
+        self.assertEqual(p.tdp_state, "descending")
+        p.tdp_state, p.tdp_probe = "off", None
+        p.games[APP]["marks"][f"tdp:{p.tdp_key}"].update(ok=5, last_ok=True)
+        p._tdp_begin()
+        self.assertEqual(p.tdp_state, "settled")
+
+    def test_probe_fail_low_gpu_returns_power_no_drop_pending(self):
+        p = self.plugin()
+        self.ready(p)
+        p._tdp_begin()
+        p.tdp_cur = 1
+        p._perf_window = lambda now, span=12.0: (True, 30.0, 60.0)      # GPU 60 % — раніше rescue відмовляв
+        self.assertTrue(p._tdp_rescue())
+        self.assertEqual((p.tdp_cur, p.tdp_state, p.tdp_probe), (2, "settled", None))
+        p.tdp_state, p.tdp_probe = "descending", "tdp:x"         # просідання посеред активної проби
+        locks = []
+        p._lock = lambda base, mult, now, why, detail="", save=True: locks.append((base, save))
+        p.sfg, p.phase = 0, "locked"
+        p._step_down(time.time(), 30.0)
+        self.assertEqual(locks, [(30, False)])
+        self.assertNotIn("drop_pending", p.games[APP])
+        self.assertIn("пробний спуск", p._arb_text())
+
+    def test_probe_cancelled_when_hot(self):
+        p = self.plugin()
+        self.ready(p)
+        p._tdp_begin()
+        p.tdp_cur, p.hot = 1, True
+        self.assertFalse(p._tdp_rescue())
+        self.assertIsNone(p.tdp_probe)
+        self.assertEqual(p.games[APP]["marks"][f"tdp:{p.tdp_key}"]["n"], 2)
+
+
+class ReviewDrift(Drift):
+    def test_session_with_arbiter_change_not_counted(self):
+        p = self.plugin()
+        self.entry(drift={"lo": 1, "pts": [33.0], "t": 1})
+        p.arb = {"kind": "res", "why": "x"}
+        self.session(p, 33.0)
+        e = self.tune()[KEY]
+        self.assertTrue(e["converged"])
+        self.assertEqual(e["drift"]["lo"], 1)
+
+    def test_session_with_drop_not_counted(self):
+        p = self.plugin()
+        self.entry(drift={"lo": 1, "pts": [33.0], "t": 1})
+        p.session_drops = 1
+        self.session(p, 33.0)
+        self.assertTrue(self.tune()[KEY]["converged"])
+
+    def test_max_quiet_margin_goes_to_power_first(self):
+        p = self.plugin("max_quiet")
+        p.tdp_cur = 2
+        p._tdp_down = lambda i: 1                                # живлення ще можна тихіше
+        self.entry()
+        self.session(p, 52.0)
+        self.session(p, 52.0)
+        self.assertEqual(self.tune()[KEY]["level"], 3)
+        p._tdp_down = lambda i: None                             # уже найнижча сходинка — графіка вгору
+        self.session(p, 52.0)
+        self.session(p, 52.0)
+        self.assertEqual(self.tune()[KEY]["level"], 2)
+
+
+class ReviewGpuRetest(Base):
+    def test_retest_failure_stretches_interval(self):
+        p = self.plugin()
+        g = p.games[APP] = {"gpu_fail": 2, "sess_n": 0}
+        p._gpu_fail_retest(g, None)                              # датовано зараз, s=0
+        g["sess_n"] = 10
+        self.assertTrue(p._gpu_fail_retest(g, None))             # перша перевірка — через 10 сесій
+        g["gpu_fail"] = 2
+        C.mark_hit(g, "gpu_fail", sess=10)                       # перевірка не вдалась — n=2
+        g["sess_n"] = 29
+        self.assertFalse(p._gpu_fail_retest(g, None))
+        g["sess_n"] = 30
+        self.assertTrue(p._gpu_fail_retest(g, None))             # ×2 — 20 сесій
+        g["gpu_fail"] = 2
+        C.mark_hit(g, "gpu_fail", sess=30)                       # n=3
+        g["sess_n"] = 59
+        self.assertFalse(p._gpu_fail_retest(g, None))
+        g["sess_n"] = 60
+        self.assertTrue(p._gpu_fail_retest(g, None))             # ×3 — 30 сесій
+        self.assertEqual(g["marks"]["gpu_fail"]["n"], 3)
+
+    def test_retest_success_clears_mark(self):
+        p = self.plugin()
+        g = p.games[APP] = {"marks": {"gpu_fail": {"t": 1, "n": 2, "s": 0}}}
+        C.mark_clear(g, "gpu_fail")                              # як у _gpu_tick, коли фіксована частота тримає
+        self.assertFalse(p._gpu_fail_retest(g, 2000))
+
+
+class ReviewClass(NewGameRun):
+    def test_first_run_without_settings_not_above_first_guess(self):
+        t = {"11:legion_go_s": {"converged": True, "steps": 12, "level": 1, "target": 40, "scope": "unreal:5.4"},
+             "12:legion_go_s": {"converged": True, "steps": 12, "level": 0, "target": 40, "scope": "unreal:5.4"}}
+        C.save_json(C.TUNE_FILE, t)
+        install, compat = self.ue_game(sg={})                    # налаштувань гравця ще немає
+        e = self.run_at(install, compat)
+        self.assertIsNone(AT.nearest_level({}, [{"a": 1}]))
+        self.assertGreaterEqual(e["level"], AT.first_guess(40, DEV, e["steps"]))
+
+    def test_class_mem_needs_scope_match(self):
+        tune = {"1:legion_go_s": {"engine": "unreal", "gtt_hit": 1},                       # старий запис без scope
+                "2:legion_go_s": {"engine": "unreal", "scope": "unreal:5.4", "gtt_hit": 1}}
+        self.assertEqual(AT.class_mem(tune, "9", "unreal:4.27", "unreal", "legion_go_s"), "")
+        self.assertEqual(AT.class_mem(tune, "9", "unreal:5.4", "unreal", "legion_go_s"), "2")
+
+
+class ReviewMisc(Base):
+    def test_quiet_fail_level_not_rechecked(self):
+        e = {"level": 3, "converged": True, "failed": [2], "quiet_fail": [2], "runs": 30,
+             "failed_sus": {"2": {"t": 0, "n": 1, "s": 0}}}
+        self.assertEqual(AT.decide(e, 40, 12, quiet=True)[0], 3)
+
+    def test_keep_preserves_drop_pending(self):
+        p = self.plugin("max_quiet")
+        p.tuning, p.tune_changed, p.base, p.mult, p.sfg = False, False, 40, 1, 0
+        p.pw, p.tdp_cur = _Pw(), 2
+        p._lock = lambda *a, **k: None
+        p._quiet_can_lower = lambda: True
+        p.games[APP + "@max_quiet"] = {"drop_pending": {"base": 30, "session": 1, "seq": 2}, "drop_seq": 2}
+        p._step_down(time.time(), 33.0)                          # замало чистої гри — зміну відкладено
+        g = p.games[APP + "@max_quiet"]
+        self.assertEqual(g["drop_pending"]["seq"], 3)
+        g["drop_seq"] = 3                                        # _level_session_end у кінці сесії
+        p.session_drops, p.game_started = 0, time.time()
+        p.hung, p.live_tm_s = False, 600.0
+        p._quiet_res_ok = lambda: False
+        p.quiet_gfx_can = False
+        p._tune_entry = lambda appid=None: {"steps": 12, "level": 3, "applied_level": 3}
+        p._modify_tune = lambda appid, fn: True
+        p._step_down(time.time(), 33.0)                          # наступна сесія — підтвердження діє
+        self.assertNotIn("drop_pending", g)
+
+    def test_retest_queue_merged(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with mock.patch.object(C, "CFG_DIR", tmp):
+            old = int(time.time()) - 40 * DAY
+            C.save_json(ER.lessons_file(), {"games": {"7": {"off": {"intro_skip": {"t": old, "state": "suspect"}},
+                                                            "clean": [{"t": 1, "vars": {}}]}}, "classes": {}})
+            ER.record_session("7", None, {"mako": 1, "hlx": 1}, ["fast_exit"])
+            g = ER._lessons()["games"]["7"]
+            self.assertIn("intro_skip", g["retest"])             # прострочена підозра не загубилась
+            self.assertIn("mako", g["retest"])
+
+
+class ReviewSafeMode(Base):
+    def old_mode(self, appid, days):
+        fn = self.write(os.path.join(self.cfg, f"mode_{appid}"), "safe\n")
+        os.utime(fn, (time.time() - days * DAY, time.time() - days * DAY))
+        return fn
+
+    def test_skip_while_game_running(self):
+        p = self.plugin()
+        self.old_mode("111", 8)
+        cur = self.write(os.path.join(self.cache, "current.json"), "{}")
+        with mock.patch.object(main, "CURRENT_FILE", cur):
+            p._safe_probe_tick(time.time())
+        self.assertFalse(os.path.isfile(os.path.join(self.cfg, "safeprobe_111")))
+
+    def test_one_game_at_a_time_one_toast(self):
+        p = self.plugin()
+        self.old_mode("111", 9)
+        self.old_mode("222", 20)
+        with mock.patch.object(main, "CURRENT_FILE", os.path.join(self.cache, "none.json")):
+            p._safe_probe_tick(time.time())
+            self.assertTrue(os.path.isfile(os.path.join(self.cfg, "safeprobe_222")))   # найдавніша
+            self.assertFalse(os.path.isfile(os.path.join(self.cfg, "safeprobe_111")))
+            self.assertEqual(len(p.events), 1)
+            p.safe_probe_t = 0
+            p._safe_probe_tick(time.time())                      # проба 222 ще не завершена — 111 чекає
+            self.assertFalse(os.path.isfile(os.path.join(self.cfg, "safeprobe_111")))
+
+    def test_failed_probes_back_off(self):
+        p = self.plugin()
+        self.old_mode("111", 10)
+        self.write(os.path.join(self.cfg, "safeprobe_fail_111"), "1\n")       # одна невдача — 14 днів
+        with mock.patch.object(main, "CURRENT_FILE", os.path.join(self.cache, "none.json")):
+            p._safe_probe_tick(time.time())
+            self.assertFalse(os.path.isfile(os.path.join(self.cfg, "safeprobe_111")))
+            self.old_mode("111", 15)
+            p.safe_probe_t = 0
+            p._safe_probe_tick(time.time())
+        self.assertTrue(os.path.isfile(os.path.join(self.cfg, "safeprobe_111")))
+
+
+@unittest.skipUnless(BASH_OK, "bash (на Windows — AUTOFPS_BASH_TESTS=1)")
+class WrapperTail(unittest.TestCase):
+    """Хвіст обгортки (після гри): проба звичайного режиму."""
+
+    def run_tail(self, mode, dur, probe=True, fails=None):
+        with open(os.path.join(ROOT, "defaults", "bin", "autofps"), encoding="utf-8") as f:
+            src = f.read()
+        tail = src[src.index('FAST_FILE="$CFG/fast_$APPID"'):src.index('if grep -q "\\"pid\\":$$,"')]
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cfg = tmp.replace("\\", "/")
+        if probe:
+            open(os.path.join(tmp, "safeprobe_5"), "w").close()
+        if fails is not None:
+            with open(os.path.join(tmp, "safeprobe_fail_5"), "w") as f:
+                f.write(f"{fails}\n")
+        with open(os.path.join(tmp, "mode_5"), "w") as f:
+            f.write(mode + "\n")
+        head = (f'CFG="{cfg}"; CACHE="{cfg}"; APPID=5; MODE={mode}; MODE_FILE="$CFG/mode_5"; DUR={dur}; '
+                'FAST_EXIT=20; IS_LAUNCHER=0; STEAM_SIG=0; RC=1; log() { :; }\n')
+        import subprocess
+        subprocess.run(["bash", "-s"], input=(head + tail).encode(), check=True, timeout=20)
+
+        def rd(n):
+            try:
+                with open(os.path.join(tmp, n)) as f:
+                    return f.read().strip()
+            except OSError:
+                return None
+        return rd("mode_5"), rd("safeprobe_5") is not None, rd("safeprobe_fail_5")
+
+    def test_probe_fast_exit_back_to_safe(self):
+        self.assertEqual(self.run_tail("full", 5), ("safe", False, "1"))
+        self.assertEqual(self.run_tail("full", 5, fails=2)[2], "3")
+
+    def test_probe_long_run_success(self):
+        self.assertEqual(self.run_tail("full", 600, fails=1), ("full", False, None))
+
+    def test_probe_set_after_wrapper_read_safe(self):
+        mode, probe, _f = self.run_tail("safe", 600)
+        self.assertTrue(probe)                                   # гра йшла в safe — проба ще попереду
+        mode, probe, fails = self.run_tail("safe", 5)
+        self.assertTrue(probe)
+        self.assertIsNone(fails)
 
 
 if __name__ == "__main__":

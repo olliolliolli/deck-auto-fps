@@ -535,8 +535,10 @@ def record_session(appid, ctx, active, signals, build=""):
     else:
         for v in suspects:
             offd.setdefault(v, {"t": now, "state": "bisect", "why": "гра впала, причина серед кількох змін"})
-        g["retest"] = [v for v in RETEST_ORDER if v in suspects]
-        msg = "гра впала після кількох змін — вимкнув усі, повертатиму по одній за запуск: " + ", ".join(g["retest"])
+        new = [v for v in RETEST_ORDER if v in suspects]
+        # 0.96: об'єднати з наявною чергою (там можуть бути прострочені підозри — expire_suspects), не перезаписати
+        g["retest"] = new + [v for v in rt if v not in new and v in offd]
+        msg = "гра впала після кількох змін — вимкнув усі, повертатиму по одній за запуск: " + ", ".join(new)
     C.save_json(lessons_file(), d)
     return msg
 

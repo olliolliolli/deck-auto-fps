@@ -703,6 +703,8 @@ class Plugin:
         self.tdp_probe = None     # пробний спуск збереженого живлення (назва позначки) у цій сесії
         self.gpu_probe_from = None  # пробний спуск збереженої частоти GPU: з якої частоти
         self.sess_probe = False   # у цій сесії вже був пробний спуск (живлення або частота GPU)
+        self.sess_tdp_key = None  # перший ключ живлення сесії (зміна посеред сесії — без проби)
+        self.tdp_probe_from = None
         self.sess_est = []        # оцінка FPS кожного 10-с вікна гри (як у замірі графіки) — зсув після підбору
         self.sess_gpu = []        # навантаження GPU тих самих вікон
         self.gtt_hist = []        # [(t, частка GPU)] за ~60 с — прогноз заповнення відеопам'яті
@@ -2166,7 +2168,7 @@ class Plugin:
         elif ok and prev is not True:
             decky.logger.info(f"тихий режим: 1440×900 діє (рендер {r['render']})")
 
-    def _quiet_set_res(self, on, why):
+    def _quiet_set_res(self, on, why, toast=True):
         """Вимоглива гра: вихід 1440×900 з наступного запуску (або назад рідна). Роздільність Steam ставить
         інтерфейс (SetAppResolutionOverride, подія autofps_quiet_res), збережену в грі — res_fix.py."""
         g = self.games.setdefault(str(self.appid), {})
@@ -2181,7 +2183,7 @@ class Plugin:
         self._emit("autofps_quiet_res")
         decky.logger.info(f"тихий режим: {why} — " + (f"вихід гри {r} з наступного запуску" if on
                                                       else "рідна роздільність з наступного запуску"))
-        if on:
+        if on and toast:                         # toast=False — тост у викликача (один, а не два)
             self._fg_advise("quiet_res", "AutoFPS: тихий режим — 1440×900",
                             f"Гра вимоглива: з наступного запуску вихід {r.replace('x', '×')} (екран масштабує) — "
                             "тихіше й без «мила». Перезапусти гру")
@@ -2639,14 +2641,27 @@ class Plugin:
                 e["mem_check"] = {"drop": int(e.get("mem_drop") or 0), "peak": round(peak, 3), "t": now}
             mi = e.get("mem_ineffective")
             if isinstance(mi, dict) and not mi.get("step"):
-                keys = ((e.get("ladder_vals") or {}).get("k") or []) if isinstance(e.get("ladder_vals"), dict) else []
                 res["pending"] = dict(mi)
-                res["render_ok"] = any(k in keys for k in ("sg.ResolutionQuality", "scale")) and not e.get("mem_render")
+                res["render_ok"] = not e.get("mem_render") and self._mem_render_ok(e)
         self._modify_tune(self.appid, upd)
         if res.get("eff"):
             decky.logger.info(f"відеопам'ять: знижка текстур подіяла — пік {res['eff'][0]:.0%} → {res['eff'][1]:.0%}")
         if res.get("pending"):
             self._mem_next_step(res)
+
+    def _mem_render_ok(self, e):
+        """Крок «масштаб рендеру нижче» здійсненний: у поточній сходинці є масштаб рендеру і його ще можна знизити (у
+        тихому режимі 1440×900 — не нижче 720p, драбина вже обрізана). Інакше — лише порада."""
+        import autotune as AT
+        try:
+            ladder = AT.unpack_ladder(e.get("ladder_vals")) or []
+            lvl = int(e.get("applied_level", e.get("level", 0)) or 0)
+            if not 0 <= lvl < len(ladder):
+                return False
+            dev = {"quiet_res": True, "res": list(C.QUIET_RES)} if getattr(self, "quiet_res_on", False) else {}
+            return AT.mem_render(ladder[lvl], 1, dev)[1] != ""
+        except Exception:  # noqa: BLE001
+            return False
 
     def _mem_next_step(self, res):
         """Текстури не допомогли (mem_ineffective): ОДИН наступний крок з наступного запуску (через арбітра) — чесний тост."""
@@ -2657,7 +2672,7 @@ class Plugin:
         appid = str(self.appid)
         if self._quiet() != "off" and self._quiet_res_ok():
             if getattr(self, "quiet_next", None) is not None or not self._arb_claim("res", f"відеопам'ять: {why}") \
-                    or not self._quiet_set_res(True, f"відеопам'ять ({why})"):
+                    or not self._quiet_set_res(True, f"відеопам'ять ({why})", toast=False):
                 return                               # зміна з наступного запуску вже є — наступний крок пізніше
             self.quiet_next, step = "res", "res"
             text = head + ". З наступного запуску вихід 1440×900 — перезапусти гру"
@@ -2719,27 +2734,55 @@ class Plugin:
         frac = used / total
         self.gtt_frac = frac
         self.gtt_peak = max(getattr(self, "gtt_peak", 0.0), frac)
-        hist = [x for x in (getattr(self, "gtt_hist", None) or []) if now - x[0] <= self.GTT_FC_WIN_S]
-        self.gtt_hist = hist + [(now, frac)]
-        eta = None
         if frac < self.GTT_WARN:
-            # 0.96: прогноз — за швидкістю росту за ~60 с: уже ≥ 80 % і до 98 % лишилось < 3 хв — та сама позначка й
-            # попередження «збережись», що й при 90 % (один раз за сесію), поки ще є час
-            eta = self._gtt_eta(self.gtt_hist) if frac >= self.GTT_FC_MIN and not getattr(self, "gtt_fc_done", False) \
-                else None
-            if eta is None or eta >= self.GTT_FC_ETA_S:
-                return
-            self.gtt_fc_done = True
+            self._gtt_forecast(now, frac, used, total)
+            return
         if not self._gtt_claim():
             return
         appid = self.appid
         # 0.95: не через чергу io — там може стояти повільний steamosctl / xprop, а до зависання секунди
-        self._urgent(lambda: self._gtt_mark(appid, used, total, eta=eta))
+        self._urgent(lambda: self._gtt_mark(appid, used, total))
 
     GTT_FC_MIN = 0.80         # прогноз заповнення GTT — лише від цієї частки…
     GTT_FC_FULL = 0.98        # …час до цієї частки…
     GTT_FC_ETA_S = 180        # …менше за це — попередження наперед
     GTT_FC_WIN_S = 60
+    GTT_FC_SPAN_S = 45        # …за щонайменше стільки секунд ЧИСТОЇ гри поспіль (не завантаження рівня)
+
+    def _gtt_clean(self, now):
+        """Чиста гра для прогнозу GTT: True / False / None (замало кадрів у вікні — невідомо). Без навчання
+        perf_typical (цей тік — раз на 2 с, не рішення)."""
+        if self.phase not in ("locked", "manual") or getattr(self, "hung", False) or getattr(self, "idle", False):
+            return False
+        w = [x for x in (getattr(self, "samples", None) or []) if now - x[0] <= 12.0]
+        if len(w) < 10:
+            return None
+        return self._perf_check([x[1] for x in w], [x[2] for x in w if x[2] is not None], now, learn=False)[0]
+
+    def _gtt_forecast(self, now, frac, used, total):
+        """0.96: прогноз заповнення відеопам'яті — ЛИШЕ попередження. За нахилом за ~60 с чистої гри (≥ 45 с поспіль,
+        завантаження рівня скидає вікно): уже ≥ 80 % і до 98 % лишилось < 3 хв — один тост «збережись» за сесію.
+        Позначки (gtt_hits, mem_drop, уроки) — тільки при справжніх ≥ 90 % і ttm (рев'ю 0.96: стрибок 0.80 → 0.86 на
+        завантаженні давав mem_drop назавжди)."""
+        clean = self._gtt_clean(now)
+        if clean is False:
+            self.gtt_hist = []
+            return
+        if clean is None:
+            return
+        hist = [x for x in (getattr(self, "gtt_hist", None) or []) if now - x[0] <= self.GTT_FC_WIN_S]
+        self.gtt_hist = hist + [(now, frac)]
+        if frac < self.GTT_FC_MIN or getattr(self, "gtt_fc_done", False) \
+                or self.gtt_hist[-1][0] - self.gtt_hist[0][0] < self.GTT_FC_SPAN_S:
+            return
+        eta = self._gtt_eta(self.gtt_hist)
+        if eta is None or eta >= self.GTT_FC_ETA_S:
+            return
+        self.gtt_fc_done = True
+        decky.logger.info(f"відеопам'ять: GTT {frac:.0%}, за швидкістю росту до межі ~{eta / 60:.0f} хв — попередження")
+        self._notify("AutoFPS: відеопам'ять заповнюється — збережись",
+                     f"Гра зайняла {used / 2**30:.1f} з {total / 2**30:.1f} ГБ відеопам'яті й займає далі: за ~"
+                     f"{max(1, round(eta / 60))} хв може дійти до межі, а тоді гра на цій консолі зависає намертво")
 
     @classmethod
     def _gtt_eta(cls, hist):
@@ -2778,7 +2821,7 @@ class Plugin:
         threading.Thread(target=safe, name="afps-urgent", daemon=True).start()
         return None
 
-    def _gtt_mark(self, appid, used=None, total=None, why="", toast=True, eta=None):
+    def _gtt_mark(self, appid, used=None, total=None, why="", toast=True):
         """Гра дійшла до ліміту відеопам'яті (або застрягла в ядрі на ttm): позначка в gtt_hits.json ЗАВЖДИ
         (будь-який рушій, вимкнений автопідбір, немає запису в tune.json — 0.95), з fsync; далі знижка текстур
         з наступного запуску (tune.json, лише рушії з MEM_ENGINES) і тост."""
@@ -2803,8 +2846,6 @@ class Plugin:
         self._modify_tune(appid, upd)
         what = why or (f"GTT {used / 2**30:.2f} з {total / 2**30:.2f} ГБ ({used / total:.0%})" if used and total
                        else "ліміт відеопам'яті")
-        if eta is not None:
-            what += f", за швидкістю росту до межі ~{eta / 60:.0f} хв"
         decky.logger.info(f"відеопам'ять: {what} — mem_drop={drop.get('n', '-')}")
         if not toast:
             return drop
@@ -2816,12 +2857,7 @@ class Plugin:
                    "або увімкни апскейлер")
         else:
             nxt = "Знизь у грі текстури, тіні або роздільність"
-        if used and total and eta is not None:
-            self._notify("AutoFPS: відеопам'ять заповнюється — збережись",
-                         f"Гра зайняла {used / 2**30:.1f} з {total / 2**30:.1f} ГБ відеопам'яті й займає далі: за ~"
-                         f"{max(1, round(eta / 60))} хв дійде до межі, а тоді гра на цій консолі зависає намертво. "
-                         + nxt)
-        elif used and total:
+        if used and total:
             self._notify("AutoFPS: відеопам'ять майже вичерпана",
                          f"Гра зайняла {used / 2**30:.1f} з {total / 2**30:.1f} ГБ відеопам'яті. Збережись: коли вона "
                          "заповнюється, гра на цій консолі зависає намертво. " + nxt)
@@ -3528,6 +3564,8 @@ class Plugin:
                           else f"(зарядка — {full})")
             return
         self.tdp_key = self._tdp_saved_key()
+        if getattr(self, "sess_tdp_key", None) is None:
+            self.sess_tdp_key = self.tdp_key     # 0.96: перший ключ сесії — проба лише з ним
         if q == "max_quiet" and self._quiet_pair_idx() is not None:
             # пара «графіка + живлення» — одразу з неї, без підбору на максимумі. Пара підбору графіки
             # (probe) ще не перевіряла тихіші сходинки — пробний спуск від неї (легка гра — до «Тихий»)
@@ -3554,17 +3592,30 @@ class Plugin:
             self.tdp_state = "descending"
             self._tdp_set(top, "(старт підбору)")
 
+    def _probe_allowed(self):
+        """Пробний спуск (живлення АБО частота GPU) — щонайбільше один за сесію і лише на початку: не після зниження
+        рівня, підйому живлення, перегріву, і не з ключем, що змінився посеред сесії (рівень FPS / зарядка — _lock →
+        _tdp_begin з новим _tdp_saved_key)."""
+        first = getattr(self, "sess_tdp_key", None)
+        return not (getattr(self, "sess_probe", False) or int(getattr(self, "session_drops", 0) or 0)
+                    or getattr(self, "tdp_rescued", False) or getattr(self, "hot", False)
+                    or (first is not None and first != self.tdp_key))
+
+    def _probe_active(self):
+        return bool((getattr(self, "tdp_probe", None) and self.tdp_state == "descending")
+                    or getattr(self, "gpu_probe_from", None) is not None)
+
     def _tdp_probe_start(self, idx):
         """0.96: збережене живлення лише росло (спуску назад не було). Раз на PROBE_EVERY довгих сесій, що тримали ціль
         із запасом, — пробний спуск на ОДНУ сходинку: не втримає — назад (і наступна проба рідше)."""
         name = f"tdp:{self.tdp_key}"
         d1 = self._tdp_down(idx)
-        if d1 is None or getattr(self, "hot", False) or not self._probe_due(name):
+        if d1 is None or not self._probe_allowed() or not self._probe_due(name):
             return False
         d2 = self._tdp_down(d1)
         self.tdp_state = "descending"
         self.tdp_floor = d2 if d2 is not None else -1      # не нижче за одну сходинку
-        self.tdp_probe = name
+        self.tdp_probe, self.tdp_probe_from = name, idx
         self.sess_probe = True               # одна проба за сесію (живлення або частота GPU) — ефект відноситься до неї
         self._probe_reset(name)
         decky.logger.info(f"живлення: {self.PROBE_EVERY}+ довгих сесій із запасом — пробний спуск з {self.pw.label(idx)}")
@@ -3590,6 +3641,26 @@ class Plugin:
         """FPS просів, а живлення знижено нами — спершу додаємо потужність, а не знижуємо FPS.
         Тихий режим: max_quiet — графіка нижче з наступного запуску, зараз сходинка вгору лише в межах
         м'якої стелі (не запам'ятовуємо); на мінімальній графіці — сходинка вгору й нова пара."""
+        if getattr(self, "tdp_probe", None) and self.tdp_state == "descending" and self.tdp_cur is not None:
+            # 0.96: пробний спуск не втримав — живлення назад одразу, незалежно від навантаження GPU (інакше монітор
+            # знизив би рівень FPS, а арбітр — графіку). Гаряче — пробу скасовано (живлення веде захист від перегріву)
+            name, back = self.tdp_probe, getattr(self, "tdp_probe_from", None)
+            self.tdp_probe = None
+            self._probe_result(name, False)
+            if getattr(self, "hot", False):
+                self.tdp_state = "settled"
+                decky.logger.info("живлення: пробний спуск скасовано — гаряче")
+                return False
+            if back is None or back <= self.tdp_cur:
+                back = self._tdp_up(self.tdp_cur)
+            self.tdp_rescued = True
+            self.tdp_state = "settled"
+            if back is not None and back != self.tdp_cur:
+                self._tdp_set(back, "(пробний спуск не втримав — повертаю)")
+            decky.logger.info(f"живлення: пробний спуск не вдався — назад на {self._tdp_label()}")
+            self._tdp_save()
+            self.tdp_samples = []
+            return True
         if self.tdp_state not in ("descending", "settled") or self.tdp_cur is None \
                 or getattr(self, "hot", False):
             return False                             # (на найпотужнішій сходинці — сходинки вгору немає)
@@ -3656,14 +3727,6 @@ class Plugin:
         self._tdp_set(nxt, "(тихий режим: лише в цій сесії, графіка нижче з наступного запуску)" if temp
                       else "(не тримало FPS)")
         self.tdp_rescued = True
-        if getattr(self, "tdp_probe", None) and self.tdp_state == "descending":
-            decky.logger.info(f"живлення: пробний спуск не вдався — назад на {self._tdp_label()}")
-            self._probe_result(self.tdp_probe, False)
-            self.tdp_probe = None
-            self.tdp_state = "settled"
-            self._tdp_save()
-            self.tdp_samples = []
-            return True
         if temp:
             self.quiet_temp = True
             if self.tdp_state == "descending":
@@ -4131,11 +4194,13 @@ class Plugin:
                 if self.gpu_cur is not None:
                     self._gpu_set(None, "(підбір частоти призупинено)")
                 self.gpu_state = "off"
+            self.gpu_probe_from = None
             return
         lo, hi = self._gpu_range()
         key = self._gpu_key()
         if self.gpu_state == "off" or key != self.gpu_key:
             self.gpu_key = key
+            self.gpu_probe_from = None          # 0.96: проба — лише для свого ключа
             g = self.games.get(str(self.appid)) or {}
             saved = g.get("gpu", {}).get(key)
             if saved and saved != "auto" and not lo <= int(saved) <= hi:
@@ -4147,7 +4212,7 @@ class Plugin:
                 # новими спробами на кожній іншій сходинці графіки/живлення (0.96: до повторної перевірки)
                 saved = "auto"
             if saved and saved != "auto" and int(saved) - self.GPU_STEP >= lo and not self._vrr() \
-                    and not getattr(self, "sess_probe", False) and self._probe_due(f"gpu:{key}"):
+                    and self._probe_allowed() and self._probe_due(f"gpu:{key}"):
                 # 0.96: збережена частота лише росла — пробний спуск на крок (не втримає — назад на збережену)
                 self._probe_reset(f"gpu:{key}")
                 self.gpu_state, self.gpu_ref, self.gpu_ref_clk = "descending", None, None
@@ -4181,7 +4246,7 @@ class Plugin:
             gg["gpu_starved"] = True
             C.mark_hit(gg, "gpu_fail", sess=self._sess_n())   # 0.96: з терміном — перевірка знову через N сесій
             self._gpu_set(None, f"(CPU {cpu:.0f} МГц — процесор задушено)")
-            self.gpu_state = "settled"
+            self.gpu_state, self.gpu_probe_from = "settled", None
             self._gpu_save()
             return
         p10, p5 = percentile(fps, 0.10), percentile(fps, 0.05)
@@ -4220,6 +4285,9 @@ class Plugin:
             if sv == "mid":
                 self.gpu_ok = self.gpu_cur      # тримає, але плавність на межі — нижче не йдемо
                 self.gpu_state = "settled"
+                if self.gpu_probe_from is not None:   # проба завершилась тут — пізніше «вдалась» не кажемо
+                    self._probe_result(f"gpu:{self.gpu_key}", self.gpu_cur < self.gpu_probe_from)
+                    self.gpu_probe_from = None
                 self._gpu_save()
                 decky.logger.info(f"GPU {self.gpu_cur} МГц: плавність на межі — нижче не йду")
                 return
@@ -4908,7 +4976,8 @@ class Plugin:
                 and int(pend["seq"]) == seq and new <= int(pend.get("base", new)):
             alt = self._arb_drop_confirmed(p10, why, pend.get("p10"))
             if alt == "keep":
-                pass                                  # зміну відкладено — позначка лишається до наступної сесії
+                # зміну відкладено — позначка лишається до наступної сесії (drop_seq у кінці сесії теж +1)
+                g["drop_pending"] = dict(pend, seq=seq + 1, session=sess)
             elif alt:
                 g.pop("drop_pending", None)
             elif self._arb_claim("limit", f"зниження до {new} FPS вдруге поспіль"):
@@ -4964,6 +5033,8 @@ class Plugin:
 
     def _arb_hold_reason(self):
         """Чому нижчий ліміт — лише на цю сесію (None — можна вести позначку «двічі поспіль»)."""
+        if self._probe_active():
+            return "іде пробний спуск живлення / частоти GPU"
         if getattr(self, "tuning", False):
             return "графіку ще підбирають"
         if getattr(self, "tune_changed", False):
@@ -5173,11 +5244,19 @@ class Plugin:
         if getattr(self, "tuning", False) or getattr(self, "hang_seen", False) or self.device.get("tv") \
                 or not self.settings.get("autotune") or not getattr(self, "appid", None):
             return
+        # повз арбітра — ні: у сесії вже є зміна «з наступного запуску» (arb / тихий режим), ліміт знижували посеред
+        # сесії (вікна впирались у тимчасово нижчий ліміт) або відеопам'ять дійшла до межі — сесію не рахуємо
+        if getattr(self, "arb", None) or getattr(self, "quiet_next", None) is not None \
+                or int(getattr(self, "session_drops", 0) or 0) or getattr(self, "gtt_hit", False):
+            return
         val = self._sess_minute_value()
         if val is None:
             return
         appid, cond = str(self.appid), self._tune_cond()
         target = C.quality_target(self.settings, self.device, self._qgame())
+        # max_quiet: запас FPS — спершу на тихіше живлення; графіку вгору лише з найнижчої сходинки живлення
+        up_ok = self._quiet() != "max_quiet" or (getattr(self, "tdp_cur", None) is not None
+                                                 and self._tdp_down(self.tdp_cur) is None)
         res = {}
 
         def fn(e):
@@ -5197,7 +5276,7 @@ class Plugin:
             if val < target * self.DRIFT_LO and lvl < steps - 1 and e.get("unreachable") != target:
                 pts = (list(d.get("pts") or []) if d.get("lo") else [])[-1:] + [round(val, 1)]
                 d = {"lo": int(d.get("lo") or 0) + 1, "pts": pts, "t": now}
-            elif val >= target * self.DRIFT_HI and lvl > floor and hi_ok:
+            elif val >= target * self.DRIFT_HI and lvl > floor and hi_ok and up_ok:
                 pts = (list(d.get("pts") or []) if d.get("hi") else [])[-1:] + [round(val, 1)]
                 d = {"hi": int(d.get("hi") or 0) + 1, "pts": pts, "t": now}
             else:
@@ -5273,29 +5352,47 @@ class Plugin:
         self.safe_probe_t = now
 
         def job():
-            done = []
+            if os.path.isfile(CURRENT_FILE):
+                return                               # гра запускається / йде — обгортка вже прочитала режим
+            pending = [p for p in glob.glob(os.path.join(CFG_DIR, "safeprobe_*"))
+                       if not os.path.basename(p).startswith("safeprobe_fail_")
+                       and now - os.path.getmtime(p) < self.SAFE_PROBE_PENDING_S]
+            if pending:
+                return                               # проба по одній грі за раз
+            due = []
             for fn in glob.glob(os.path.join(CFG_DIR, "mode_*")):
                 appid = os.path.basename(fn).split("_", 1)[1]
                 try:
-                    if _read(fn).strip() != "safe" or now - os.path.getmtime(fn) < self.SAFE_PROBE_DAYS * 86400:
+                    if _read(fn).strip() != "safe":
                         continue
-                    with open(os.path.join(CFG_DIR, f"safeprobe_{appid}"), "w") as f:
-                        f.write(str(int(now)))
-                    with open(fn, "w") as f:
-                        f.write("full\n")
-                    done.append(appid)
-                except (OSError, AttributeError):
+                    fails = re.sub(r"\D", "", _read(os.path.join(CFG_DIR, f"safeprobe_fail_{appid}")) or "")
+                    days = self.SAFE_PROBE_DAYS * 2 ** min(3, int(fails or 0))    # невдалі проби — рідше
+                    age = now - os.path.getmtime(fn)
+                    if age >= days * 86400:
+                        due.append((age, appid, fn, days))
+                except (OSError, AttributeError, ValueError):
                     continue
-            if done:
-                self._on_loop(lambda: self._safe_probe_done(done))
+            if not due:
+                return
+            _age, appid, fn, days = max(due)          # найдавніша — одна за раз, один тост
+            try:
+                with open(os.path.join(CFG_DIR, f"safeprobe_{appid}"), "w") as f:
+                    f.write(str(int(now)))
+                with open(fn, "w") as f:
+                    f.write("full\n")
+            except OSError:
+                return
+            self._on_loop(lambda: self._safe_probe_done(appid, days))
         self._run_io(job)
 
-    def _safe_probe_done(self, apps):
-        for appid in apps:
-            decky.logger.info(f"безпечний режим {appid}: {self.SAFE_PROBE_DAYS}+ днів — наступний запуск звичайний (проба)")
-            self._notify("AutoFPS: пробую звичайний режим",
-                         f"{self._game_name(appid)}: безпечний режим стоїть понад {self.SAFE_PROBE_DAYS} днів. Наступний "
-                         "запуск — звичайний; якщо гра знову закриється на старті, безпечний режим повернеться сам")
+    SAFE_PROBE_PENDING_S = 14 * 86400   # незавершена проба (гру не запускали) блокує наступну не довше
+
+    def _safe_probe_done(self, appid, days=None):
+        days = days or self.SAFE_PROBE_DAYS
+        decky.logger.info(f"безпечний режим {appid}: {days}+ днів — наступний запуск звичайний (проба)")
+        self._notify("AutoFPS: пробую звичайний режим",
+                     f"{self._game_name(appid)}: безпечний режим стоїть понад {days} днів. Наступний запуск — "
+                     "звичайний; якщо гра знову закриється на старті, безпечний режим повернеться сам")
 
     def _up_next(self):
         """Наступний рівень FPS гри вище поточного, на який можна пробувати (None — нікуди).
@@ -6992,7 +7089,7 @@ class Plugin:
         if not enabled:
             self._unlock_game_files(appid)   # без AutoFPS гра знову сама зберігає налаштування
         if enabled:  # нове увімкнення — знову повний режим
-            for fn in (f"mode_{appid}", f"fast_{appid}", f"safeprobe_{appid}"):
+            for fn in (f"mode_{appid}", f"fast_{appid}", f"safeprobe_{appid}", f"safeprobe_fail_{appid}"):
                 try:
                     os.remove(os.path.join(CFG_DIR, fn))
                 except OSError:
