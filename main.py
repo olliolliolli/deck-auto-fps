@@ -1228,6 +1228,46 @@ class Plugin:
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
 
+    # ---------------- Прибирання (0.93): залишки видалених ігор
+
+    async def cleanup_scan(self, running=None):
+        """Сканування залишків (лише читання) у потоці; великі теки дораховуються у фоні (cleanup_state)."""
+        import cleanup as CL
+        run = str(self.appid or running or "")
+        try:
+            snap = await self._blocking(CL.scan, run)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.error(f"прибирання: сканування {e!r}")
+            return {"items": [], "error": str(e)[:300], "pending": 0, "t": time.time()}
+        if snap.get("pending"):
+            asyncio.get_event_loop().run_in_executor(None, CL.finish_sizes)
+        return snap
+
+    async def cleanup_state(self):
+        import cleanup as CL
+        return CL.snapshot()                          # лише пам'ять — без диска
+
+    async def cleanup_delete(self, ids, running=None):
+        """Видалити вибрані пункти останнього сканування; під час гри — ні."""
+        import cleanup as CL
+        cur = await self._blocking(self._detect_game)
+        game = self.appid is not None or cur is not None or bool(running)
+        run = str(self.appid or (cur or {}).get("appid") or running or "")
+        try:
+            r = await self._blocking(CL.delete, [str(i) for i in (ids or [])], run, game, decky.logger.info)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.error(f"прибирання: видалення {e!r}")
+            return {"ok": False, "freed": 0, "deleted": [], "errors": [str(e)[:300]], "data_appids": []}
+        gone = [a for a in r.get("data_appids") or [] if a in self.games]
+        for a in gone:
+            self.games.pop(a, None)                   # games.json живе в пам'яті плагіна — інакше запис повернеться
+        if gone:
+            snap = json.loads(json.dumps(self.games))
+            self._run_io(lambda: _save_json(GAMES_FILE, snap))
+        decky.logger.info(f"прибирання: видалено {len(r.get('deleted') or [])}, звільнено {r.get('freed', 0)} байт, "
+                          f"помилки: {r.get('errors')}")
+        return r
+
     def _mako_active(self):
         """У цій грі працює MAKO: VRR, частоту екрана й подачу кадрів веде він, не AutoFPS."""
         return bool((getattr(self, "cur_info", None) or {}).get("ext_fg"))

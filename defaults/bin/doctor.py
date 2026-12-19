@@ -217,6 +217,22 @@ def _check_unused():
     return None
 
 
+LEFTOVERS_HINT = 500 * 2**20
+
+
+def _check_leftovers():
+    """Залишки видалених ігор (кеш шейдерів, префікси, теки) > 500 МБ — підказка; сам нічого не видаляє."""
+    try:
+        import cleanup
+        total = cleanup.leftovers_total()
+    except Exception:  # noqa: BLE001
+        return None
+    if total <= LEFTOVERS_HINT:
+        return None
+    return _item("cleanup", "warn", f"Залишки видалених ігор: щонайменше {total / 2**30:.1f} ГБ",
+                 "Можна звільнити місце: «Ще» → «Прибирання» → «Сканувати». Без тебе нічого не видаляється")
+
+
 def _check_charger():
     """Скільки дає зарядний блок: у батарею (power_now при заряді) + система (APU з hwmon + ~4 Вт).
     UCSI на Legion Go S не звітує потужність блока (0 В / 0 А) — рахуємо самі."""
@@ -256,7 +272,7 @@ def check(appid=None):
     ch = _check_charger()
     if ch:
         items.append(ch)
-    for fn in (_check_disk, _check_unused):
+    for fn in (_check_disk, _check_unused, _check_leftovers):
         it = fn()
         if it:
             items.append(it)

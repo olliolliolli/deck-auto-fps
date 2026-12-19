@@ -29,6 +29,7 @@ import { ProfileCard } from "./ui/ProfileCard";
 import { C } from "./ui/theme";
 import { Ue5Section } from "./ui/Ue5Section";
 import { LessonsNote } from "./ui/LessonsNote";
+import { CleanupSection } from "./ui/CleanupSection";
 import { ActionButton, AToggle, BigButton, Check, FButton, FooterNote, Label, MoreBlock, Note, Pills, Select } from "./ui/widgets";
 import { appliedQuietRes, planQuietRes, QUIET_PREV, settleQuietRes, type QuietOp } from "./quietRes";
 
@@ -2181,6 +2182,7 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         )}
       </PanelSection>
       <HealthPanel appid={st.appid ?? st.tune?.appid ?? null} />
+      <CleanupSection gameRunning={!!st.appid} />
       <PanelSection>
         <PanelSectionRow>
           <ActionButton
