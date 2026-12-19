@@ -1,6 +1,7 @@
 import {
   Focusable,
   Field,
+  NavEntryPositionPreferences,
   PanelSection,
   PanelSectionRow,
   SliderField,
@@ -584,7 +585,13 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
       flow-children="vertical"
     >
       {rows.map((row, ri) => (
-        <Focusable key={ri} style={{ display: "flex", gap: "4px" }} flow-children="horizontal">
+        // вгору / вниз між рядами — на вкладку над / під поточною, а не на першу в ряду
+        <Focusable
+          key={ri}
+          style={{ display: "flex", gap: "4px" }}
+          flow-children="horizontal"
+          navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
+        >
           {row.map((t) => (
             <FButton
               key={t.id}
