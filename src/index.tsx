@@ -988,7 +988,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
               description={
                 st.quiet.game_off
                   ? "Вимкнено для цієї гри: живлення й графіка як без тихого режиму, рідна роздільність"
-                  : `Діє загальний тихий режим${st.quiet.res ? ` · гра йде в ${st.quiet.res}` : ""}${st.quiet.ceil ? ` · стеля: ${st.quiet.ceil}` : ""}`
+                  : `Діє загальний тихий режим${st.quiet.res_note ? ` · ${st.quiet.res_note}` : st.quiet.res ? ` · гра йде в ${st.quiet.res}` : ""}${st.quiet.ceil ? ` · стеля: ${st.quiet.ceil}` : ""}`
               }
               checked={!st.quiet.game_off}
               onChange={async (v) => {

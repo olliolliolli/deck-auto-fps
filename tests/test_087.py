@@ -93,10 +93,12 @@ class AcWatts(unittest.TestCase):
         p = bare()
         p.ac = True
         p.appid, p.tdp_cur, p.tdp_key, p.tdp_last = "1", 0, "k", 0
-        with mock.patch.object(main.P, "battery_power", return_value=(30.0, 50.0, True)):
+        p.pw = types.SimpleNamespace(key=lambda i: f"L{i}", levels=[{"watts": 10}])
+        with mock.patch.object(main.P, "battery_power", return_value=(30.0, 50.0, True)), \
+                mock.patch.object(main.EN, "soc_power", return_value=None):
             p._tdp_watts_record()
             p._sess_record({"avg": 40, "p5": 35})
-        self.assertNotIn("1", p.games)
+        self.assertNotIn("1", p.games)                          # вати системи з батареї на зарядці — ні
         self.assertEqual(p.sess_win, [(40, 35, None)])          # FPS для A/B турбо — так, вати — ні
 
 
