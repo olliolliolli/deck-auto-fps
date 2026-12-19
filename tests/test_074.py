@@ -105,6 +105,11 @@ class Advise(unittest.TestCase):
         t = next(i for i in ADV.advise(r, self.ctx()) if i["id"] == "textures")
         self.assertEqual(t["action"]["kind"], "mem_drop")
         self.assertFalse([i for i in ADV.advise(r, self.ctx(tune=tune(mem_drop=1))) if i["id"] == "textures"])
+        # 0.95.1: загальний адаптер (R&C, реєстр) — теж кнопка дії; гра без адаптера — лише порада
+        g = next(i for i in ADV.advise(r, self.ctx(tune=tune(engine="generic:winreg"))) if i["id"] == "textures")
+        self.assertEqual(g["action"]["kind"], "mem_drop")
+        n = next(i for i in ADV.advise(r, self.ctx(tune=tune(engine="re"))) if i["id"] == "textures")
+        self.assertIsNone(n["action"])
 
     def test_mako_and_render50(self):
         r = rec(gpu=95, hlx={"route": "scaler", "ratio": 0}, mako={"mult": 2, "perf": False}, mako_share=0.2)
