@@ -1757,8 +1757,10 @@ def _mem_limited_generic(values, drop, adapter):
         i = sc.index(cv)
         if "hair" in n or "strand" in n:
             j = max(0, i - drop)
-        elif "texture" in n or "streaming" in n:
+        elif ("texture" in n and "filter" not in n) or "streaming" in n:   # фільтрація текстур пам'яті не їсть
             j = max(min(1, i), i - drop)
+        elif "shadow" in n and drop >= 2:        # 0.94: другий рівень (GTT біля ліміту) — і карти тіней
+            j = max(min(1, i), i - 1)
         else:
             continue
         out[k] = G._cased(sc[j], v)
