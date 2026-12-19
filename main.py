@@ -143,6 +143,8 @@ DEFAULT_SETTINGS = {
     "quality_target": "auto",  # базовий FPS, під який підбирається графіка
     "respect_manual_graphics": False,  # True — ручні зміни в меню гри зупиняють підбір
     "lowres_for_quality": False,       # екран 1080p+: пробувати рендер ≈HD, якщо так графіка вища
+    "quiet": "max_quiet",      # тихий режим: off | quiet (стеля «Продуктивний» без турбо, APU ≤ 80 °C)
+                               # | max_quiet (стеля «Збалансований» без турбо, APU ≤ 75 °C)
 }
 
 # Ключі прибраних функцій: Lossless (fg_*), профілі спільноти, LAVD, старий OptiScaler / міст FSR2→FSR4.
@@ -384,7 +386,7 @@ FIRST_RUN = {
     "boost_ab": True,        # турбо CPU: A/B для ігор з упором у GPU
 }
 FIRST_RUN_DONE = ("fg_external_migrated", "fps_fix_migrated", "ui_fps_migrated", "power_v2", "power_migrated",
-                  "ui_v3", "mako_only", "vrr_migrated")
+                  "ui_v3", "mako_only", "vrr_migrated", "quiet_migrated")
 
 
 def first_run_settings(device):
@@ -443,6 +445,7 @@ class Plugin:
                 _save_json(SETTINGS_FILE, self.settings)
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"mem_v2: {e}")
+        self._migrate_quiet()
         gone = [k for k in REMOVED_SETTINGS if k in self.settings]
         if gone:
             for k in gone:
@@ -595,6 +598,19 @@ class Plugin:
         self.tdp_key = None
         self.tdp_ref = None       # VRR: p10 на повному живленні
         self.hot, self.hot_since, self.hot_warned = False, 0, False
+        self.game_bound = None    # упор гри за підбором графіки: cpu | gpu | None
+        self.quiet_turbo = False  # тихий режим: турбо CPU дозволено (гра впирається в процесор)
+        self.quiet_ceil = None    # тихий режим: стеля через температуру (до кінця гри або охолодження)
+        self.qt_hot_since = self.qt_cool_since = 0.0
+        self.quiet_marked = set() # тихий режим: графіку нижче вже позначено в цій сесії (fps / hot)
+        self.quiet_tune_mark = None  # …а під час підбору графіки — позначка для _record_tune
+        self.quiet_plans = set()  # тихий режим: дії підбору графіки в цій сесії (1440×900 / живлення ↑)
+        self.quiet_temp = False   # сходинка вгору лише на цю сесію (графіку можна нижче) — пару не пишемо
+        self.quiet_gfx_can = False   # автопідбір графіки ще може знизити графіку (не мінімум)
+        self.quiet_res_on = False    # цей запуск — з виходом 1440×900 (вимоглива гра)
+        self.manual_res = False      # гравець вибрав роздільність гри сам (resolution.json)
+        self.tune_level = None       # сходинка графіки цього запуску
+        self.fg_rough_done = None # сходинка графіки, яку вже позначено «нерівна з MAKO» в цій сесії
         self.calib = None
         self.tm_raw, self.tm_windows, self.tm_t, self.tm_saved_n = [], [], 0.0, 0
         self.tm_forecast = None
@@ -1287,9 +1303,403 @@ class Plugin:
                          f"{hz} Гц без змінної частоти — FPS тримаю рівним дільником частоти "
                          f"({', '.join(map(str, self.device['tiers']))}), щоб картинка йшла плавно")
 
+    # ---------------- тихий режим (0.91)
+    # Скарга: «Легіон шумний навіть з low power». Кривої вентилятора немає (BIOS, без root), тож тиша =
+    # менше тепла: нижча сходинка живлення, без турбо CPU, температура APU нижче цілі.
+    # quiet — графіку підбираємо на стелі «Продуктивний» без турбо, далі найтихіша сходинка для неї.
+    # max_quiet — пріоритети «ціль рівно > найменша потужність > якість»: графіка (спершу вихід 1440×900,
+    # потім сходинки якості) ↓ на найтихішій сходинці; лише якщо мінімальна графіка не тримає — живлення
+    # на одну сходинку ↑ (без турбо; турбо — лише упор у процесор). Пара «графіка + живлення» — у games.json.
+    QUIET_CAP = {"quiet": "performance", "max_quiet": "balanced"}   # стеля (м'яка в max_quiet) — профіль без турбо
+    QUIET_CAP_W = {"quiet": 0.85, "max_quiet": 0.65}  # пристрої з TDP у ватах: частка максимуму (≈23 → 15 Вт)
+    QUIET_TEMP = {"quiet": 80, "max_quiet": 75}       # ціль APU, °C (захист від перегріву ≥ 90 °C — окремо)
+    QUIET_HYST = 4          # охололо — лише нижче цілі на стільки °C
+    QUIET_HOT_S = 60        # гарячіше за ціль стільки секунд поспіль у чистій грі — діємо
+    QUIET_COOL_S = 120      # охололо стільки — підбору знову можна на сходинку вгору (температурна стеля)
+    QUIET_CPU_GPU = 80      # GPU зайнятий менше, а FPS не тримається — упор у процесор (як autotune.GPU_IDLE)
+
+    def _migrate_quiet(self):
+        """0.91, разово: «максимально тихо» і для наявних користувачів; графіку — заново на тихому живленні."""
+        if self.settings.get("quiet_migrated"):
+            return
+        # 0.91: «максимально тихо» — і для наявних користувачів (вимкнути: «Ще» → «Головне»)
+        self.settings["quiet"] = "max_quiet"
+        self.settings["quiet_migrated"] = True
+        _save_json(SETTINGS_FILE, self.settings)
+        try:
+            # графіку підбирали на повній потужності (23 Вт + турбо) — заміри заново, вже на тихому живленні
+            tune, n = _load_json(TUNE_FILE, {}), 0
+            for e in tune.values():
+                if isinstance(e, dict) and e.get("applied_level") is not None and not e.get("ineffective") \
+                        and not e.get("disabled") and not e.get("user_override"):
+                    for k in ("history", "failed", "ok", "rough", "converged", "last", "unreachable",
+                              "native_result", "quiet_fail"):
+                        e.pop(k, None)
+                    n += 1
+            if n:
+                _save_json(TUNE_FILE, tune)
+        except Exception as e:  # noqa: BLE001
+            n = f"помилка {e!r}"
+        decky.logger.info(f"тихий режим: максимально тихо (міграція 0.91), графіку заново заміряю: {n}")
+
+    def _quiet(self):
+        """Тихий режим для поточної гри: off | quiet | max_quiet (вимкнено для гри — off)."""
+        a = getattr(self, "appid", None)
+        g = (getattr(self, "games", None) or {}).get(str(a)) if a else None
+        return C.quiet_for(getattr(self, "settings", {}), g)
+
+    def _qgame(self):
+        a = getattr(self, "appid", None)
+        g = (getattr(self, "games", None) or {}).get(str(a)) if a else None
+        return g if isinstance(g, dict) else {}
+
+    def _quiet_cap_index(self, q):
+        """Найвища сходинка стелі без турбо (у max_quiet — м'якої)."""
+        levels = list(getattr(self.pw, "levels", []) or [])
+        if not levels:
+            return 0
+        if "watts" in levels[0]:
+            lim = max(lv["watts"] for lv in levels) * self.QUIET_CAP_W[q]
+            return max([i for i, lv in enumerate(levels) if lv["watts"] <= lim] or [0])
+        order = {p: i for i, p in enumerate(P.PROFILE_ORDER)}
+        want = order[self.QUIET_CAP[q]]
+        return max([i for i, lv in enumerate(levels)
+                    if not lv.get("boost") and order.get(lv.get("profile"), 99) <= want] or [0])
+
+    def _quiet_pair_idx(self):
+        """max_quiet: сходинка живлення із запам'ятованої пари «графіка + живлення» цієї гри (або None)."""
+        pr = self._qgame().get("quiet_pair")
+        if not isinstance(pr, dict) or pr.get("dev") != (getattr(self, "device", None) or {}).get("id"):
+            return None
+        try:
+            return self.pw.index_of(pr.get("pw"))
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _quiet_set_pair(self, i):
+        """Запам'ятати пару: сходинка живлення i + сходинка графіки цього запуску (без запису на диск)."""
+        if i is None or not getattr(self, "appid", None):
+            return
+        g = self.games.setdefault(str(self.appid), {})
+        g["quiet_pair"] = {"pw": self.pw.key(i), "lvl": getattr(self, "tune_level", None),
+                           "res": "x".join(map(str, C.QUIET_RES)) if getattr(self, "quiet_res_on", False) else None,
+                           "dev": self.device.get("id")}
+        if self.pw.levels[i].get("boost"):
+            g["quiet_turbo"] = self.quiet_turbo = True
+
+    def _quiet_allowed(self, ceil=True):
+        """Дозволені сходинки (за зростанням). Без тихого режиму — усі. Стеля — без турбо: quiet —
+        «Продуктивний», max_quiet — «Збалансований» або вище, якщо пара гри вища (мінімальна графіка там
+        не тримала). Турбо — лише коли гра впирається в процесор. ceil — з температурною стелею сесії."""
+        levels = list(getattr(self.pw, "levels", []) or [])
+        q = self._quiet()
+        if q == "off" or not levels:
+            return list(range(len(levels)))
+        cap = self._quiet_cap_index(q)
+        if q == "max_quiet":
+            pi = self._quiet_pair_idx()
+            if pi is not None:
+                cap = max([cap] + [i for i, lv in enumerate(levels) if i <= pi and not lv.get("boost")])
+        order = {p: i for i, p in enumerate(P.PROFILE_ORDER)}
+        cap_rank = order.get(levels[cap].get("profile"), 99)
+        turbo = getattr(self, "quiet_turbo", False)
+        out = [i for i, lv in enumerate(levels)
+               if (i <= cap and not lv.get("boost"))
+               or (turbo and lv.get("boost") and order.get(lv.get("profile"), 99) <= cap_rank)]
+        out = out or [0]
+        qc = getattr(self, "quiet_ceil", None) if ceil else None
+        if qc is not None:
+            out = [i for i in out if i <= qc] or out[:1]
+        return out
+
+    def _tdp_top(self):
+        """Найпотужніша дозволена сходинка: повна потужність або стеля тихого режиму."""
+        return max(self._quiet_allowed() or [0])
+
+    def _tdp_up(self, i):
+        return min([j for j in self._quiet_allowed() if j > i], default=None)
+
+    def _tdp_down(self, i):
+        return max([j for j in self._quiet_allowed() if j < i], default=None)
+
+    def _tdp_clamp(self, i):
+        """Сходинка в межах тихого режиму: збережене p:performance:b стелю не обходить."""
+        ok = self._quiet_allowed() or [0]
+        return i if i in ok else max([j for j in ok if j <= i], default=min(ok))
+
+    def _quiet_hold_level(self):
+        """Сходинка для стану «max» (підбір графіки, MAKO з базою < 40, замір без ліміту): quiet — стеля;
+        max_quiet — пара гри, а без неї під час підбору графіки — найтихіша (графіка ↓ раніше за живлення ↑)."""
+        if self._quiet() == "max_quiet":
+            pi = self._quiet_pair_idx()
+            if pi is not None:
+                return self._tdp_clamp(pi)
+            if getattr(self, "tuning", False):
+                return min(self._quiet_allowed() or [0])
+        return self._tdp_top()
+
+    def _quiet_next_power(self, i, gpu=None):
+        """max_quiet: сходинка вгору, коли мінімальна графіка не тримає ціль: наступна без турбо; з турбо —
+        лише якщо гра впирається в процесор (тоді турбо дешевше за вищий профіль)."""
+        if i is None:
+            return None
+        levels = list(getattr(self.pw, "levels", []) or [])
+        cpu = self._cpu_bound(gpu) and getattr(self.pw, "boost_ok", True)
+        c = [j for j, lv in enumerate(levels) if j > i and (not lv.get("boost") or cpu)]
+        return min(c) if c else None
+
+    def _quiet_capped(self):
+        """Тихий режим справді щось обмежує (стеля нижча за повну потужність)."""
+        return self._quiet() != "off" and self._tdp_top() < len(getattr(self.pw, "levels", []) or []) - 1
+
+    def _cpu_bound(self, gpu=None):
+        """Гра впирається в процесор: за підбором графіки (bound) або GPU зараз не завантажений."""
+        b = getattr(self, "game_bound", None)
+        return b == "cpu" or (gpu is not None and gpu < self.QUIET_CPU_GPU and b != "gpu")
+
+    def _quiet_can_lower(self):
+        """Чи є ще куди знижувати графіку: вихід 1440×900 або сходинка автопідбору."""
+        return bool(getattr(self, "quiet_gfx_can", False)) or self._quiet_res_ok()
+
+    def _quiet_res_ok(self):
+        """Вимогливій грі ще можна вихід 1440×900: тихий режим, екран консолі вище 900p (не ТВ),
+        гравець не вибрав власну роздільність, і 1440×900 ще не стоїть."""
+        if self._quiet() == "off" or (getattr(self, "device", None) or {}).get("tv") \
+                or getattr(self, "manual_res", False):
+            return False
+        if int(((self.device.get("res") or [0, 0])[1]) or 0) <= C.QUIET_RES[1]:
+            return False
+        return not self._qgame().get("quiet_res")
+
+    def _quiet_res_active(self):
+        """1440×900 цієї гри діє (запуск на екрані консолі, тихий режим для гри увімкнено)."""
+        return bool(self._quiet() != "off" and not self.device.get("tv") and not getattr(self, "manual_res", False)
+                    and self._qgame().get("quiet_res"))
+
+    def _quiet_set_res(self, on, why):
+        """Вимоглива гра: вихід 1440×900 з наступного запуску (або назад рідна). Роздільність Steam ставить
+        інтерфейс (SetAppResolutionOverride, подія autofps_quiet_res), збережену в грі — res_fix.py."""
+        g = self.games.setdefault(str(self.appid), {})
+        r = "x".join(map(str, C.QUIET_RES))
+        if on:
+            if g.get("quiet_res") == r:
+                return False
+            g["quiet_res"], g["quiet_res_seen"] = r, True
+        elif g.pop("quiet_res", None) is None:
+            return False
+        _save_json(GAMES_FILE, self.games)
+        self._emit("autofps_quiet_res")
+        decky.logger.info(f"тихий режим: {why} — " + (f"вихід гри {r} з наступного запуску" if on
+                                                      else "рідна роздільність з наступного запуску"))
+        if on:
+            self._fg_advise("quiet_res", "AutoFPS: тихий режим — 1440×900",
+                            f"Гра вимоглива: з наступного запуску вихід {r.replace('x', '×')} (екран масштабує) — "
+                            "тихіше й без «мила». Перезапусти гру")
+        return True
+
+    def _quiet_watts(self, i=None):
+        """Скільки Вт дає сходинка (для поради): справжній ліміт профілю, якщо вже відомий."""
+        if i is None:
+            i = self.tdp_cur if getattr(self, "tdp_cur", None) is not None else self._tdp_top()
+        try:
+            lv = self.pw.levels[i]
+        except (AttributeError, IndexError, TypeError):
+            return "тихому живленні"
+        if "watts" in lv:
+            return f"{lv['watts']} Вт"
+        w = (getattr(P.PowerCtl, "spl", {}) or {}).get(lv.get("profile"))
+        if w:
+            return f"{w} Вт"
+        m = re.search(r"≈(\d+) Вт", P.PROFILE_LABEL.get(lv.get("profile"), ""))
+        return f"≈{m.group(1)} Вт" if m else "тихому живленні"
+
+    def _quiet_advice_text(self, fps=None):
+        return (f"Тихий режим: гра не тримає {fps or getattr(self, 'base', 0)} FPS на {self._quiet_watts()} навіть "
+                "з мінімальною графікою — знизь ліміт FPS (напр. 30 + MAKO) або вимкни тихий режим для гри")
+
+    def _quiet_cooled(self, now):
+        cs = getattr(self, "qt_cool_since", 0.0)
+        return bool(cs) and now - cs >= self.QUIET_COOL_S
+
+    def _quiet_mark(self, kind, detail):
+        """Тихий режим, а гра на тихому живленні не тримає ціль (kind="fps") або APU довго гарячіший за
+        ціль (kind="hot"): графіка нижче з наступного запуску — спершу вихід 1440×900, далі сходинка
+        автопідбору (tune.json → quiet_fail). Нижче нікуди — одноразова порада. Раз за сесію на kind."""
+        done = getattr(self, "quiet_marked", None)
+        if done is None:
+            done = self.quiet_marked = set()
+        if kind in done or not getattr(self, "appid", None):
+            return
+        done.add(kind)
+        if self._quiet_res_ok():
+            self._quiet_set_res(True, detail)        # 1440×900 — перший крок «графіки нижче»
+            return
+        if getattr(self, "tuning", False):
+            # підбір графіки іде: позначку допише сам замір (_record_tune) — без гонки за tune.json
+            self.quiet_tune_mark = kind
+            decky.logger.info(f"тихий режим: {detail} — сходинку графіки позначу в замірі")
+            return
+        appid, autotune, tv = str(self.appid), bool(self.settings.get("autotune")), bool(self.device.get("tv"))
+
+        def job():                                   # tune.json — у потоці io
+            e = self._tune_entry(appid) or {}
+            steps, lvl = int(e.get("steps") or 0), int(e.get("level", 0) or 0)
+            can = bool(autotune and steps and e.get("applied_level") is not None and not tv
+                       and not e.get("ineffective") and not e.get("disabled") and not e.get("user_override")
+                       and lvl < steps - 1)
+
+            def fn(x):
+                x["quiet_fail"] = sorted(set(int(v) for v in x.get("quiet_fail", [])) | {lvl})
+                x.pop("converged", None)
+            low = bool(can and self._modify_tune(appid, fn))
+            self._on_loop(lambda: self._quiet_mark_done(kind, detail, lvl, low))
+        self._run_io(job)
+
+    def _quiet_mark_done(self, kind, detail, lvl, lowered):
+        if lowered:
+            decky.logger.info(f"тихий режим: {detail} — графіка на сходинку нижче з наступного запуску "
+                              f"(зараз {lvl + 1})")
+            self._fg_advise("quiet_lower", "AutoFPS: тихий режим — графіка нижче",
+                            ("APU гріється вище цілі тихого режиму" if kind == "hot" else
+                             f"На {self._quiet_watts()} гра не тримає {self.base} FPS") +
+                            ". З наступного запуску графіка на сходинку нижча — перезапусти гру")
+        elif kind == "fps":
+            decky.logger.info(f"тихий режим: {detail} — графіку знижувати нікуди, порада")
+            self._fg_advise("quiet_short", "AutoFPS: тихий режим", self._quiet_advice_text())
+        else:
+            decky.logger.info(f"тихий режим: {detail} — графіку знижувати нікуди")
+
+    def _quiet_tune_tick(self, value):
+        """Підбір графіки в тихому режимі (≥ 1 хв чистої гри): замір на тихому живленні не дотягує до цілі —
+        вихід 1440×900 / графіка ↓ / (max_quiet, мінімальна графіка не потягне) живлення на сходинку ↑.
+        True — діяли (прогноз автопідбору цього разу не потрібен)."""
+        q = self._quiet()
+        if q == "off" or not self.tuning or self.tm_saved_n < self.TM_FORECAST_WINDOWS or self.device.get("tv"):
+            return False
+        import autotune as AT
+        entry = self._tune_entry() or {}
+        steps = int(entry.get("steps") or 0)
+        if not steps:
+            return False
+        lvl = int(entry.get("applied_level", entry.get("level", 0)) or 0)
+        target = C.quality_target(self.settings, self.device)
+        st = self._smooth(getattr(self, "game_started", 0.0), span=self.SM_KEEP_S)
+        rough = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S) == "bad"
+        tg = getattr(self, "tm_gpu", [])
+        gpu = percentile(tg, 0.5) if len(tg) >= 3 else None
+        nxt = self._quiet_next_power(self.tdp_cur, gpu) \
+            if q == "max_quiet" and self.tdp_state == "max" and not getattr(self, "hot", False) else None
+        hist = [h for h in entry.get("history", []) if isinstance(h, dict)]
+        plan = AT.quiet_plan(value, target, lvl, steps, hist, native=not getattr(self, "quiet_res_on", False),
+                             res_ok=self._quiet_res_ok(), can_up=nxt is not None, rough=rough)
+        done = getattr(self, "quiet_plans", None)
+        if done is None:
+            done = self.quiet_plans = set()
+        key = (plan, self.tdp_cur)
+        if plan in ("ok", "lower_gfx") or key in done:
+            return False
+        done.add(key)
+        why = f"≈{value:.0f} FPS при цілі {target} на {self._tdp_label()}"
+        if plan == "res900":
+            self._quiet_set_res(True, f"вимоглива гра ({why})")
+        elif plan == "power_up":
+            self._quiet_power_up(nxt, why)
+        else:
+            decky.logger.info(f"тихий режим: {why} — навіть мінімальна графіка не тримає, вище нікуди")
+            self._fg_advise("quiet_short", "AutoFPS: тихий режим", self._quiet_advice_text(target))
+        return True
+
+    def _quiet_power_up(self, nxt, why):
+        """max_quiet: мінімальна графіка на цій сходинці не тримає ціль — живлення на сходинку вгору, пара
+        оновлюється, графіку підбираємо під нову сходинку заново (від рідної роздільності)."""
+        old = self._tdp_label()
+        self._quiet_set_pair(nxt)
+        if self._qgame().get("quiet_res"):
+            self._quiet_set_res(False, "нова сходинка живлення — графіка знову від рідної роздільності")
+
+        def fn(x):
+            for k in ("history", "failed", "ok", "rough", "quiet_fail", "converged", "last", "unreachable",
+                      "native_result"):
+                x.pop(k, None)
+        # tune.json у цьому ж підборі пише й _record_tune — у тій самій нитці, без гонки
+        self._modify_tune(self.appid, fn)
+        self.tm_windows, self.tm_saved_n, self.tm_pending, self.tm_gpu = [], 0, None, []
+        self._tdp_set(nxt, "(тихий режим: мінімальна графіка не тримає ціль — сходинка вище)")
+        _save_json(GAMES_FILE, self.games)
+        decky.logger.info(f"тихий режим: {why} — {old} → {self._tdp_label()}, графіку підберу під неї")
+        self._notify("AutoFPS: тихий режим",
+                     f"На «{old}» навіть мінімальна графіка не тримає ціль — живлення «{self._tdp_label()}». "
+                     "Графіку підберу під нього й запам'ятаю для гри")
+
+    def _quiet_temp_tick(self, now, t):
+        """Тихий режим: APU гарячіший за ціль (75 / 80 °C) ≥ 60 с поспіль у чистій грі — сходинка живлення
+        нижче (і температурна стеля до охолодження), якщо FPS і плавність тримаються з запасом; інакше графіка
+        нижче з наступного запуску (не просідання FPS посеред гри). Гістерезис 4 °C. Перегрів — окремо."""
+        q = self._quiet()
+        if q == "off" or t is None or not getattr(self, "appid", None) or getattr(self, "power_user", False):
+            self.qt_hot_since = self.qt_cool_since = 0.0
+            return
+        lim = self.QUIET_TEMP[q]
+        if t <= lim - self.QUIET_HYST:
+            self.qt_hot_since = 0.0
+            self.qt_cool_since = getattr(self, "qt_cool_since", 0.0) or now
+            return
+        if t > lim:
+            self.qt_cool_since = 0.0
+        clean = self.phase in ("locked", "manual") and not getattr(self, "idle", False) and \
+            getattr(self, "limit_user", None) is None
+        ok, med, _gpu = self._perf_window(now) if clean else (False, None, None)
+        if t <= lim or not ok:
+            self.qt_hot_since = 0.0                  # у межах цілі, або меню / завантаження — не рахуємо
+            return
+        self.qt_hot_since = getattr(self, "qt_hot_since", 0.0) or now
+        if now - self.qt_hot_since < self.QUIET_HOT_S:
+            return
+        self.qt_hot_since = now                      # наступний крок — не раніше ніж за 60 с
+        why = f"APU {t} °C вище цілі {lim} °C"
+        if self.tdp_state == "off" or self.tdp_cur is None or getattr(self, "tuning", False):
+            self._quiet_mark("hot", why)             # живленням не керуємо / іде замір графіки
+            return
+        sv = self._smooth_power()
+        holds = sv == "good" and getattr(self, "tdp_bad", 0) == 0 and med is not None and \
+            (self._vrr() or med >= self.base * 0.97)
+        nxt = self._tdp_down(self.tdp_cur)
+        if holds and nxt is not None:
+            self.quiet_ceil = nxt
+            self._tdp_set(nxt, f"(тихий режим: {why})")
+            return
+        self._quiet_mark("hot", why)
+
+    def _quiet_hold_only(self):
+        """Тихий режим, а живленням AutoFPS не керує (VRR, зарядка, «Повна»): профіль гравця лишаємо, якщо
+        він не вищий за стелю; вищий (чи з турбо) — ставимо стелю до кінця гри, після гри — як було."""
+        if getattr(self, "_quiet_hold_pending", False):
+            return
+        self._quiet_hold_pending = True
+        appid, gen = self.appid, getattr(self, "_tdp_gen", 0)
+
+        def job():
+            idx = self._tdp_current_index()          # steamosctl — у потоці io
+
+            def back():
+                self._quiet_hold_pending = False
+                if self.appid != appid or getattr(self, "_tdp_gen", 0) != gen or self.tdp_state != "off" \
+                        or getattr(self, "power_user", False) or self._quiet() == "off" \
+                        or self._tdp_wanted() != "off":
+                    return
+                if idx is not None and idx in self._quiet_allowed():
+                    return                           # профіль гравця і так тихий — не чіпаємо
+                tgt = self._tdp_clamp(idx if idx is not None else self._tdp_top())
+                self.tdp_state = "max"               # тримаємо стелю; профіль змінить гравець — його вибір
+                self._tdp_set(tgt, "(тихий режим: стеля замість профілю гравця)")
+            self._on_loop(back)
+        self._run_io(job)
+
     def _tdp_wanted(self):
-        """off — не керуємо; max — повна потужність; auto — шукаємо найтихішу сходинку, що тримає FPS.
-        0.90: з MAKO при базі < 40 (без VRR) замість тихішої сходинки — повна: базу тримаємо ідеально рівно."""
+        """off — не керуємо; max — найпотужніша дозволена сходинка (повна або стеля тихого режиму);
+        auto — шукаємо найтихішу сходинку, що тримає FPS.
+        0.90: з MAKO при базі < 40 (без VRR) замість тихішої сходинки — max: базу тримаємо ідеально рівно
+        (0.91: у тихому режимі max = стеля, рівність бази — графікою або порадою)."""
         want = self._tdp_wanted_raw()
         if want == "auto" and self._fg_strict():
             return "max"
@@ -1541,6 +1951,8 @@ class Plugin:
         if not self.settings.get("boost_ab") or mode == "safe" or not self.pw.available or \
                 not getattr(self.pw, "boost_ok", False) or getattr(self, "power_user", False):
             return
+        if self._quiet() != "off":
+            return                               # тихий режим: турбо лише для упору в процесор (підбір живлення)
         e = self._tune_entry() or {}
         if e.get("bound") != "gpu" or self._tdp_wanted() != "off":
             return                               # живленням (і турбо) уже керує підбір сходинок
@@ -1795,27 +2207,46 @@ class Plugin:
         self.tdp_ref = None
         self.tdp_good = self.tdp_edge = 0
         # профіль custom (TDP гравця) перевіряє перша задача _tdp_set у потоці io (знімок)
+        q = self._quiet()
+        if q != "off" and self._qgame().get("quiet_turbo") and getattr(self, "game_bound", None) != "gpu":
+            self.quiet_turbo = True          # минулого разу без турбо ціль не трималась (упор у процесор)
         if want == "off":
             if self.tdp_state != "off":
                 self._tdp_restore()
                 self.tdp_cur = None
             self.tdp_state = "off"
+            if q != "off":
+                self._quiet_hold_only()      # профіль гравця — але не вище стелі тихого режиму
             return
-        top = len(self.pw.levels) - 1
         if want == "auto" and self.tuning:
-            want = "max"          # графіка міряється на повній потужності, тихіше — після підбору
+            want = "max"          # графіка міряється на одній сходинці (повна / тихого режиму), тихіше — після
         if want == "max":
+            hold = self._quiet_hold_level()
             self.tdp_state = "max"
-            self._tdp_set(top, "(підбір графіки — повна потужність)" if self.tuning
-                          else "(MAKO, база < 40 — повна потужність для рівних кадрів)" if self._fg_strict()
-                          else "(зарядка — повна потужність)")
+            if q == "max_quiet" and self.tuning and self._quiet_pair_idx() is None:
+                self._quiet_set_pair(hold)   # пара: графіку підбираємо на найтихішій сходинці
+                _save_json(GAMES_FILE, self.games)
+            full = ("найтихіша сходинка пари" if q == "max_quiet" else "стеля тихого режиму") \
+                if q != "off" and (q == "max_quiet" or self._quiet_capped()) else "повна потужність"
+            self._tdp_set(hold, f"(підбір графіки — {full})" if self.tuning
+                          else f"(MAKO, база < 40 — {full}" + (", рівність бази — графікою)" if q != "off"
+                                                              else " для рівних кадрів)") if self._fg_strict()
+                          else f"(зарядка — {full})")
             return
         self.tdp_key = self._tdp_saved_key()
-        saved = (self.games.get(str(self.appid)) or {}).get("tdp", {}).get(self.tdp_key)
+        if q == "max_quiet" and self._quiet_pair_idx() is not None:
+            # пара «графіка + живлення» — одразу з неї, без підбору на максимумі
+            self.tdp_state = "settled"
+            self._tdp_set(self._tdp_clamp(self._quiet_pair_idx()), "(тихий режим: пара для цієї гри)")
+            return
+        saved = self._qgame().get("tdp", {}).get(self.tdp_key)
         idx = self.pw.index_of(saved) if saved is not None else None
+        top = self._tdp_top()
         if idx is not None:
             self.tdp_state = "settled"
-            self._tdp_set(idx, "(збережене для цієї гри)")
+            lim = self._tdp_clamp(idx)       # збережене з турбо / вище стелі — не обходить тихий режим
+            self._tdp_set(lim, "(збережене для цієї гри)" if lim == idx else
+                          f"(збережене {self.pw.label(idx)} — обмежено тихим режимом)")
         else:
             self.tdp_state = "descending"
             self._tdp_set(top, "(старт підбору)")
@@ -1829,16 +2260,60 @@ class Plugin:
         if eco.get("state") == "trial" and eco.get("t", 0) > self.game_started and self._bat_key(key):
             return                          # економ увімкнено під час цієї гри — підбір з наступного запуску
         g.setdefault("tdp", {})[key] = self.pw.key(self.tdp_cur)
+        if self._quiet() == "max_quiet" and not getattr(self, "quiet_temp", False):
+            self._quiet_set_pair(self.tdp_cur)          # пара «графіка + живлення» для наступного запуску
         _save_json(GAMES_FILE, self.games)
 
     def _tdp_rescue(self):
-        """FPS просів, а живлення знижено нами — спершу додаємо потужність, а не знижуємо FPS."""
+        """FPS просів, а живлення знижено нами — спершу додаємо потужність, а не знижуємо FPS.
+        Тихий режим: max_quiet — графіка нижче з наступного запуску, зараз сходинка вгору лише в межах
+        м'якої стелі (не запам'ятовуємо); на мінімальній графіці — сходинка вгору й нова пара."""
         if self.tdp_state not in ("descending", "settled") or self.tdp_cur is None \
-                or self.tdp_cur >= len(self.pw.levels) - 1 or getattr(self, "hot", False):
-            return False
-        _ok0, _m0, g0 = self._perf_window(time.time())
+                or getattr(self, "hot", False):
+            return False                             # (на найпотужнішій сходинці — сходинки вгору немає)
+        now = time.time()
+        _ok0, _m0, g0 = self._perf_window(now)
         if g0 is not None and g0 < 70:
             return False                             # GPU майже вільний — живлення не допоможе (підкачка)
+        q = self._quiet()
+        temp = False
+        if getattr(self, "quiet_ceil", None) is not None and self._tdp_up(self.tdp_cur) is None \
+                and self._quiet_cooled(now):
+            # APU охолов після температурної стелі — знову можна на сходинку вгору
+            self.quiet_ceil = min([j for j in self._quiet_allowed(ceil=False) if j > self.quiet_ceil],
+                                  default=None)
+            self.qt_cool_since = now                 # наступне підняття — після нового охолодження
+        if q == "max_quiet":
+            what = f"на {self._tdp_label()} не тримає {self.base} FPS"
+            if self._quiet_can_lower():
+                # найменша потужність важливіша за якість: графіку нижче з наступного запуску, а зараз
+                # (ціль рівно — найважливіше) сходинка вгору лише в межах м'якої стелі, без запам'ятовування
+                self._quiet_mark("fps", what)
+                nxt = self._tdp_up(self.tdp_cur)
+                if nxt is None or nxt > self._quiet_cap_index(q) or self.pw.levels[nxt].get("boost"):
+                    return False
+                temp = True
+            else:
+                nxt = self._quiet_next_power(self.tdp_cur, g0)   # мінімальна графіка: живлення ↑ на одну
+                qc = getattr(self, "quiet_ceil", None)
+                if nxt is not None and qc is not None and nxt > qc:
+                    nxt = None                       # гаряче: температурна стеля важливіша
+                if nxt is None:
+                    self._quiet_mark("fps", what)
+                    return False
+        else:
+            nxt = self._tdp_up(self.tdp_cur)
+            if nxt is None and q == "quiet" and not getattr(self, "quiet_turbo", False) \
+                    and self._cpu_bound(g0) and getattr(self.pw, "boost_ok", True):
+                # тихий режим: турбо CPU — лише коли гра впирається в процесор і без нього ціль не тримається
+                self.quiet_turbo = True
+                self.games.setdefault(str(self.appid), {})["quiet_turbo"] = True
+                decky.logger.info("тихий режим: гра впирається в процесор — дозволяю турбо CPU")
+                nxt = self._tdp_up(self.tdp_cur)
+            if nxt is None:
+                if q != "off":
+                    self._quiet_mark("fps", f"на стелі ({self._tdp_label()}) не тримає {self.base} FPS")
+                return False                         # живлення не піднімаємо — графіка / рівень FPS
         self.tdp_floor = max(self.tdp_floor, self.tdp_cur)
         try:
             _ok, med, _g = self._perf_window(time.time())
@@ -1847,7 +2322,14 @@ class Plugin:
                 g.setdefault("tdp_fps", {}).setdefault(self.tdp_key, {})[self.pw.key(self.tdp_cur)] = round(med, 1)
         except Exception:  # noqa: BLE001
             pass
-        self._tdp_set(self.tdp_cur + 1, "(не тримало FPS)")
+        self._tdp_set(nxt, "(тихий режим: лише в цій сесії, графіка нижче з наступного запуску)" if temp
+                      else "(не тримало FPS)")
+        if temp:
+            self.quiet_temp = True
+            if self.tdp_state == "descending":
+                self.tdp_state = "settled"
+            self.tdp_samples = []
+            return True
         if self.tdp_state == "descending":
             self.tdp_state = "settled"
             self._notify(f"AutoFPS: {self._tdp_label()}",
@@ -1882,6 +2364,7 @@ class Plugin:
         t = self.telemetry.get("temp")
         if t is None:
             return
+        self._quiet_temp_tick(now, t)
         if t >= 90:
             self.hot_since = getattr(self, "hot_since", 0) or now
             self.cool_since = 0
@@ -1911,7 +2394,8 @@ class Plugin:
                         self._thermal_pending = False
                         if idx and self.tdp_state == "off" and self.appid == appid \
                                 and not getattr(self, "power_user", False):
-                            self._tdp_set(idx - 1, f"(перегрів {t} °C)")
+                            down = self._tdp_down(idx)
+                            self._tdp_set(idx - 1 if down is None else down, f"(перегрів {t} °C)")
                             self.tdp_state, self.thermal_owned = "settled", True
                             self._hot_notify(t)
                     self._on_loop(back)
@@ -1919,7 +2403,8 @@ class Plugin:
         elif self.hot and t >= 90 and self.hot_since and now - self.hot_since >= 30 and \
                 self.tdp_state in ("descending", "settled", "max") and self.tdp_cur:
             # "max" (0.90: MAKO, база < 40 — повна потужність і від батареї) теж поступається перегріву
-            self._tdp_set(self.tdp_cur - 1, f"(перегрів {t} °C)")
+            down = self._tdp_down(self.tdp_cur)
+            self._tdp_set(self.tdp_cur - 1 if down is None else down, f"(перегрів {t} °C)")
             self.tdp_state = "settled"           # без _tdp_save: перегрів — не властивість гри
             self.hot_since = now
             self._hot_notify(t)
@@ -2029,13 +2514,13 @@ class Plugin:
         self.tdp_edge = 0
         if self.tdp_state == "descending":
             self.tdp_good = 0
-            nxt = self.tdp_cur - 1
-            if self._not_cheaper(nxt):
+            nxt = self._tdp_down(self.tdp_cur)
+            if nxt is not None and self._not_cheaper(nxt):
                 # нижча сходинка насправді не економніша (заміряно з батареї) — лишаємо запас FPS
                 self.tdp_state = "settled"
                 self._tdp_save()
                 return
-            if nxt <= self.tdp_floor or nxt < 0:
+            if nxt is None or nxt <= self.tdp_floor:
                 self.tdp_state = "settled"
                 self._tdp_save()
                 self._notify(f"AutoFPS: {self._tdp_label()}",
@@ -2721,7 +3206,8 @@ class Plugin:
         value = percentile(good, 0.5)
         self._record_tune(value)
         self.tm_saved_n = n
-        self._tm_forecast(value)
+        if not self._quiet_tune_tick(value):
+            self._tm_forecast(value)
 
     def _tm_forecast(self, value):
         """Що зміниться при наступному запуску — кажемо одразу, щоб можна було перезапустити гру."""
@@ -2734,7 +3220,8 @@ class Plugin:
         cur = int(e.get("level", 0))
         target = C.quality_target(self.settings, self.device)
         try:
-            new, note = AT.decide(e, target, int(e["steps"]), max(int(e.get("user_level") or 0), int(e.get("eco_min") or 0)))
+            new, note = AT.decide(e, target, int(e["steps"]), max(int(e.get("user_level") or 0), int(e.get("eco_min") or 0)),
+                                  quiet=self._quiet() != "off")
         except Exception as ex:  # noqa: BLE001
             decky.logger.warning(f"прогноз графіки: {ex}")
             return
@@ -2745,6 +3232,9 @@ class Plugin:
         steps = int(e["steps"])
         if "недосяжна" in (note or "") or (value < target * 0.95 and cur >= steps - 1):
             self._modify_tune(self.appid, lambda x: x.update(unreachable=target))
+            if self._quiet_capped():
+                self._notify("AutoFPS: тихий режим", self._quiet_advice_text(target))
+                return
             self._notify("AutoFPS: ціль недосяжна",
                          f"≈{value:.0f} FPS при цілі {target}, а графіку далі знижувати нікуди. "
                          "Допоможе генерація кадрів (MAKO) або «Більше FPS: рендер 50 %» на вкладці FSR 4")
@@ -2824,8 +3314,14 @@ class Plugin:
                 entry["last"].update(low1=round(st["low1"], 1), stut=round(st["stutters_min"], 1),
                                      smooth=v != "bad")
                 if v == "bad":
-                    decky.logger.info(f"замір графіки: середнє тримає, але кадри нерівні ({C.smooth_text(st)}) "
-                                      f"при цілі {target}")
+                    held = st.get("avg", 0) >= target * 0.97
+                    decky.logger.info("замір графіки: " + ("середнє тримає, але кадри нерівні" if held
+                                                           else "середнє нижче цілі, кадри нерівні") +
+                                      f" ({C.smooth_text(st)}) при цілі {target}")
+        if getattr(self, "quiet_tune_mark", None):
+            # тихий режим: на стелі не тримало ціль / APU гарячіший за ціль — ця сходинка «не тягне»
+            entry["quiet_fail"] = sorted(set(int(x) for x in entry.get("quiet_fail", []))
+                                         | {int(entry["applied_level"])})
         g = getattr(self, "tm_gpu", [])
         if len(g) >= 3:
             entry["last"]["gpu"] = round(percentile(g, 0.5), 1)
@@ -2850,7 +3346,8 @@ class Plugin:
         old = self.games.get(key) or {}
         self.games[key] = {
             **{k: old[k] for k in ("tdp", "tdp_w", "tdp_fps", "eco", "gpu", "gpu_fail", "gpu_starved",
-                                   "drop_pending", "fg_advice") if k in old},
+                                   "drop_pending", "fg_advice", "quiet", "quiet_turbo", "quiet_pair",
+                                   "quiet_res", "quiet_res_seen") if k in old},
             "base": base, "mult": mult,
             "native_p10": round(self.native_p10, 1),
             "device": self.device["id"], "updated": int(time.time()),
@@ -2862,7 +3359,8 @@ class Plugin:
         self.phase, self.phase_t, self.samples = "probe", now, []
         self.probe_from = self.base if upgrade else 0
         if not upgrade and self.pw.available and (self.tdp_state != "off" or self._tdp_wanted() != "off"):
-            self._tdp_set(len(self.pw.levels) - 1, "(замір без обмежень)")
+            self._tdp_set(self._quiet_hold_level(), "(замір без обмежень" +
+                          (", тихий режим)" if self._quiet() != "off" else ")"))
             if self.tdp_orig is not None:
                 self.tdp_state, self.tdp_key = "max", None
         self.last_probe = now
@@ -3289,7 +3787,17 @@ class Plugin:
                 self.settings["last_fg_mult"] = max(1, self.sfg)   # для цілі підбору графіки
                 _save_json(SETTINGS_FILE, self.settings)
             self._mark_app(self.appid, seen=int(now))
-            self.tuning = self._tuning_active(self._tune_entry())
+            te = self._tune_entry()
+            self.tuning = self._tuning_active(te)
+            self.game_bound = (te or {}).get("bound")       # тихий режим: турбо лише для упору в процесор
+            self.tune_level = (te or {}).get("applied_level")
+            self.quiet_gfx_can = bool(te and self.settings.get("autotune") and te.get("steps")
+                                      and te.get("applied_level") is not None and not self.device.get("tv")
+                                      and not te.get("ineffective") and not te.get("disabled")
+                                      and not te.get("user_override")
+                                      and int(te.get("applied_level") or 0) < int(te.get("steps")) - 1)
+            self.manual_res = bool(_load_json(os.path.join(CFG_DIR, "resolution.json"), {}).get(str(self.appid)))
+            self.quiet_res_on = self._quiet_res_active()
             self.message = "Розігрів (завантаження, шейдери)…"
             if self.settings["enabled"]:
                 saved = self.games.get(self._level_key()) or {}
@@ -3724,13 +4232,21 @@ class Plugin:
         з наступного запуску (автопідбір), а якщо нікуди — порада вимкнути генерацію."""
         if self.tuning:
             return                                  # підбір графіки іде: вирок плавності запише сам замір
+        self.fg_bad = 0                             # наступний вирок — після нових SM_BAD_WINDOWS вікон
+        if getattr(self, "fg_rough_done", None) is not None:
+            return                                  # уже позначено / порадили в цій сесії (графіка до перезапуску та сама)
         e = self._tune_entry() or {}
         steps = int(e.get("steps") or 0)
         lvl = int(e.get("level", 0) or 0)
+        self.fg_rough_done = lvl
         can = bool(self.settings.get("autotune") and steps and e.get("applied_level") is not None
                    and not self.device.get("tv") and not e.get("ineffective") and not e.get("disabled")
                    and not e.get("user_override") and lvl < steps - 1)
         txt = C.smooth_text(st)
+        if self._quiet_res_ok():
+            # тихий режим: вимоглива гра — спершу вихід 1440×900, а не сходинки якості
+            self._quiet_set_res(True, f"{self.base} FPS з MAKO нерівні ({txt})")
+            return
         if can:
             target = C.quality_target(self.settings, self.device)
 
@@ -3745,6 +4261,17 @@ class Plugin:
                                 f"{self.base} FPS гри з генерацією ×{self.sfg} ідуть нерівно ({txt}). З наступного "
                                 "запуску графіка на сходинку нижча — перезапусти гру. Або вимкни генерацію у вкладці MAKO")
                 return
+        nxt = self._quiet_next_power(self.tdp_cur) if self._quiet() == "max_quiet" and self.tdp_state == "max"             and not getattr(self, "hot", False) else None
+        if nxt is not None:
+            # max_quiet: мінімальна графіка не тримає базу рівно — живлення на сходинку вгору, нова пара
+            self._quiet_set_pair(nxt)
+            self._tdp_set(nxt, f"(тихий режим: мінімальна графіка не тримає {self.base} FPS рівно — сходинка вище)")
+            _save_json(GAMES_FILE, self.games)
+            return
+        if self._quiet_capped() or self._quiet() == "max_quiet":
+            decky.logger.info(f"плавність: {self.base} FPS з MAKO нерівні на стелі тихого режиму ({txt}) — порада")
+            self._fg_advise("quiet_short", "AutoFPS: тихий режим", self._quiet_advice_text())
+            return
         self._fg_advise("rough_off", "AutoFPS: генерація кадрів не допомагає",
                         f"{self.base} FPS гри нерівні навіть на повному живленні ({txt}). Генерація ×{self.sfg} "
                         "підсилює кожне просідання — вимкни її у вкладці MAKO або знизь ліміт FPS")
@@ -3782,8 +4309,7 @@ class Plugin:
             self.fg_bad = getattr(self, "fg_bad", 0) + 1
         elif v == "good":
             self.fg_bad = 0
-        levels = len(getattr(self.pw, "levels", []) or [])
-        top = self.tdp_state in ("off", "max") or self.tdp_cur is None or self.tdp_cur >= levels - 1
+        top = self.tdp_state in ("off", "max") or self.tdp_cur is None or self.tdp_cur >= self._tdp_top()
         if v == "bad" and self.fg_bad >= self.SM_BAD_WINDOWS and top and self.gpu_cur is None:
             self._fg_rough(st)                     # (3) навіть ліміт не рівний на повній потужності
             return
@@ -3866,6 +4392,13 @@ class Plugin:
             "graphics_target_why": C.quality_target_why(eff, self.device),
             "smooth": self._smooth_status(),
             "fg_advice": getattr(self, "fg_advice_text", "") or "",
+            "quiet": {"mode": C.quiet_for(eff), "appid": prof_app,
+                      "game_off": bool(prof_app and (self.games.get(str(prof_app)) or {}).get("quiet") == "off"),
+                      "active": self._quiet() if self.appid else None,
+                      "temp_target": self.QUIET_TEMP.get(self._quiet()) if self.appid else None,
+                      "ceil": self.pw.label(self._tdp_top()) if self.appid and self._quiet_capped() else None,
+                      "res": "×".join(map(str, C.QUIET_RES)) if self.appid and getattr(self, "quiet_res_on", False)
+                      else None},
         }
 
     def _smooth_status(self):
@@ -4162,7 +4695,10 @@ class Plugin:
             self.applied_key = None
             if getattr(self, "phase", None) == "waiting":
                 self.phase, self.phase_t = "warmup", time.time()
-        if key in ("auto_tdp", "vrr_eco", "stable_mode") and getattr(self, "phase", None) in ("locked", "manual"):
+        if key == "quiet":
+            self.quiet_ceil, self.quiet_turbo = None, False
+            self._emit("autofps_quiet_res")          # роздільність 1440×900 — додати / повернути
+        if key in ("auto_tdp", "vrr_eco", "stable_mode", "quiet") and getattr(self, "phase", None) in ("locked", "manual"):
             self._tdp_begin()                    # одразу, а не з наступного запуску
         if key in ("mode", "bat_mode", "ac_mode", "enabled"):
             self.limit_user = None           # повзунок AutoFPS — ліміт знову веде AutoFPS
@@ -4175,6 +4711,26 @@ class Plugin:
             elif self.cur_info.get("ext_fg"):
                 self.mango_cap = True
             write_mango_limit(self._mango_cap_value())
+
+    async def set_game_quiet(self, appid, on):
+        """Тихий режим для окремої гри: on=False — вимкнено лише для неї (games.json → quiet: off)."""
+        a = str(appid or "")
+        if not a or a == "0":
+            return False
+        g = self.games.setdefault(a, {})
+        if on:
+            g.pop("quiet", None)
+        else:
+            g["quiet"] = "off"
+        snap = json.loads(json.dumps(self.games))
+        self._run_io(lambda: _save_json(GAMES_FILE, snap))     # запис — у потоці io, не в циклі подій
+        decky.logger.info(f"тихий режим для {a}: {'як загальний' if on else 'вимкнено'}")
+        self._emit("autofps_quiet_res")
+        if str(self.appid or "") == a:
+            self.quiet_ceil, self.quiet_turbo = None, False
+            if self.phase in ("locked", "manual"):
+                self._tdp_begin()                  # одразу, а не з наступного запуску
+        return True
 
     async def set_game_resolution(self, appid, res):
         """Вибрана в AutoFPS роздільність гри (Steam ставить її сам; тут — для підбору графіки)."""
@@ -4193,8 +4749,13 @@ class Plugin:
                 for f in ("history", "failed", "ok", "converged", "ineffective", "last", "start_scaled", "ladder_sig"):
                     tune[k].pop(f, None)
         _save_json(TUNE_FILE, tune)
-        self.games.pop(a, None)
+        old = self.games.pop(a, None) or {}
+        if old.get("quiet") == "off":
+            self.games[a] = {"quiet": "off"}       # вимкнений для гри тихий режим — не губимо
+        if old.get("quiet_res_seen"):
+            self.games.setdefault(a, {})["quiet_res_seen"] = True   # res_fix поверне 1440×900 у грі
         _save_json(GAMES_FILE, self.games)
+        self._emit("autofps_quiet_res")
         return True
 
     # ---------------- телевізор: подія ядра про (від)підключення екрана, без опитування
@@ -4296,9 +4857,33 @@ class Plugin:
             touched |= set(games)
             _save_json(touched_file, sorted(touched))
         else:
-            handheld = {a: res.get(a, "Default") for a in touched | set(res)}
+            quiet = self._quiet_res_map(res, external=False)
+            handheld = {a: res.get(a) or quiet.get(a) or "Default" for a in touched | set(res) | set(quiet)}
         render = list(C.tv_render_size(ext, self.settings.get("tv_max_height", 1080))) if ext and on else None
         return {"external": ext, "enabled": on, "games": games, "handheld": handheld, "render": render}
+
+    def _quiet_res_map(self, res=None, external=None):
+        """{appid: "1440x900"} — вимогливі ігри тихого режиму (без власної роздільності гравця)."""
+        res = _load_json(os.path.join(CFG_DIR, "resolution.json"), {}) if res is None else res
+        out = {}
+        for a in list(self.games):
+            r = C.quiet_res_for(a, self.settings, self.games, manual=res.get(a) or "", external=external)
+            if r:
+                out[a] = r
+        return out
+
+    async def quiet_res_state(self):
+        """Для інтерфейсу: яким іграм Steam має запускати 1440×900 (SetAppResolutionOverride). На ТВ — нічого:
+        там роздільність веде логіка телевізора."""
+        def job():
+            ext = bool(C.external_display())
+            return {"want": {} if ext else self._quiet_res_map(external=False), "tv": ext,
+                    "res": "x".join(map(str, C.QUIET_RES))}
+        try:
+            return await self._blocking(job)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"quiet_res_state: {e!r}")
+            return {"want": {}, "tv": True, "res": "x".join(map(str, C.QUIET_RES))}
 
     async def display_restored(self):
         """Інтерфейс повернув роздільності після відключення телевізора."""

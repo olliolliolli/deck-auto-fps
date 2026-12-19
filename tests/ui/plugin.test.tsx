@@ -30,8 +30,9 @@ describe("плагін", () => {
     });
     expect(plugin.name).toBe("AutoFPS");
     const events = addEventListener.mock.calls.map((c) => c[0]).sort();
-    expect(events).toEqual(["autofps_display", "autofps_mako_cap", "autofps_mako_cap_restore", "autofps_toast"]);
+    expect(events).toEqual(["autofps_display", "autofps_mako_cap", "autofps_mako_cap_restore", "autofps_quiet_res", "autofps_toast"]);
     expect(callsOf("display_state")).toHaveLength(1);
+    expect(callsOf("quiet_res_state")).toHaveLength(1);       // тихий режим: роздільність Steam — при старті
 
     suspendCb!();                                            // Steam: «готую до сну» → бекенд on_suspend
     expect(callsOf("on_suspend")).toHaveLength(1);

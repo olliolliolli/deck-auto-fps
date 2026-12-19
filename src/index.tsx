@@ -29,6 +29,7 @@ import { ProfileCard } from "./ui/ProfileCard";
 import { C } from "./ui/theme";
 import { Ue5Section } from "./ui/Ue5Section";
 import { ActionButton, AToggle, BigButton, Check, FButton, FooterNote, Label, MoreBlock, Note, Pills, Select } from "./ui/widgets";
+import { planQuietRes, QUIET_PREV } from "./quietRes";
 
 declare const SteamClient: any;
 
@@ -269,6 +270,8 @@ const retune = callable<[appid?: string], { ok: boolean; message: string }>("ret
 const listGames = callable<[], Game[]>("list_games");
 const setGameEnabled = callable<[appid: number, enabled: boolean], boolean>("set_game_enabled");
 const setGameResolution = callable<[appid: number, res: string], boolean>("set_game_resolution");
+const setGameQuiet = callable<[appid: string, on: boolean], boolean>("set_game_quiet");
+const quietResState = callable<[], { want: Record<string, string>; tv: boolean; res: string }>("quiet_res_state");
 const restoreOriginal = callable<[], boolean>("restore_original");
 const collectDiagnostics = callable<[], { ok: boolean; path?: string; error?: string }>("collect_diagnostics");
 const displayState = callable<[], DisplayState>("display_state");
@@ -959,6 +962,21 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
               />
               <Note>Тріщить звук (напр. при стрільбі)? Більший буфер прибирає тріск ціною невеликої затримки{audio.known ? ". Для цієї гри — увімкнено за замовчуванням" : ""}</Note>
             </>
+          )}
+          {st.quiet && st.quiet.mode !== "off" && st.quiet.appid === String(appid) && (
+            <AToggle
+              label="Тихий режим у цій грі"
+              description={
+                st.quiet.game_off
+                  ? "Вимкнено для цієї гри: живлення й графіка як без тихого режиму, рідна роздільність"
+                  : `Діє загальний тихий режим${st.quiet.res ? ` · гра йде в ${st.quiet.res}` : ""}${st.quiet.ceil ? ` · стеля: ${st.quiet.ceil}` : ""}`
+              }
+              checked={!st.quiet.game_off}
+              onChange={async (v) => {
+                const ok = await setGameQuiet(String(appid), v).catch(() => false);
+                toaster.toast({ title: "AutoFPS", body: ok ? (v ? "Тихий режим для гри увімкнено" : "Тихий режим для гри вимкнено") : "Не вдалося змінити" });
+              }}
+            />
           )}
           <Note>Чиста картинка, UE5 твік і пропуск заставок — для всіх ігор у «Ще» → «Графіка ігор»</Note>
           {enabled && (
@@ -2056,6 +2074,25 @@ function MoreTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
               : "Профіль живлення не змінюю — його вибираєш ти або Steam (захист від перегріву лишається)"}
           {!st.power?.tdp_available ? ". Керування живленням на цьому пристрої недоступне" : ""}
         </Note>
+        <Label>Тихий режим</Label>
+        <Pills
+          small
+          options={[
+            { id: "off", label: "Вимкнено" },
+            { id: "quiet", label: "Тихо" },
+            { id: "max_quiet", label: "Максимально тихо" },
+          ]}
+          value={s.quiet ?? "max_quiet"}
+          onPick={(v) => update("quiet", v)}
+        />
+        <Note>
+          {(s.quiet ?? "max_quiet") === "max_quiet"
+            ? "Найменша потужність, що тримає ціль рівно: спершу графіка нижче (у вимогливих іграх — 1440×900), живлення вище лише коли й мінімальна графіка не тягне. Без турбо (крім упору в процесор), APU до 75 °C. З MAKO — база 40 (80 на екрані)"
+            : s.quiet === "quiet"
+              ? "Не вище «Продуктивний» без турбо (турбо — лише при упорі в процесор), графіка під цю стелю, APU до 80 °C"
+              : "Живлення й графіку підбираю як раніше (до повної потужності)"}
+          {s.quiet !== "off" && !st.power?.tdp_available ? ". Керування живленням недоступне — діє лише графіка" : ""}
+        </Note>
         <PanelSectionRow>
           <FpsSlider label={ac ? "Ліміт від батареї" : "Ліміт від зарядки"} value={cur} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(other, m)} />
         </PanelSectionRow>
@@ -2556,6 +2593,48 @@ export default definePlugin(() => {
   };
   addEventListener("autofps_display", onDisplay);
 
+  // Тихий режим: вимогливі ігри — «Роздільність гри» 1440×900 (діє з наступного запуску)
+  let quietBusy = false;
+  const quietSync = async () => {
+    if (quietBusy) return;
+    quietBusy = true;
+    try {
+      const st = await quietResState();
+      if (st.tv) return;
+      let prev: Record<string, string> = {};
+      try {
+        prev = JSON.parse(localStorage.getItem(QUIET_PREV) || "{}");
+      } catch {
+        prev = {};
+      }
+      const cur: Record<string, string | null> = {};
+      for (const id of new Set([...Object.keys(st.want), ...Object.keys(prev)])) {
+        try {
+          cur[id] = String(await Promise.resolve(SteamClient.Apps.GetResolutionOverrideForApp(Number(id))));
+        } catch {
+          cur[id] = null;
+        }
+      }
+      const { ops, next } = planQuietRes(st.want, prev, cur);
+      for (const op of ops) {
+        try {
+          SteamClient.Apps.SetAppResolutionOverride(Number(op.appid), op.res);
+        } catch {
+          /* гру видалено */
+        }
+      }
+      localStorage.setItem(QUIET_PREV, JSON.stringify(next));
+    } catch {
+      /* бекенд недоступний — наступного разу */
+    } finally {
+      quietBusy = false;
+    }
+  };
+  quietSync();
+  const onQuietRes = () => void quietSync();
+  addEventListener("autofps_quiet_res", onQuietRes);
+  const quietTimer = window.setInterval(() => void quietSync(), 60000);
+
   return {
     name: "AutoFPS",
     titleView: (
@@ -2591,6 +2670,8 @@ export default definePlugin(() => {
       removeEventListener("autofps_mako_cap_restore", onMakoCapRestore);
       window.clearInterval(watch);
       removeEventListener("autofps_display", onDisplay);
+      removeEventListener("autofps_quiet_res", onQuietRes);
+      window.clearInterval(quietTimer);
       try {
         keyReg?.unregister?.();
       } catch {

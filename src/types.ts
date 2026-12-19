@@ -19,6 +19,8 @@ export type Settings = {
   dock_auto?: boolean;
   dock_audio?: boolean;
   tv_max_height?: number;
+  /** тихий режим (0.91): off | quiet | max_quiet */
+  quiet?: "off" | "quiet" | "max_quiet";
 };
 
 export type Tune = {
@@ -70,6 +72,16 @@ export type Status = {
   energy?: Energy | null;
   forecast?: { w: number; min_now: number | null; min_full: number | null; n: number } | null;
   render?: string;
+  /** тихий режим (0.91): загальний, для вибраної гри, що діє зараз */
+  quiet?: {
+    mode: "off" | "quiet" | "max_quiet";
+    appid: string | null;
+    game_off: boolean;
+    active: "off" | "quiet" | "max_quiet" | null;
+    temp_target: number | null;
+    ceil: string | null;
+    res: string | null;
+  };
 };
 
 export type Energy = {

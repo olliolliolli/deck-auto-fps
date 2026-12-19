@@ -65,11 +65,19 @@ def screen(drm=None):
     return panel_size(drm)
 
 
-def target_for(w, h, scr, appid=None, res_file=None):
-    """Нова роздільність для збереженої (w, h) або None, якщо співвідношення вже правильне."""
+def target_for(w, h, scr, appid=None, res_file=None, quiet=None, quiet_back=None):
+    """Нова роздільність для збереженої (w, h) або None, якщо співвідношення вже правильне.
+    quiet=(1440, 900) — тихий режим, вимоглива гра: на екрані консолі гра має взяти саме її (інакше
+    збережені 1920×1200 перекриють роздільність Steam). quiet_back=(1440, 900) — після гри / тихий
+    режим вимкнено: наше 1440×900 назад на екран консолі (гра поза тихим режимом — рідна)."""
     if not (w and h and scr):
         return None
     sw, sh = scr
+    if quiet and abs((w / h) - (sw / sh)) / (sw / sh) <= 0.03 and (w, h) != tuple(quiet) \
+            and abs(quiet[0] / quiet[1] - sw / sh) / (sw / sh) <= 0.03:
+        return tuple(quiet)
+    if quiet_back and (w, h) == tuple(quiet_back) and not quiet:
+        return sw, sh
     if abs((w / h) - (sw / sh)) / (sw / sh) <= 0.03 and w <= sw and h <= sh:
         return None                     # і форма, і розмір уже підходять
     want = sw / sh
@@ -91,6 +99,25 @@ def target_for(w, h, scr, appid=None, res_file=None):
 
 # ------------------------------------------------------------------ формати
 
+def _quiet_args(appid, restore=False, drm=None):
+    """(quiet, quiet_back) для target_for: тихий режим — лише на екрані консолі (ТВ має свою логіку)."""
+    try:
+        g = (C.load_json(C.GAMES_FILE, {}).get(str(appid)) or {})
+        stored = g.get("quiet_res") if isinstance(g, dict) else None
+        back = tuple(int(x) for x in stored.split("x")) if stored and re.match(r"^\d+x\d+$", stored) else None
+        if restore:
+            return None, back
+        if C.external_display(drm):
+            return None, None
+        cur = C.quiet_res_for(appid, external=False)
+        return (tuple(int(x) for x in cur.split("x")) if cur else None), back
+    except Exception:  # noqa: BLE001 — гру запускаємо за будь-яких умов
+        return None, None
+
+
+QUIET = {}      # appid → (quiet, quiet_back) на час одного запуску res_fix
+
+
 def _fix_lines(lines, val_re, fmt, scr, appid, res_file, log, where):
     """Знайти пари ширина/висота в межах одного блоку (секції) і виправити."""
     found = {}
@@ -106,7 +133,8 @@ def _fix_lines(lines, val_re, fmt, scr, appid, res_file, log, where):
                 w, h = fmt["get"](mw), fmt["get"](mh)
             except ValueError:
                 continue
-            t = target_for(w, h, scr, appid, res_file)
+            q, qb = QUIET.get(str(appid), (None, None))
+            t = target_for(w, h, scr, appid, res_file, q, qb)
             if t:
                 lines[iw] = fmt["set"](mw, t[0])
                 lines[ih] = fmt["set"](mh, t[1])
@@ -185,6 +213,7 @@ def run(appid, args, drm=None, compat=None, log=print, restore=False):
     scr = panel_size(drm) if restore else screen(drm)
     if not scr or str(appid) in ("", "0"):
         return 0
+    QUIET[str(appid)] = _quiet_args(appid, restore, drm)
     res_file = os.path.join(C.CFG_DIR, "resolution.json")
     compat = compat or os.environ.get("AUTOFPS_COMPAT") or os.environ.get("STEAM_COMPAT_DATA_PATH") or \
         os.path.join(C.HOME, ".local/share/Steam/steamapps/compatdata", str(appid))
