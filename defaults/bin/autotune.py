@@ -729,7 +729,7 @@ class UnrealAdapter:
             except ValueError:
                 continue
             idx = int(round(base / 3.0 * (len(sc) - 1)))
-            pref = any(w in G._name(leaf) for w in G.PREFERENCE)
+            pref = G.is_rt(leaf) or any(w in G._name(leaf) for w in G.PREFERENCE)
             if pref or not known:          # не вище за бачене (трасування, розмиття — ніколи)
                 top = max([sc.index(x) for x in (v, seen.get(k)) if x in sc] or [0])
                 idx = min(idx, top)
