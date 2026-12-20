@@ -12,7 +12,7 @@ import {
 } from "@decky/ui";
 import { addEventListener, callable, definePlugin, removeEventListener, toaster } from "@decky/api";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { FaCog, FaLeaf, FaMagic } from "react-icons/fa";
+import { FaCloud, FaCog, FaDesktop, FaLeaf, FaRocket, FaTachometerAlt } from "react-icons/fa";
 import {
   addWrapper,
   hasWrapper,
@@ -365,10 +365,10 @@ function GameCard({ appid, running, enabled }: { appid: number | null; running: 
         <img
           src={img}
           onError={(e) => ((e.target as HTMLImageElement).style.visibility = "hidden")}
-          style={{ width: "92px", height: "43px", objectFit: "cover", borderRadius: "6px", background: "#1a2233" }}
+          style={{ width: "92px", height: "43px", objectFit: "cover", borderRadius: "6px", background: "#1b1838" }}
         />
       ) : (
-        <div style={{ width: "92px", height: "43px", borderRadius: "6px", background: "linear-gradient(135deg,#2b3a55,#1a2233)" }} />
+        <div style={{ width: "92px", height: "43px", borderRadius: "6px", background: "linear-gradient(135deg,#3a2f7a,#1b1838)" }} />
       )}
       <div style={{ minWidth: 0 }}>
         <div style={{ fontSize: "15px", fontWeight: 700, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
@@ -481,7 +481,7 @@ function EnergySection({ st }: { st: Status }) {
   }
   const total = e.sys ?? null;
   const parts = [
-    { k: "Графіка", v: e.gfx != null && e.cpu != null && e.misc != null ? Math.max(0, (e.soc ?? 0) - (e.cpu ?? 0) - (e.misc ?? 0)) : null, c: "#1a9fff" },
+    { k: "Графіка", v: e.gfx != null && e.cpu != null && e.misc != null ? Math.max(0, (e.soc ?? 0) - (e.cpu ?? 0) - (e.misc ?? 0)) : null, c: "#7c6bff" },
     { k: "Процесор", v: e.cpu, c: "#ffb547" },
     { k: "Решта APU", v: e.misc, c: "#b48cff" },
     { k: "Екран і решта", v: e.rest, c: "#4cd964" },
@@ -604,9 +604,9 @@ const TABS = [
   { id: "game", label: "Гра" },
   { id: "fsr", label: "FSR 4" },
   { id: "mako", label: "MAKO" },
-  { id: "mode", label: "Режим" },
-  { id: "gfx", label: "Графіка" },
-  { id: "svc", label: "Сервіс" },
+  { id: "mode", label: "Режим", Icon: FaTachometerAlt },
+  { id: "gfx", label: "Графіка", Icon: FaDesktop },
+  { id: "svc", label: "Сервіс", Icon: FaCloud },
 ];
 let lastTab = "game";
 const tabListeners = new Set<(t: string) => void>();
@@ -620,14 +620,14 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
   const rows = [TABS.slice(0, 3), TABS.slice(3)];
   return (
     <Focusable
-      style={{ display: "flex", flexDirection: "column", gap: "4px", padding: "4px", background: "rgba(255,255,255,0.05)", borderRadius: "12px" }}
+      style={{ display: "flex", flexDirection: "column", gap: "6px" }}
       flow-children="vertical"
     >
       {rows.map((row, ri) => (
         // вгору / вниз між рядами — на вкладку над / під поточною, а не на першу в ряду
         <Focusable
           key={ri}
-          style={{ display: "flex", gap: "4px" }}
+          style={{ display: "flex", gap: "4px", padding: "4px", background: "rgba(124,92,255,0.07)", border: "1px solid rgba(140,110,255,0.14)", borderRadius: "12px" }}
           flow-children="horizontal"
           navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
         >
@@ -638,17 +638,23 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
               style={{
                 flex: 1,
                 minWidth: 0,
-                padding: "6px 2px",
+                padding: "7px 2px",
                 fontSize: "12px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: "5px",
                 whiteSpace: "nowrap",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 fontWeight: 700,
                 borderRadius: "9px",
-                background: tab === t.id ? C.accent : "transparent",
-                color: tab === t.id ? "#fff" : "#9aa7b8",
+                background: tab === t.id ? C.grad : "transparent",
+                boxShadow: tab === t.id ? C.glow : "none",
+                color: tab === t.id ? "#fff" : "#b3b0d6",
               }}
             >
+              {"Icon" in t && t.Icon ? <t.Icon size={12} /> : null}
               {t.label}
             </FButton>
           ))}
@@ -1198,7 +1204,7 @@ function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, val
             <FButton
               onClick={() => toggleAutofps(false)}
               disabled={busy}
-              style={{ marginTop: "8px", width: "100%", padding: "6px 0", background: "transparent", color: "#9aa7b8", fontSize: "12px" }}
+              style={{ marginTop: "8px", width: "100%", padding: "6px 0", background: "transparent", color: "#a6a8c8", fontSize: "12px" }}
             >
               Вимкнути AutoFPS у цій грі
             </FButton>
@@ -3292,14 +3298,14 @@ export default definePlugin(() => {
             width: "30px",
             height: "30px",
             borderRadius: "9px",
-            background: "linear-gradient(135deg,#5b6cff,#b24bff)",
-            boxShadow: "0 0 12px rgba(150,90,255,0.55)",
+            background: C.grad,
+            boxShadow: C.glow,
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
           }}
         >
-          <FaMagic size={15} color="#fff" />
+          <FaRocket size={15} color="#fff" />
         </div>
         <div style={{ flex: 1, fontWeight: 700 }}>AutoFPS</div>
         <FButton
@@ -3311,7 +3317,7 @@ export default definePlugin(() => {
       </div>
     ),
     content: <Content />,
-    icon: <FaMagic />,
+    icon: <FaRocket />,
     onDismount() {
       life.alive = false;                                // незавершені набір MAKO / ТВ / тихий режим більше не пишуть
       resetSystemRes();
