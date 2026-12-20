@@ -2697,19 +2697,38 @@ function ServiceTab({ st, update }: { st: Status; update: (k: keyof Settings, v:
         <RevertAllButton />
       </PanelSection>
       <UninstallSection gameRunning={!!st.appid} />
-      {(st.events?.length ?? 0) > 0 && (
-        <PanelSection title="Останні дії">
-          {(st.events ?? []).slice(0, 4).map((e, i) => (
-            <div key={`${e.t}-${i}`} style={{ padding: "2px 0 6px" }}>
-              <div style={{ fontSize: "12px" }}>
-                {hhmm(e.t)} · {e.title.replace(/^AutoFPS:?\s*/, "")}
-              </div>
-              <div style={C.dim}>{e.body}</div>
-            </div>
-          ))}
-        </PanelSection>
-      )}
+      {(st.events?.length ?? 0) > 0 && <EventLog events={st.events} />}
     </>
+  );
+}
+
+/** Журнал подій AutoFPS: усе, що плагін зробив, — без спливаючих сповіщень (спливає лише падіння гри). */
+function EventLog({ events }: { events: Status["events"] }) {
+  const [all, setAll] = useState(false);
+  const list = all ? events : events.slice(0, 6);
+  return (
+    <PanelSection title="Журнал AutoFPS">
+      <Note>Що AutoFPS зробив і чому. Спливає лише сповіщення про падіння гри — решта тільки тут</Note>
+      {list.map((e, i) => (
+        <div
+          key={`${e.t}-${i}`}
+          style={{ padding: "4px 0 6px", ...(e.crash ? { borderLeft: `3px solid ${C.warn}`, paddingLeft: "6px" } : {}) }}
+        >
+          <div style={{ fontSize: "12px", fontWeight: e.crash ? 700 : 400 }}>
+            {hhmm(e.t)} · {e.title.replace(/^AutoFPS:?\s*/, "")}
+          </div>
+          <div style={C.dim}>{e.body}</div>
+        </div>
+      ))}
+      {events.length > 6 && (
+        <FButton
+          onClick={() => setAll(!all)}
+          style={{ width: "100%", marginTop: "4px", padding: "6px 0", borderRadius: "10px", fontSize: "12px", background: C.pill }}
+        >
+          {all ? "Згорнути" : `Показати всі (${events.length})`}
+        </FButton>
+      )}
+    </PanelSection>
   );
 }
 
@@ -3157,7 +3176,6 @@ export default definePlugin(() => {
     applySystemRes();
     const key = d.enabled && d.external ? `${d.external.connector}:${d.external.w}x${d.external.h}` : "";
     if (key === dockKey) return;
-    const first = dockKey === null;
     dockKey = key;
     const target = key ? d.games : d.handheld;
     // своя роздільність гравця з властивостей гри в Steam (напр. 1280×800) — не губимо:
@@ -3207,14 +3225,8 @@ export default definePlugin(() => {
       /* сховище недоступне */
     }
     if (!key) await displayRestored().catch(() => false);
-    if (first && !key) return;
-    const s0 = Object.values(d.games)[0]?.replace("x", "×") ?? "1080p";
-    toaster.toast({
-      title: key ? "AutoFPS: телевізор підключено" : "AutoFPS: екран консолі",
-      body: key
-        ? `${d.external!.w}×${d.external!.h} — ігри рендерять у 16:9 до ${s0}${n ? `, ${n} ігор` : ""}. Запущену гру перезапусти`
-        : "Роздільність ігор повернуто до 16:10",
-    });
+    // без спливаючого сповіщення (вимога 20.12: тости — лише про падіння гри)
+    void n;
   };
   dockSync();
   const onDisplay = () => {
