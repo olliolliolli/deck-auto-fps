@@ -54,7 +54,7 @@ export function FButton({ style, onGamepadFocus, onGamepadBlur, ...rest }: any) 
         transition: "transform 0.08s, box-shadow 0.08s",
         ...style,
         ...(focus
-          ? { outline: "2px solid #ffffff", outlineOffset: "-2px", boxShadow: "0 0 12px rgba(26,159,255,0.9)", transform: style?.width === "100%" ? "scale(1.02)" : "scale(1.05)" }
+          ? { outline: "2px solid #ffffff", outlineOffset: "-2px", boxShadow: C.focus, transform: style?.width === "100%" ? "scale(1.02)" : "scale(1.05)" }
           : {}),
       }}
     />
@@ -78,9 +78,9 @@ export function ActionButton({ children, description, disabled, onClick, danger 
           fontWeight: 700,
           lineHeight: "18px",
           whiteSpace: "normal",
-          background: warn ? "rgba(255,107,107,0.14)" : "rgba(26,159,255,0.16)",
-          color: disabled ? "#7d8796" : warn ? "#ffb3b3" : "#e8f3ff",
-          border: `1px solid ${warn ? "rgba(255,107,107,0.35)" : "rgba(26,159,255,0.45)"}`,
+          background: warn ? "rgba(255,107,107,0.14)" : C.tint,
+          color: disabled ? "#7d8796" : warn ? "#ffb3b3" : C.text,
+          border: `1px solid ${warn ? "rgba(255,107,107,0.35)" : C.edge}`,
           opacity: disabled ? 0.6 : 1,
         }}
       >
@@ -150,7 +150,7 @@ export function AToggle({ label, description, checked, onChange, disabled, why }
               width: "16px",
               height: "16px",
               borderRadius: "50%",
-              background: checked && !disabled ? "#fff" : "#9aa7b8",
+              background: checked && !disabled ? "#fff" : "#a6a8c8",
               transition: "left 0.15s",
             }}
           />
@@ -183,7 +183,7 @@ export function MoreBlock({ id, title = "Додатково", children }: { id: 
           borderRadius: "10px",
           background: "transparent",
           border: `1px solid ${C.pill}`,
-          color: "#9aa7b8",
+          color: "#a6a8c8",
           fontSize: "13px",
           fontWeight: 700,
           textAlign: "left",
@@ -330,7 +330,8 @@ export function Pills({ options, value, onPick, small, maintainX }: {
             lineHeight: "16px",
             whiteSpace: "normal",
             fontWeight: 700,
-            background: o.id === value ? C.accent : C.pill,
+            background: o.id === value ? C.grad : C.pill,
+            boxShadow: o.id === value ? C.glow : "none",
             color: o.id === value ? "#fff" : "#dfe6ef",
           }}
         >
@@ -351,7 +352,8 @@ export function BigButton({ children, onClick, disabled }: { children: any; onCl
         marginTop: "12px",
         padding: "12px 0",
         borderRadius: "10px",
-        background: disabled ? C.pill : C.accent,
+        background: disabled ? C.pill : C.grad,
+        boxShadow: disabled ? "none" : C.glow,
         color: "#fff",
         fontSize: "15px",
         fontWeight: 800,
