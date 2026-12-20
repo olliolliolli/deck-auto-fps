@@ -21,6 +21,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autofps_common as C  # noqa: E402
+import safe_io as S  # noqa: E402
 
 PAIRS = [("FullscreenWidth", "FullscreenHeight"), ("ResolutionWidth", "ResolutionHeight"),
          ("ScreenWidth", "ScreenHeight"), ("WindowWidth", "WindowHeight"),
@@ -31,16 +32,31 @@ STD_16_9 = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)]
 STD_16_10 = [(1280, 800), (1440, 900), (1680, 1050), (1920, 1200), (2560, 1600)]
 
 
-def _write_atomic(path, lines):
-    """Реєстр префікса / налаштування гри — атомарно: обрив (timeout) не лишить обрізаний файл."""
-    mode = os.stat(path).st_mode & 0o7777
-    tmp = path + ".autofps.tmp"
-    with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
-        f.writelines(lines)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+def _write_atomic(path, lines, fmt=None):
+    """Реєстр префікса / налаштування гри — атомарно (обрив / timeout не лишить обрізаний файл), тим самим
+    кодуванням і кінцями рядків (safe_io)."""
+    S.write_lines(path, lines, fmt)
+
+
+def _read_lines(path):
+    return S.read_lines(path)
+
+
+PREFIX_WAIT_S = 6.0     # restore: скільки чекати, поки Proton саме цієї гри закриється (timeout обгортки — 10 с)
+
+
+def wait_prefix_free(compat, wait_s=PREFIX_WAIT_S, sleep=None):
+    """Чекати, поки в префіксі цієї гри не лишиться wineserver / процесів (чужі префікси не рахуються).
+    True — вільний. Поки wineserver живий, Wine тримає реєстр у пам'яті й перезапише user.reg при виході."""
+    import time
+    sleep = sleep or time.sleep
+    t = 0.0
+    while S.prefix_busy(compat):
+        if t >= wait_s:
+            return False
+        sleep(0.5)
+        t += 0.5
+    return True
 
 
 def panel_size(drm=None):
@@ -185,56 +201,53 @@ def _sections(lines, is_header):
 
 
 def fix_reg(path, scr, appid=None, res_file=None, log=print):
-    with open(path, encoding="utf-8", errors="surrogateescape") as f:
-        lines = f.readlines()
+    lines, fmt = _read_lines(path)
     val = re.compile(r'^"(?P<k>[A-Za-z]+)"=dword:(?P<v>[0-9a-fA-F]{8})(?P<e>\s*)$')
-    fmt = {"get": lambda m: int(m.group("v"), 16),
-           "set": lambda m, n: f'"{m.group("k")}"=dword:{n:08x}{m.group("e")}'}
+    vfmt = {"get": lambda m: int(m.group("v"), 16),
+            "set": lambda m, n: f'"{m.group("k")}"=dword:{n:08x}{m.group("e")}'}
     changed = False
     for a, b in _sections(lines, lambda s: s.startswith("[")):
         head = lines[a]
         if not head.startswith("[Software\\\\") or re.match(r"^\[Software\\\\(Wine|Microsoft|Valve)", head):
             continue
         part = lines[a:b]
-        if _fix_lines(part, val, fmt, scr, appid, res_file, log, "реєстр"):
+        if _fix_lines(part, val, vfmt, scr, appid, res_file, log, "реєстр"):
             lines[a:b] = part
             changed = True
     if changed:
-        _write_atomic(path, lines)
+        _write_atomic(path, lines, fmt)
     return changed
 
 
 def fix_ini(path, scr, appid=None, res_file=None, log=print):
-    with open(path, encoding="utf-8", errors="surrogateescape") as f:
-        lines = f.readlines()
+    lines, fmt = _read_lines(path)
     val = re.compile(r"^(?P<k>[A-Za-z]+)=(?P<v>\d+)(?P<e>\s*)$")
-    fmt = {"get": lambda m: int(m.group("v")),
-           "set": lambda m, n: f"{m.group('k')}={n}{m.group('e')}"}
+    vfmt = {"get": lambda m: int(m.group("v")),
+            "set": lambda m, n: f"{m.group('k')}={n}{m.group('e')}"}
     changed = False
     for a, b in _sections(lines, lambda s: s.startswith("[")):
         part = lines[a:b]
-        if _fix_lines(part, val, fmt, scr, appid, res_file, log, os.path.basename(path)):
+        if _fix_lines(part, val, vfmt, scr, appid, res_file, log, os.path.basename(path)):
             lines[a:b] = part
             changed = True
     if changed:
-        _write_atomic(path, lines)
+        _write_atomic(path, lines, fmt)
     return changed
 
 
 def fix_feral(path, scr, appid=None, res_file=None, log=print):
-    with open(path, encoding="utf-8", errors="surrogateescape") as f:
-        lines = f.readlines()
+    lines, fmt = _read_lines(path)
     val = re.compile(r'^(?P<p>\s*<value name=")(?P<k>[A-Za-z]+)(?P<q>" type="integer">)(?P<v>\d+)(?P<e></value>\s*)$')
-    fmt = {"get": lambda m: int(m.group("v")),
-           "set": lambda m, n: f"{m.group('p')}{m.group('k')}{m.group('q')}{n}{m.group('e')}"}
+    vfmt = {"get": lambda m: int(m.group("v")),
+            "set": lambda m, n: f"{m.group('p')}{m.group('k')}{m.group('q')}{n}{m.group('e')}"}
     changed = False
     for a, b in _sections(lines, lambda s: "<key " in s):
         part = lines[a:b]
-        if _fix_lines(part, val, fmt, scr, appid, res_file, log, "Feral"):
+        if _fix_lines(part, val, vfmt, scr, appid, res_file, log, "Feral"):
             lines[a:b] = part
             changed = True
     if changed:
-        _write_atomic(path, lines)
+        _write_atomic(path, lines, fmt)
     return changed
 
 
@@ -249,18 +262,21 @@ def run(appid, args, drm=None, compat=None, log=print, restore=False, final=Fals
     QUIET[str(appid)] = _quiet_args(appid, restore, drm, final=final)
     QUIET_SET.discard(str(appid))
     try:
-        return _run(appid, args, scr, compat, log)
+        return _run(appid, args, scr, compat, log, restore=restore)
     finally:
         _quiet_mark_update(appid)
 
 
-def _run(appid, args, scr, compat, log):
+def _run(appid, args, scr, compat, log, restore=False):
     res_file = os.path.join(C.CFG_DIR, "resolution.json")
     compat = compat or os.environ.get("AUTOFPS_COMPAT") or os.environ.get("STEAM_COMPAT_DATA_PATH") or \
         os.path.join(C.HOME, ".local/share/Steam/steamapps/compatdata", str(appid))
     n = 0
     reg = os.path.join(compat, "pfx", "user.reg")
-    if os.path.isfile(reg):
+    if os.path.isfile(reg) and restore and not wait_prefix_free(compat):
+        # 1.0: чекали саме wineserver ЦЬОГО префікса — він ще живий і при виході перезапише user.reg
+        log("роздільність у грі: Proton цієї гри ще працює — реєстр не чіпаю (повернеться після наступного запуску)")
+    elif os.path.isfile(reg):
         n += fix_reg(reg, scr, appid, res_file, log)
         user = os.path.join(compat, "pfx", "drive_c", "users", "steamuser")
         for ini in glob.glob(os.path.join(user, "AppData", "Local", "*", "Saved", "Config", "*",

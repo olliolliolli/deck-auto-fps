@@ -28,6 +28,10 @@
 import json
 import os
 import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import safe_io as S  # noqa: E402
 
 
 STEPS = 12
@@ -233,10 +237,9 @@ def _read_text(path):
 
 
 def _save(path, text, enc):
-    tmp = path + ".autofps.tmp"
-    with open(tmp, "w", encoding=enc, newline="") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    """Атомарно (tmp у тій самій теці + fsync + os.replace), тим самим кодуванням, з правами й власником
+    оригіналу; файл «лише для читання» не нами — не перезаписуємо (safe_io)."""
+    S.atomic_write(path, text.encode(enc))
 
 
 class _Fmt:
@@ -619,11 +622,33 @@ class GvasFmt(_Fmt):
         return sc, (sc in TOGGLES or sc == ANISO)
 
     def write(self, values):
-        data = self._g().patched(values)
-        tmp = self.path + ".autofps.tmp"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, self.path)
+        """Патч сейва з перевіркою (1.0): нові байти розбираються ще раз, і кожне змінене значення має читатися
+        саме так, як записали, а решта — як було. Не збіглося (невідома структура) — сейв не чіпаємо: інакше
+        зламаний сейв Steam Cloud вивантажив би в хмару."""
+        import gvas
+        g = self._g()
+        before = dict(g.items())
+        data = g.patched(values)
+        try:
+            after = dict(gvas.Gvas(data).items())
+        except Exception as e:  # noqa: BLE001
+            raise ValueError(f"сейв після зміни не читається ({e!r}) — не записую") from e
+        for k, v in before.items():
+            want = values[k] if k in values else v
+            if k not in after or not _same_value(after[k], want):
+                raise ValueError(f"сейв після зміни не збігся ({k}: {after.get(k)!r} ≠ {want!r}) — не записую")
+        S.atomic_write(self.path, data)
+
+
+def _same_value(a, b):
+    """«2» = «2.0», «true» = «True» — формат запису, а не інше значення."""
+    a, b = str(a).strip(), str(b).strip()
+    if a == b or a.lower() == b.lower():
+        return True
+    try:
+        return abs(float(a) - float(b)) < 1e-4
+    except ValueError:
+        return False
 
 
 OPTION_RANK = ["none", "off", "disabled", "verylow", "lowest", "low", "quarter", "half", "performance",
@@ -770,6 +795,21 @@ SKIP_DIRS = ("cache", "shader", "logs", "log", "crash", "temp", "tmp", "webcache
 NAME_HINT = re.compile(r"(setting|config|option|pref|profile|video|graphic|render|display|user|system)", re.I)
 # сейви з прогресом гри (великі) — не чіпаємо: лише файли налаштувань
 SAV_MAX = 256 * 1024
+# сейв Unreal (.sav) — лише з однозначно «налаштувальною» назвою. «user / profile / system / save» часто означають
+# профіль гравця з прогресом (UserProfile.sav, SaveProfile.sav) — такі лише з known_games.json (1.0)
+SAV_HINT = re.compile(r"(setting|config|option|pref|video|graphic|render|display)", re.I)
+
+
+def sav_allowed(path, appid=None):
+    """Чи можна змінювати цей .sav: назва — явно налаштування, або це файл гри з known_games.json."""
+    if SAV_HINT.search(os.path.basename(path)):
+        return True
+    if appid:
+        g = known_game(appid)
+        if g and g.get("format") == "gvas":
+            rel = os.path.normpath(g["path"]).lower()
+            return os.path.normpath(path).lower().endswith(rel)
+    return False
 EXT_FORMATS = {
     ".xml": ("fromsoft", "xmltext", "xmlattr"), ".lsx": ("xmlattr",), ".json": ("json",),
     ".ini": ("ini", "json", "kvline"), ".cfg": ("kvline", "ini", "json"), ".txt": ("kvline", "ini", "json"),
@@ -801,6 +841,8 @@ def _candidates(compat, install):
                         and not NAME_HINT.search(fn) \
                         and fn != "PROFSAVE_profile":
                     continue
+                if ext == ".sav" and not sav_allowed(fn):
+                    continue                     # можливий сейв з прогресом — лише з known_games
                 p = os.path.join(cur, fn)
                 try:
                     if os.path.getsize(p) <= (SAV_MAX if ext == ".sav" else MAX_SIZE):
@@ -924,6 +966,8 @@ def _from_db(compat, install, appid=None):
         else:
             names = EXT_FORMATS.get(ext)
         if not names:
+            continue
+        if ext == ".sav" and not sav_allowed(path, appid):
             continue
         try:
             if os.path.getsize(path) > (SAV_MAX if ext == ".sav" else MAX_SIZE):

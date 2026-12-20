@@ -22,6 +22,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autofps_common as C  # noqa: E402
 import autotune as T  # noqa: E402
+import safe_io as S  # noqa: E402
 
 BEGIN = "; >>> AutoFPS UE5 tweak (remove this block or turn the tweak off in AutoFPS) >>>"
 END = "; <<< AutoFPS UE5 tweak <<<"
@@ -105,11 +106,24 @@ def is_ue5(install):
                 found = m.find(b"++UE5+") >= 0 or m.find("++UE5+".encode("utf-16-le")) >= 0
         except (OSError, ValueError):
             pass
+        prune_ue5_cache(cache, keep=exe)
         cache[key] = found
         C.save_json(STATE_FILE, state)
         if found:
             return True
     return False
+
+
+def prune_ue5_cache(cache, keep=None):
+    """Кеш «exe → UE5?» не росте без меж (1.0): прибрати записи старих версій exe (оновлення гри міняє розмір /
+    час) і exe, яких уже немає (гру видалено). keep — exe, для якого зараз додамо свіжий запис."""
+    gone = 0
+    for k in list(cache):
+        exe = k.rsplit(":", 2)[0]
+        if exe == keep or not os.path.isfile(exe):
+            cache.pop(k, None)
+            gone += 1
+    return gone
 
 
 def engine_ini(install, compat):
@@ -133,17 +147,20 @@ def _strip_block(lines, begin=BEGIN, end=END):
     return out
 
 
-def _write(path, lines, lock=True):
-    """Запис Engine.ini. lock=True — файл лишається «лише для читання»: деякі ігри
-    (Ninja Gaiden 2 Black) видаляють чи переписують Engine.ini при запуску, і тоді твік і
-    примусова графіка не діяли б. Wine не дає грі видалити чи змінити такий файл."""
+def _write(path, lines, lock=False, fmt=None):
+    """Атомарний запис (те саме кодування й кінці рядків). lock=True — лише для Engine.ini: файл лишається
+    «лише для читання», бо деякі ігри (Ninja Gaiden 2 Black) видаляють чи переписують Engine.ini при запуску,
+    і тоді твік і примусова графіка не діяли б (Wine не дає грі змінити такий файл). boot.config Unity
+    ніколи не блокуємо (1.0: раніше лишався 0444 назавжди, навіть після «Повернути все»)."""
     C.unlock_files([path])
-    tmp = path + ".autofps.tmp"
-    with open(tmp, "w", encoding="utf-8", newline="") as f:
-        f.writelines(lines)
-    os.replace(tmp, path)
+    S.write_lines(path, lines, fmt)
     if lock:
         C.lock_files([path])
+
+
+def _read(path):
+    """(рядки з «\\n», формат файлу) — формат зберігає BOM / CRLF / байти не-UTF-8 для запису назад."""
+    return S.read_lines(path)
 
 
 def _locked(path):
@@ -158,24 +175,22 @@ def remove_from(path, begin=BEGIN, end=END, keep_lock=False):
     if not path or not os.path.isfile(path):
         return False
     was = _locked(path)
-    with open(path, encoding="utf-8", errors="ignore", newline="") as f:
-        lines = f.readlines()
+    lines, fmt = _read(path)
     new = _strip_block(lines, begin, end)
     if new == lines:
         if not keep_lock:
             C.unlock_files([path])
         return False
-    _write(path, new, lock=keep_lock and was)
+    _write(path, new, lock=keep_lock and was, fmt=fmt)
     return True
 
 
 def apply_to(path, tweaks=None, begin=BEGIN, end=END, lock=True):
     tweaks = TWEAKS if tweaks is None else tweaks
-    lines = []
+    lines, fmt = [], None
     if os.path.isfile(path):
-        with open(path, encoding="utf-8", errors="ignore", newline="") as f:
-            lines = f.readlines()
-    nl = "\r\n" if any(ln.endswith("\r\n") for ln in lines) else "\n"
+        lines, fmt = _read(path)
+    nl = "\n"                                # CRLF файлу повертає формат при записі
     lines = _strip_block(lines, begin, end)
     if lines and not lines[-1].endswith(("\n", "\r")):
         lines[-1] += nl
@@ -183,7 +198,7 @@ def apply_to(path, tweaks=None, begin=BEGIN, end=END, lock=True):
     add = [(k, v) for k, v in tweaks if k.lower() not in own]
     if not add:
         if os.path.isfile(path):
-            _write(path, lines, lock=lock)       # наш старий блок міг бути — прибрано
+            _write(path, lines, lock=lock, fmt=fmt)   # наш старий блок міг бути — прибрано
         return 0
     block = [begin + nl] + [f"{k}={v}{nl}" for k, v in add] + [end + nl]
     sec = next((i for i, ln in enumerate(lines) if ln.strip().lower() == "[systemsettings]"), None)
@@ -194,7 +209,7 @@ def apply_to(path, tweaks=None, begin=BEGIN, end=END, lock=True):
     else:
         lines[sec + 1:sec + 1] = block
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    _write(path, lines, lock=lock)
+    _write(path, lines, lock=lock, fmt=fmt)
     return len(add)
 
 
@@ -323,7 +338,7 @@ def run_ue(cmd, appid, args, log=print):
     prev = state.get(str(appid), {})
     if prev.get("applied") and prev.get("path") == path and not os.path.isfile(path):
         log("UE5 твік: гра видалила Engine.ini після минулого запуску — тепер файл лише для читання")
-    n = apply_to(path, rules.filter_tweaks(TWEAKS) if rules is not None else TWEAKS)
+    n = apply_to(path, rules.filter_tweaks(TWEAKS) if rules is not None else TWEAKS, lock=True)
     state[str(appid)] = {"install": install, "path": path, "applied": True, "lines": n, "t": int(time.time()),
                          "locked": True}
     C.save_json(STATE_FILE, state)
@@ -349,15 +364,10 @@ def unity_boot_configs(install):
             or glob.glob(os.path.join(os.path.dirname(p), "Managed")) or glob.glob(os.path.join(os.path.dirname(p), "il2cpp_data"))]
 
 
-def _kv_read(path):
-    with open(path, encoding="utf-8", errors="ignore", newline="") as f:
-        return f.readlines()
-
-
 def unity_apply(path, saved):
     """saved — {ключ: оригінальне значення або None}; повертає кількість змінених ключів."""
-    lines = _kv_read(path)
-    nl = "\r\n" if any(ln.endswith("\r\n") for ln in lines) else "\n"
+    lines, fmt = _read(path)
+    nl = "\n"                                # CRLF файлу повертає формат при записі
     idx = {ln.split("=", 1)[0].strip(): i for i, ln in enumerate(lines) if "=" in ln}
     changed = 0
     for k, v in UNITY_TWEAKS:
@@ -374,24 +384,30 @@ def unity_apply(path, saved):
             lines.append(f"{k}={v}{nl}")
         changed += 1
     if changed:
-        _write(path, lines)
+        _write(path, lines, lock=False, fmt=fmt)
+    elif _locked(path):
+        C.unlock_files([path])               # блок від версій до 1.0 — boot.config знову з правом запису
     return changed
 
 
 def unity_restore(path, saved):
-    if not os.path.isfile(path) or not saved:
+    """Повернути boot.config і зняти «лише читання» (до 1.0 файл лишався заблокованим)."""
+    if not os.path.isfile(path):
         return False
-    lines = _kv_read(path)
+    if not saved:
+        was = _locked(path)
+        C.unlock_files([path])
+        return was
+    lines, fmt = _read(path)
     out = []
     for ln in lines:
         k = ln.split("=", 1)[0].strip() if "=" in ln else None
         if k in saved:
             if saved[k] is None:
                 continue
-            nl = "\r\n" if ln.endswith("\r\n") else "\n"
-            ln = f"{k}={saved[k]}{nl}"
+            ln = f"{k}={saved[k]}\n"
         out.append(ln)
-    _write(path, out)
+    _write(path, out, lock=False, fmt=fmt)
     return True
 
 
