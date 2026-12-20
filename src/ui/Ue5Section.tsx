@@ -16,7 +16,7 @@ export function Ue5Section({ st, update }: { st: Status; update: (k: keyof Setti
     <>
       <AToggle
         label="UE5 твік"
-        description="Ігри на Unreal Engine 5: кеш шейдерів, рівніший кадр, дешевші важкі ефекти (Engine.ini). Якщо гра впаде з ним, AutoFPS сам вимкне твік для неї. З наступного запуску гри"
+        description="Ігри на Unreal Engine 5: менше підвисань (кеш шейдерів), рівніший кадр, дешевші важкі ефекти. Якщо гра з ним впаде, AutoFPS вимкне твік для цієї гри. З наступного запуску гри"
         checked={st.settings.ue5_tweak !== false}
         onChange={(v) => update("ue5_tweak", v)}
       />
@@ -38,7 +38,7 @@ export function Ue5CrashNote({ st }: { st: Status }) {
       <PanelSectionRow>
         <ActionButton
           disabled={busy}
-          description="Твік знову додасться з наступного запуску цієї гри. Якщо впаде знову — AutoFPS знову вимкне"
+          description="Твік повернеться з наступного запуску цієї гри. Якщо вона знову впаде — AutoFPS знову його вимкне"
           onClick={async () => {
             setBusy(true);
             const r = await ue5EnableGame(a).catch((e) => ({ ok: false, error: String(e) }));

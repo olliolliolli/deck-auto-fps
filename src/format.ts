@@ -4,7 +4,7 @@ import type { Game, Status } from "./types";
 
 export const PHASE: Record<string, string> = {
   idle: "очікування",
-  waiting: "чекає кнопку",
+  waiting: "чекає старту",
   warmup: "розігрів",
   probe: "вимірювання",
   locked: "стабільно",

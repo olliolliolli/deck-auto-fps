@@ -30,7 +30,7 @@ const cleanupDelete = callable<[ids: string[], running?: number | null], DeleteR
 const KINDS: [CleanItem["kind"], string][] = [
   ["autofps_files", "Файли AutoFPS у видалених іграх"],
   ["shadercache", "Кеш шейдерів"],
-  ["game_dir", "Теки без гри (steamapps/common)"],
+  ["game_dir", "Теки видалених ігор"],
   ["prefix", "Префікси Proton (compatdata)"],
   ["autofps_data", "Записи AutoFPS про видалені ігри"],
 ];
@@ -137,7 +137,7 @@ export function CleanupSection({ gameRunning }: { gameRunning: boolean }) {
 
   return (
     <PanelSection title="Прибирання">
-      <Note>Залишки ігор, яких уже немає в Steam: кеш шейдерів, префікси, теки, файли й записи AutoFPS. Нічого не видаляється без тебе</Note>
+      <Note>Шукає залишки ігор, яких уже немає в Steam: кеш шейдерів, префікси Proton (там можуть бути сейви), теки, файли й записи AutoFPS. Видаляє лише вибране і після підтвердження</Note>
       <PanelSectionRow>
         <ActionButton disabled={!!busy} onClick={scan}>
           {busy === "scan" ? "Сканую…" : snap ? "Сканувати ще раз" : "Сканувати"}
