@@ -81,9 +81,19 @@ class Tdp:
         self.min, self.max = max(3, lo or 5), hi
         self.available = True
 
+    # 1.0: спільний дедлайн (time.monotonic) — вивантаження плагіна повертає живлення за ~3 с (Decky вбиває за ~5 с)
+    deadline = None
+
     def _run(self, *args):
+        timeout = 2.5
+        if Tdp.deadline is not None:
+            import time as _t
+            timeout = min(timeout, Tdp.deadline - _t.monotonic())
+            if timeout <= 0.05:
+                self.error = "час на повернення вийшов"
+                return None
         try:
-            p = subprocess.run([self.cli, *args], capture_output=True, text=True, timeout=2.5, env=_env())
+            p = subprocess.run([self.cli, *args], capture_output=True, text=True, timeout=timeout, env=_env())
         except (OSError, subprocess.SubprocessError) as e:
             self.error = str(e)
             return None
@@ -241,11 +251,13 @@ class PowerCtl:
         self.available = bool(self.kind)
 
     def _profiles(self):
-        txt = self.tdp._run("get-all-properties") or ""
-        found = []
-        for line in txt.splitlines():
-            if "vailable" in line and "rofile" in line and "erformance" in line:
-                found = [w.strip(" '\"[],") for w in line.split(":", 1)[-1].replace(",", " ").split()]
+        # 1.0: окремий getter — get-all-properties віддає ~340 КБ (голоси ScreenReader) на кожен виклик
+        txt = self.tdp._run("get-available-performance-profiles") or ""
+        found = [ln.strip()[2:].strip() for ln in txt.splitlines() if ln.strip().startswith("- ")]
+        if not found:                               # старий steamos-manager без цього getter-а
+            for line in (self.tdp._run("get-all-properties") or "").splitlines():
+                if "vailable" in line and "rofile" in line and "erformance" in line:
+                    found = [w.strip(" '\"[],") for w in line.split(":", 1)[-1].replace(",", " ").split()]
         cur = (self.tdp._run("get-performance-profile") or "").split()[-1:] or [""]
         if not found and cur[0]:
             found = [p for p in PROFILE_ORDER if p in ("low-power", "balanced", "performance")]
@@ -349,22 +361,32 @@ class GpuClock:
         if not tdp.cli:
             self.error = "немає steamosctl"
             return
-        props = tdp._run("get-all-properties") or ""
-        levels = ""
-        for line in props.splitlines():
-            key, _, val = line.partition(":")
-            last = val.split()[-1] if val.split() else ""   # «uint32 800» → 800
-            num = "".join(ch for ch in last if ch.isdigit())
-            if key.strip().endswith("ManualGpuClockMin") and num:
-                self.min = int(num)
-            elif key.strip().endswith("ManualGpuClockMax") and num:
-                self.max = int(num)
-            elif key.strip().endswith("AvailableGpuPerformanceLevels"):
-                levels = val
+        # 1.0: окремі getter-и («Manual GPU Clock Min: 800») — get-all-properties віддає ~340 КБ
+        self.min, self.max = self._num(tdp._run("get-manual-gpu-clock-min")), \
+            self._num(tdp._run("get-manual-gpu-clock-max"))
+        levels = "manual" if self.min and self.max and tdp._run("get-gpu-performance-level") is not None else ""
+        if not levels:                              # старий steamos-manager — як до 1.0
+            self.min = self.max = None
+            for line in (tdp._run("get-all-properties") or "").splitlines():
+                key, _, val = line.partition(":")
+                last = val.split()[-1] if val.split() else ""   # «uint32 800» → 800
+                num = "".join(ch for ch in last if ch.isdigit())
+                if key.strip().endswith("ManualGpuClockMin") and num:
+                    self.min = int(num)
+                elif key.strip().endswith("ManualGpuClockMax") and num:
+                    self.max = int(num)
+                elif key.strip().endswith("AvailableGpuPerformanceLevels"):
+                    levels = val
         if not (self.min and self.max and self.max > self.min and "manual" in levels):
             self.error = "steamos-manager не дає ручну частоту GPU"
             return
         self.available = True
+
+    @staticmethod
+    def _num(out):
+        last = (out or "").split()[-1:] or [""]
+        num = "".join(ch for ch in last[0] if ch.isdigit())
+        return int(num) if num else None
 
     def level(self):
         out = (self.tdp._run("get-gpu-performance-level") or "").split()
