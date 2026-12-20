@@ -1,6 +1,6 @@
 // Спільні елементи інтерфейсу AutoFPS (кнопки, перемикачі, вибір зі списку)
 
-import { DialogButton, Focusable, ModalRoot, showModal } from "@decky/ui";
+import { DialogButton, Focusable, ModalRoot, NavEntryPositionPreferences, showModal } from "@decky/ui";
 import { useState } from "react";
 import { C } from "./theme";
 
@@ -296,11 +296,22 @@ export function Select<T extends string | number>({ options, value, onPick, plac
   );
 }
 
-/** Кнопки-«пігулки» (як у концепті): навігація геймпадом вліво/вправо. */
-export function Pills({ options, value, onPick, small }: { options: { id: string; label: string }[]; value: string; onPick: (id: string) => void; small?: boolean }) {
+/** Кнопки-«пігулки» (як у концепті): навігація геймпадом вліво/вправо. maintainX — кілька рядів
+ *  пігулок один під одним: вгору / вниз — на пігулку над / під поточною, а не на першу в ряду. */
+export function Pills({ options, value, onPick, small, maintainX }: {
+  options: { id: string; label: string }[];
+  value: string;
+  onPick: (id: string) => void;
+  small?: boolean;
+  maintainX?: boolean;
+}) {
   const long = !!small;
   return (
-    <Focusable style={{ display: "flex", gap: "6px" }} flow-children="horizontal">
+    <Focusable
+      style={{ display: "flex", gap: "6px" }}
+      flow-children="horizontal"
+      navEntryPreferPosition={maintainX ? NavEntryPositionPreferences?.MAINTAIN_X : undefined}
+    >
       {options.map((o) => (
         <FButton
           key={o.id}

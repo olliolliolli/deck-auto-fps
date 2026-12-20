@@ -1,4 +1,6 @@
 name: Build AutoFPS
+# Перевірки й тестова збірка. Кожен push у main — тестова збірка (pre-release v<версія>-b<N>): її бачать
+# лише ті, хто ввімкнув «Тестові збірки» (Сервіс → Оновлення). Стабільні релізи — release.yml за тегом vX.Y.Z.
 on:
   push:
     branches: [main]
@@ -6,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -31,7 +33,12 @@ jobs:
       - name: Версію піднято?
         run: |
           VER=$(node -p "require('./package.json').version")
-          PREV=$(git tag -l "v$VER-b*" | sort -V | tail -1)
+          # стабільний реліз цієї версії або остання тестова збірка
+          if git rev-parse -q --verify "refs/tags/v$VER" >/dev/null; then
+            PREV="v$VER"
+          else
+            PREV=$(git tag -l "v$VER-b*" | sort -V | tail -1)
+          fi
           if [ -z "$PREV" ]; then
             echo "Реліз версії $VER ще не публікувався — гаразд"
             exit 0
@@ -52,24 +59,35 @@ jobs:
         with:
           name: AutoFPS
           path: AutoFPS.zip
-      - name: Publish versioned release
-        if: github.event_name == 'push'
+
+  # публікація — окремо: право на запис лише тут, і лише для push у main
+  publish-test:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: AutoFPS
+      - name: Тестова збірка (pre-release)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VER=$(node -p "require('./package.json').version")
           TAG="v$VER-b${{ github.run_number }}"
-          gh release create "$TAG" AutoFPS.zip --prerelease \
-            --title "AutoFPS $VER (збірка ${{ github.run_number }})" \
-            --notes "Окрема версія для відкату. Коміт ${{ github.sha }}." \
+          gh release create "$TAG" AutoFPS.zip --prerelease --latest=false \
+            --title "AutoFPS $VER (тестова збірка ${{ github.run_number }})" \
+            --notes "Тестова збірка з main — може бути нестабільною. Стабільні релізи — теги vX.Y.Z. Коміт ${{ github.sha }}." \
             --target ${{ github.sha }}
-      - name: Publish release "latest"
-        if: github.event_name == 'push'
+      - name: Ковзна тестова збірка «latest» (pre-release)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest -y --cleanup-tag || true
-          gh release create latest AutoFPS.zip \
-            --title "AutoFPS (збірка ${{ github.run_number }})" \
-            --notes "Встановлення: Decky → ⚙ → Developer Mode → Developer → Install Plugin from Zip. Коміт ${{ github.sha }}." \
+          gh release create latest AutoFPS.zip --prerelease --latest=false \
+            --title "AutoFPS — остання тестова збірка ${{ github.run_number }}" \
+            --notes "Тестова збірка з main. Стабільна версія: https://github.com/${{ github.repository }}/releases/latest . Коміт ${{ github.sha }}." \
             --target ${{ github.sha }}
