@@ -89,7 +89,7 @@ export type Status = {
   game_update?: unknown;
   message: string;
   tune: Tune | null;
-  events: { t: number; title: string; body: string }[];
+  events: { t: number; title: string; body: string; crash?: boolean }[];
   power?: {
     ac: boolean;
     battery: number | null;

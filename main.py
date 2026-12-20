@@ -1050,13 +1050,16 @@ class Plugin:
 
     # ---------------- сповіщення
 
-    def _notify(self, title, body):
-        """Тост у Steam + запис у журнал плагіна."""
+    def _notify(self, title, body, toast=False):
+        """Запис у журнал плагіна (вкладка «Сервіс» → «Останні дії»). Спливаюче сповіщення в Steam — лише
+        toast=True: падіння / зависання гри з причиною (вимога користувача 20.12: без спаму)."""
         if not hasattr(self, "events"):
             self.events = []
-        self.events.append({"t": int(time.time()), "title": title, "body": body})
+        self.events.append({"t": int(time.time()), "title": title, "body": body, "crash": bool(toast)})
         decky.logger.info(f"[{getattr(self, 'appid', None) or '-'}] {title}: {body.replace(chr(10), ' / ')}")
-        del self.events[:-12]
+        del self.events[:-40]
+        if not toast:
+            return
         emit = getattr(decky, "emit", None)
         loop = getattr(self, "loop", None)
         if emit and loop:
@@ -1088,7 +1091,7 @@ class Plugin:
                            "FSR 4 вимкнено, оригінальні файли повернуто")
             H.save_game(appid, g2)
         self._run_io(job)
-        self._notify("AutoFPS: FSR 4 вимкнено", f"Гра з античитом ({ac}) не запустилась з FSR 4 — повернув оригінальні файли")
+        self._notify("AutoFPS: FSR 4 вимкнено", f"Гра з античитом ({ac}) не запустилась з FSR 4 — повернув оригінальні файли", toast=True)
 
     def _hlx_crash_cleanup(self, appid):
         try:
@@ -1110,7 +1113,7 @@ class Plugin:
                 # гра падає на старті з HLX FSR 4 — прибрати, щоб наступний запуск був чистим
                 self.loop.run_in_executor(None, self._hlx_crash_cleanup, str(self.appid))
                 self._notify("AutoFPS: FSR 4 Lite вимкнено",
-                             "Гра закрилась одразу після старту з HLX FSR 4 — повернув оригінальні файли гри")
+                             "Гра закрилась одразу після старту з HLX FSR 4 — повернув оригінальні файли гри", toast=True)
             return
 
     def _crash_check(self):
@@ -1237,7 +1240,7 @@ class Plugin:
                 self._lessons_ck = None
                 if msg:
                     self._notify("AutoFPS: урок з падіння",
-                                 msg + ". Повернути: меню AutoFPS → «Графіка» → «Графіка ігор» → «Увімкнути для цієї гри»")
+                                 msg + ". Повернути: меню AutoFPS → «Графіка» → «Графіка ігор» → «Увімкнути для цієї гри»", toast=True)
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"уроки: {e!r}")
         self._run_io(job)
@@ -1305,7 +1308,7 @@ class Plugin:
             decky.logger.info(f"обірвана сесія {appid}: {why} — без уроку")
             self._notify("AutoFPS: гра зависла через відеопам'ять",
                          f"{name} (запуск {when}): відеопам'ять заповнилась. "
-                         "З наступного запуску текстури нижче — так має не повторитись")
+                         "З наступного запуску текстури нижче — так має не повторитись", toast=True)
             return "gtt_full" if marked else "vram"
         signals = ["abnormal_end"] + (["hang"] if hb_frozen else [])
         msg = ""
@@ -1319,14 +1322,14 @@ class Plugin:
                          f"{name} (запуск {when}): відеодрайвер (amdgpu) не відповідав або перезапускався — "
                          + ("система перезавантажилась. " if reboot else "сесія обірвалась. ")
                          + (msg + ". " if msg else "")
-                         + "Якщо повторюється в цій грі — збери діагностику в «Сервіс»")
+                         + "Якщо повторюється в цій грі — збери діагностику в «Сервіс»", toast=True)
             return "abnormal_end"
         self._notify("AutoFPS: гра не завершилась нормально",
                      f"{name} (запуск {when}): "
                      + ("система перезавантажилась посеред гри. " if reboot else "сесія обірвалась без виходу з гри. ")
                      + ("Гра зависла (кадри завмерли). " if hb_frozen else "")
                      + (msg + ". " if msg else "Якщо повториться — AutoFPS вимкне для гри останні зміни. ")
-                     + "Збери діагностику в «Сервіс», якщо гра зависла")
+                     + "Збери діагностику в «Сервіс», якщо гра зависла", toast=True)
         return "abnormal_end"
 
     KERNEL_HANG_RE = "blocked for more than|ttm_global_swapout|amdgpu.*(timeout|reset)"
@@ -1444,10 +1447,10 @@ class Plugin:
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"вимкнення обмежувача: {e!r}")
             self._notify("AutoFPS: гра впала — обмежувач OptiScaler вимкнено",
-                         "Гра завершилась з помилкою (не зависла консоль). Обмежувач кадрів OptiScaler для неї вимкнено")
+                         "Гра завершилась з помилкою (не зависла консоль). Обмежувач кадрів OptiScaler для неї вимкнено", toast=True)
         else:
             self._notify("AutoFPS: гра впала", f"Гра завершилась з помилкою (сигнал {sig}), консоль у порядку. "
-                                               "Якщо повториться — натисни «Зібрати діагностику» в «Сервіс»")
+                                               "Якщо повториться — натисни «Зібрати діагностику» в «Сервіс»", toast=True)
 
     def _report_crash(self):
         crash = _load_json(os.path.join(CACHE_DIR, "last_crash.json"), None)
@@ -1458,7 +1461,7 @@ class Plugin:
         self._notify("AutoFPS: гра закрилась одразу",
                      f"Гра працювала {crash.get('dur')} с (код {crash.get('rc')}). "
                      + (f"Наступний запуск — {nxt}. " if nxt else "")
-                     + "Збери діагностику й додай у GitHub Issues")
+                     + "Збери діагностику й додай у GitHub Issues", toast=True)
 
     def _version_health(self):
         """Після гри: чи не з'явились нові проблеми після оновлення плагіна."""
@@ -3125,7 +3128,7 @@ class Plugin:
         else:
             self._notify("AutoFPS: гра застрягла на відеопам'яті",
                          "Гра чекає в ядрі на відеопам'ять (ttm) — так вона зависає намертво. Якщо за хвилину не "
-                         "відвисне, утримуй кнопку живлення. " + nxt)
+                         "відвисне, утримуй кнопку живлення. " + nxt, toast=True)
         return drop
 
     # ---------------- 0.95: гра зависла (кадри завмерли) — причина без root і пульс сесії
