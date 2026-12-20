@@ -18,9 +18,9 @@ import {
   hasWrapper,
   isOldWrapper,
   readLaunchOptions,
-  removeFgLaunchers,
   removeMakoRun,
   removeWrapper,
+  setMakoDisabled,
   writeLaunchOptions,
 } from "./launchOptions";
 import { fpsSpan, fpsToMode, fpsToPos, gamePickerOptions, hasMako, hhmm, smoothText, withBuild } from "./format";
@@ -1842,7 +1842,7 @@ function MakoTab({ st }: { st: Status }) {
         /* MAKO не відповів — стандартний шлях */
       }
       const cur = await readLaunchOptions(appid);
-      const ok = await writeOpts(appid, on ? addWrapper(cur, launcher) : removeFgLaunchers(cur));
+      const ok = await writeOpts(appid, on ? addWrapper(setMakoDisabled(cur, false), launcher) : setMakoDisabled(cur, true));
       if (ok) {
         if (on) {
           await setGameEnabled(appid, true);

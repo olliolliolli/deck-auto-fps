@@ -35,6 +35,21 @@ export function removeFgLaunchers(options: string): string {
   return ` ${options} `.replace(LSFG_RE_G, "$1").replace(/\s+/g, " ").trim();
 }
 
+/** 0.99.4: MAKO може бути ввімкнений для ВСІХ ігор (Steam запускає з ENABLE_MAKO=1, у параметрах лише %command%) —
+ *  тоді прибрати mako-run замало. Вимкнути для гри — змінна DISABLE_MAKO=1 (disable_environment шару MAKO). */
+export const DISABLE_MAKO = "DISABLE_MAKO=1";
+const DISABLE_MAKO_RE = /(^|\s)DISABLE_MAKO=1(?=\s|$)/g;
+export function isMakoDisabled(options: string): boolean {
+  return new RegExp(DISABLE_MAKO_RE.source).test(options);
+}
+export function setMakoDisabled(options: string, off: boolean): string {
+  let t = removeFgLaunchers(options.replace(DISABLE_MAKO_RE, "$1")).replace(/\s+/g, " ").trim();
+  if (!off) return t;
+  const i = t.indexOf(CMD);
+  if (i >= 0) return `${t.slice(0, i)}${DISABLE_MAKO} ${t.slice(i)}`.replace(/\s+/g, " ").trim();
+  return `${DISABLE_MAKO} ${CMD}${t ? " " + t : ""}`;
+}
+
 /** Вставляє лаунчер перед %command%; змінні середовища та інші обгортки лишаються.
  *  lsfgLauncher — лаунчер окремого плагіна Decky LSFG-VK: додається разом з AutoFPS. */
 export function addWrapper(options: string, lsfgLauncher = ""): string {

@@ -263,7 +263,13 @@ fi
 
 # --- MangoHud: невидимий лог FPS кожні 250 мс
 USE_MANGO=0
-if [ "$MODE" != "safe" ]; then
+# 0.99.4: у частині старих ігор (The Lord of the Rings: War in the North, 32-біт, DX9→DXVK) прихований MangoHud
+#   захлинається — журнал оновлюється раз на ~2 с, а гра йде ривками; без AutoFPS (без MangoHud) — рівно.
+#   Плагін ставить прапорець $CFG/no_mangohud_<appid> — тоді гра запускається без MangoHud (FPS не міряється).
+if [ -f "$CFG/no_mangohud_$APPID" ]; then
+  log "MangoHud для цієї гри вимкнено (гальмував гру) — FPS не вимірюється"
+  export DISABLE_MANGOHUD=1; unset MANGOHUD
+elif [ "$MODE" != "safe" ]; then
   if command -v mangohud >/dev/null 2>&1; then
     USE_MANGO=1
     export MANGOHUD=1
