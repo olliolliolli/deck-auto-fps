@@ -2,6 +2,7 @@
 """Спільне для FSR 4 Lite (hlx.py) та інших модулів: завантаження, sha256, античит, тека з .exe гри,
 правка OptiScaler.ini, REFramework (nightly praydog). Колись жило в optiscaler.py (старий OptiScaler
 AutoFPS прибрано в 0.87; модуль його відкату opti_legacy.py — у 0.92)."""
+import fnmatch
 import glob
 import hashlib
 import json
@@ -10,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autofps_common as C  # noqa: E402
@@ -20,8 +22,24 @@ DIRECT_MARKER = "AUTOFPS_FSR4.json"
 
 REF_NIGHTLY_API = "https://api.github.com/repos/praydog/REFramework-nightly/releases/latest"
 
-ANTICHEAT_MARKERS = ["EasyAntiCheat", "EasyAntiCheat_EOS", "BattlEye", "BEService",
-                     "start_protected_game.exe", "vgk.sys", "EAAntiCheat"]
+# Маркери античиту (імена тек і файлів, без урахування регістру; шаблони fnmatch) → назва для гравця.
+# Шукаємо до глибини ANTICHEAT_DEPTH: BattlEye в ARK лежить у ShooterGame/Binaries/Win64/BattlEye.
+ANTICHEAT_MARKERS = [
+    ("easyanticheat*", "EasyAntiCheat"), ("start_protected_game.exe", "EasyAntiCheat"),
+    ("eaanticheat*", "EA Javelin"), ("battleye", "BattlEye"), ("beservice*", "BattlEye"),
+    ("beclient*.dll", "BattlEye"), ("*gameguard*", "nProtect GameGuard"), ("nprotect*", "nProtect GameGuard"),
+    ("xigncode*", "XIGNCODE3"), ("xhunter*.sys", "XIGNCODE3"), ("anticheatexpert*", "ACE (AntiCheatExpert)"),
+    ("ace-*.dll", "ACE (AntiCheatExpert)"), ("ace-*.sys", "ACE (AntiCheatExpert)"), ("mhyprot*", "mhyprot"),
+    ("vgk.sys", "Riot Vanguard"), ("vgc.exe", "Riot Vanguard"), ("faceit*", "FACEIT"),
+    ("denuvo anti-cheat*", "Denuvo Anti-Cheat"), ("denuvoanticheat*", "Denuvo Anti-Cheat"),
+    ("pnkbstr*", "PunkBuster"), ("equ8*", "EQU8"), ("hackshield*", "AhnLab HackShield"),
+]
+ANTICHEAT_DEPTH = 4
+ANTICHEAT_BUDGET = 4.0              # с на обхід (велика гра на SD-карті) — інакше «невідомо»
+ANTICHEAT_TTL = 3 * 86400           # «античиту немає» з кешу — не довше (глибокі зміни без зміни верхніх тек)
+# перевірку не вдалося виконати (тека недоступна / забрало забагато часу): для викликачів — як античит
+# (автоматично нічого не ставимо), але не кешуємо
+ANTICHEAT_UNKNOWN = "невідомо (не вдалося перевірити теку гри)"
 
 BAD_EXE = ["crashreport", "easyanticheat", "eac", "beclient", "eosbootstrap", "benchmark",
            "uninstall", "setup", "launcher", "updater", "bootstrap", "_redist", "prereq",
@@ -169,12 +187,84 @@ def detect_engine(install):
     return "generic"
 
 
-def has_anticheat(install):
-    for m in ANTICHEAT_MARKERS:
-        if glob.glob(os.path.join(install, m)) or glob.glob(os.path.join(install, "*", m)) or \
-                glob.glob(os.path.join(install, "*", "*", m)):
-            return m
+def _ac_match(name):
+    low = name.lower()
+    for pat, label in ANTICHEAT_MARKERS:
+        if fnmatch.fnmatchcase(low, pat):
+            return label
     return None
+
+
+def _ac_signature(install):
+    """Підпис теки гри для кешу: mtime кореня і тек першого рівня (оновлення гри їх змінює)."""
+    sig = [int(os.stat(install).st_mtime)]
+    with os.scandir(install) as it:
+        for e in sorted(it, key=lambda e: e.name):
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    sig.append(f"{e.name}:{int(e.stat(follow_symlinks=False).st_mtime)}")
+            except OSError:
+                continue
+    return sig
+
+
+def _ac_cache_file():
+    return os.path.join(C.HOME, ".cache", "autofps", "anticheat.json")
+
+
+def scan_anticheat(install, depth=ANTICHEAT_DEPTH, budget=ANTICHEAT_BUDGET):
+    """Обхід теки гри до depth: назва античиту, None (немає) або ANTICHEAT_UNKNOWN (не встигли / помилка)."""
+    t_end = time.monotonic() + budget
+    base = install.rstrip("/\\")
+    base_n = base.count(os.sep)
+    errors = []
+    for r, dirs, files in os.walk(base, onerror=errors.append):
+        if time.monotonic() > t_end:
+            return ANTICHEAT_UNKNOWN
+        level = r.count(os.sep) - base_n
+        for n in dirs + files:
+            label = _ac_match(n)
+            if label:
+                return label
+        if level + 1 >= depth:
+            dirs[:] = []                     # глибше не йдемо (вміст тек на depth уже переглянуто за іменами)
+    if errors and not os.path.isdir(base):
+        return ANTICHEAT_UNKNOWN
+    if errors and any(os.path.normpath(getattr(e, "filename", "") or "") == os.path.normpath(base) for e in errors):
+        return ANTICHEAT_UNKNOWN             # саму теку гри прочитати не вдалося
+    return None
+
+
+def has_anticheat(install):
+    """Античит у теці гри: назва (рядок), None — немає, ANTICHEAT_UNKNOWN — перевірити не вдалося
+    (рядок, тож для викликачів це «є античит»: автоматично нічого не ставимо). Без урахування регістру,
+    до глибини ANTICHEAT_DEPTH, з обмеженням часу; результат кешується за mtime тек гри."""
+    if not install:
+        return None
+    try:
+        key = os.path.realpath(install)
+        sig = _ac_signature(key)
+    except OSError:
+        # теки гри немає — немає й античиту (викликачі самі перевіряють, чи гра встановлена);
+        # є, але не читається — невідомо
+        return ANTICHEAT_UNKNOWN if os.path.lexists(install) else None
+    cache = C.load_json(_ac_cache_file(), {})
+    hit = cache.get(key) if isinstance(cache, dict) else None
+    if isinstance(hit, dict) and hit.get("sig") == sig and hit.get("v") == 2 and \
+            (hit.get("ac") or time.time() - hit.get("t", 0) < ANTICHEAT_TTL):
+        return hit.get("ac") or None
+    res = scan_anticheat(key)
+    if res != ANTICHEAT_UNKNOWN:
+        try:
+            cache = cache if isinstance(cache, dict) else {}
+            cache[key] = {"sig": sig, "ac": res or "", "t": int(time.time()), "v": 2}
+            if len(cache) > 300:             # старі записи (видалені ігри) — геть
+                for k in sorted(cache, key=lambda k: cache[k].get("t", 0) if isinstance(cache[k], dict) else 0)[:-300]:
+                    cache.pop(k, None)
+            C.save_json(_ac_cache_file(), cache)
+        except (OSError, TypeError, ValueError):
+            pass
+    return res
 
 
 def _exe_score(exe, install, game_name):
@@ -271,7 +361,8 @@ def _release_asset(release, name):
         if a.get("name", "").lower() == name.lower():
             d = str(a.get("digest") or "")
             return {"url": a["browser_download_url"], "tag": release.get("tag_name", ""),
-                    "sha256": d.split(":", 1)[1] if d.startswith("sha256:") else ""}
+                    "sha256": d.split(":", 1)[1] if d.startswith("sha256:") else "",
+                    "size": int(a.get("size") or 0)}
     return None
 
 
@@ -291,10 +382,10 @@ def fetch_reframework(kind, asset, log=print):
     os.makedirs(cache, exist_ok=True)
     arc = os.path.join(cache, "REFramework.zip")
     log(f"завантажую REFramework {info['tag']}")
-    if info.get("sha256"):
-        download_verified(info["url"], arc, int(info.get("size") or 0), info["sha256"], timeout=300, log=log)
-    else:
-        http_get(info["url"], arc, timeout=300)
+    if not info.get("sha256"):
+        # без контрольної суми від GitHub не знаємо, що саме завантажили — у гру таке не кладемо
+        raise RuntimeError("GitHub не дав контрольну суму REFramework — не встановлюю неперевірене")
+    download_verified(info["url"], arc, int(info.get("size") or 0), info["sha256"], timeout=300, log=log)
     tmp = dll + ".tmp"
     try:
         with zipfile.ZipFile(arc) as z:

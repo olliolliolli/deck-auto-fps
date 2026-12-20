@@ -15,6 +15,12 @@
 Інакше зміни підтверджуються. Зберігаються лише кілька останніх сесій.
 
 Сесію задає змінна AUTOFPS_SESSION (обгортка ставить PID+час); без неї — appid.
+
+Перенесення (os.replace / os.rename / shutil.move) журнал запам'ятовує парою «звідки → куди», і відкат
+переносить файл назад. Раніше лишалась тільки ціль, і відкат видаляв її як «файлу не було» — зникав
+оригінал гри (перейменоване відео заставки, оригінальна бібліотека FSR). Модулі зі своїми
+транзакціями й власним станом (hlx.py — FSR 4 Lite, intro.py — заставки) журнал не перехоплює:
+його відкат розійшовся б з їхнім станом (hlx_games/*.json, intro_state.json).
 """
 import builtins
 import os
@@ -33,6 +39,8 @@ WRITE_MODES = set("wax+")
 _orig_open = builtins.open
 _orig = {n: getattr(os, n) for n in ("replace", "rename", "remove", "unlink")}
 _state = {"dir": None, "seen": set(), "busy": False}
+# модулі зі своїми транзакціями й станом — без журналу (див. опис угорі)
+SELF_TX = {"hlx.py", "intro.py"}
 
 
 def _session_dir(appid, session):
@@ -81,7 +89,7 @@ def snapshot(path):
     _state["busy"] = True
     try:
         data = _load(sdir)
-        if any(e["path"] == real for e in data["entries"]):
+        if any(e.get("path") == real for e in data["entries"]):
             return
         e = {"path": real, "t": int(time.time())}
         if not os.path.exists(real):
@@ -107,12 +115,55 @@ def _open(file, mode="r", *a, **k):
     return _orig_open(file, mode, *a, **k)
 
 
+def _relative_to_fd(k):
+    """Шлях відносно дескриптора теки (shutil.rmtree, dir_fd=…): справжнього шляху ми не знаємо, а
+    abspath від поточної теки вказав би на чужий файл — такі виклики не журналюємо."""
+    return any(k.get(n) is not None for n in ("dir_fd", "src_dir_fd", "dst_dir_fd"))
+
+
 def _wrap(name, arg_index):
     fn = _orig[name]
 
     def inner(*a, **k):
-        if len(a) > arg_index:
+        if len(a) > arg_index and not _relative_to_fd(k):
             snapshot(a[arg_index])
+        return fn(*a, **k)
+    return inner
+
+
+def _abs(path):
+    """Абсолютний шлях самого запису теки (os.replace переносить симлінк, а не його ціль)."""
+    path = os.path.abspath(os.fsdecode(path))
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
+def record_move(src, dst):
+    """Перенесення src → dst: пара для відкату (файл повертається на старе місце, а не видаляється)."""
+    sdir = _state["dir"]
+    if not sdir or _state["busy"] or not all(isinstance(x, (str, bytes, os.PathLike)) for x in (src, dst)):
+        return
+    _state["busy"] = True
+    try:
+        real_src, real_dst = _abs(src), _abs(dst)
+        if _ours(real_src) or not os.path.lexists(real_src) or real_src == real_dst:
+            return                  # тимчасовий файл модуля → на місце: досить знімка цілі
+        data = _load(sdir)
+        data["entries"].append({"kind": "move", "src": real_src, "dst": real_dst, "t": int(time.time())})
+        os.makedirs(sdir, exist_ok=True)
+        C.save_json(_manifest(sdir), data)
+    except Exception as ex:  # noqa: BLE001 — журнал ніколи не заважає модулю
+        sys.stderr.write(f"journal: move {src!r} -> {dst!r}: {ex!r}\n")
+    finally:
+        _state["busy"] = False
+
+
+def _wrap_move(name):
+    fn = _orig[name]
+
+    def inner(*a, **k):
+        if len(a) >= 2 and not _relative_to_fd(k):
+            snapshot(a[1])          # що було на місці цілі (файл / «файлу не було»)
+            record_move(a[0], a[1])
         return fn(*a, **k)
     return inner
 
@@ -122,7 +173,7 @@ def install(appid, session=None):
     _state["dir"] = _session_dir(appid, session)
     _state["seen"] = set()
     builtins.open = _open
-    os.replace, os.rename = _wrap("replace", 1), _wrap("rename", 1)
+    os.replace, os.rename = _wrap_move("replace"), _wrap_move("rename")
     os.remove, os.unlink = _wrap("remove", 0), _wrap("unlink", 0)
 
 
@@ -138,8 +189,18 @@ def rollback(sdir):
     data = _load(sdir)
     done = []
     for e in reversed(data["entries"]):
-        p = e["path"]
+        p = e.get("path") or e.get("src", "")
         try:
+            if e["kind"] == "move":
+                # перенесене — назад (оригінал гри не видаляється як «файл, якого не було»)
+                if os.path.lexists(e["dst"]) and not os.path.lexists(e["src"]):
+                    os.makedirs(os.path.dirname(e["src"]), exist_ok=True)
+                    _orig["replace"](e["dst"], e["src"])
+                    done.append(e["src"])
+                else:
+                    sys.stderr.write(f"journal: rollback move {e['dst']} -> {e['src']}: пропущено "
+                                     "(цілі немає або на старому місці вже є файл)\n")
+                continue
             if e["kind"] == "file" and os.path.isfile(e.get("copy", "")):
                 if os.path.isdir(p):
                     continue
@@ -201,10 +262,11 @@ def end(appid, dur, rc, fast_exit, session=None):
 def main(argv):
     if len(argv) >= 3 and argv[0] == "run":
         appid, script = argv[1], argv[2]
-        try:
-            install(appid)
-        except Exception as ex:  # noqa: BLE001
-            sys.stderr.write(f"journal: install failed: {ex!r}\n")
+        if os.path.basename(script) not in SELF_TX:
+            try:
+                install(appid)
+            except Exception as ex:  # noqa: BLE001
+                sys.stderr.write(f"journal: install failed: {ex!r}\n")
         import runpy
         sys.argv = [script] + argv[3:]
         sys.path.insert(0, os.path.dirname(os.path.abspath(script)))

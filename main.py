@@ -632,8 +632,8 @@ class Plugin:
             self.applied_vrr = cur.get("GAMESCOPE_VRR_ENABLED")
             self._restore_display()
         self._write_flags()
-        # плагіни HelixSR / Decky LSFG-VK видалено — прибрати їхні залишки; старий OptiScaler AutoFPS
-        # (до 0.87) — повернути оригінали ігор (у фоні, раз на старт)
+        # наш FSR 4 Lite у видалених зі Steam іграх — прибрати (у фоні, раз на старт). Залишки чужих
+        # плагінів (HelixSR / Decky LSFG-VK) — лише кнопкою (foreign_leftovers / foreign_cleanup), 1.0
         self.loop.call_later(10, lambda: None if getattr(self, "stopping", False)
                              else self._cleanup_pool.submit(self._cleanup_leftovers))
         # сесія гри обірвалась без виходу (зависання → примусове перезавантаження): current.json лишився —
@@ -1738,14 +1738,26 @@ class Plugin:
                              f"FSR 4 Lite прибрано з {len(gone)} видалених зі Steam ігор: {', '.join(gone)[:80]}")
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"залишки видалених ігор: {e!r}")
+
+    async def foreign_leftovers(self):
+        """Залишки видалених плагінів HelixSR-Decky / Decky LSFG-VK і бекап файлів HelixSR — для кнопки
+        «Прибрати залишки». Нічого не змінює: {"ok", "items": [{"id", "title", "mb", "paths", "note"}]}."""
         try:
-            gone = H.cleanup_leftovers(decky.logger.info,
-                                       game_running=self.appid is not None or self._detect_game() is not None)
-            if gone:
-                self._notify("AutoFPS: прибрано залишки",
-                             f"Після видалених плагінів HelixSR / Lossless прибрано {len(gone)} тек і файлів")
+            return {"ok": True, "items": await self._blocking(H.foreign_leftovers)}
         except Exception as e:  # noqa: BLE001
-            decky.logger.warning(f"прибирання залишків: {e!r}")
+            decky.logger.warning(f"foreign_leftovers: {e!r}")
+            return {"ok": False, "items": [], "error": str(e)}
+
+    async def foreign_cleanup(self, ids):
+        """Прибрати вибрані гравцем залишки (id з foreign_leftovers): {"ok", "removed": [шляхи], "errors": []}."""
+        def run():
+            running = self.appid is not None or self._detect_game() is not None
+            return H.foreign_cleanup(list(ids or []), decky.logger.info, running)
+        try:
+            return await self._blocking(run)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"foreign_cleanup: {e!r}")
+            return {"ok": False, "removed": [], "errors": [str(e)]}
 
     def _write_flags(self):
         """Прапорці для обгортки запуску (bash не читає JSON): ~/.config/autofps/no_deck_mode."""
@@ -7482,7 +7494,8 @@ class Plugin:
 
     async def hlx_update(self):
         try:
-            ver = await self._blocking(H.download, decky.logger.info)
+            # кнопка «Оновити»: найновіший реліз HelixSR, навіть не перевірений AutoFPS (у меню — позначка)
+            ver = await self._blocking(lambda: H.download(decky.logger.info, allow_unverified=True))
             return {"ok": True, "version": ver}
         except Exception as e:  # noqa: BLE001
             decky.logger.error(f"hlx_update: {e!r}")

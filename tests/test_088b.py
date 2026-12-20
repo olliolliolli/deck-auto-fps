@@ -155,7 +155,7 @@ class HlxDownload(HlxHome):
         self.release(data)
         curl = FakeCurl(data, [(len(data) // 2, 18)])
         with mock.patch.object(F, "_curl_resume", curl):
-            self.assertEqual(hlx.download(lambda m: None), "9.9.8")
+            self.assertEqual(hlx.download(lambda m: None, allow_unverified=True), "9.9.8")
         self.assertEqual(curl.starts, [0, len(data) // 2])
         self.assertEqual(hlx.installed_version(), "9.9.8")
         pkg = hlx.package("9.9.8")
@@ -167,7 +167,7 @@ class HlxDownload(HlxHome):
         self.release(data)
         with mock.patch.object(F, "_curl_resume", FakeCurl(data, [])):
             with self.assertRaisesRegex(Exception, pattern):
-                hlx.download(lambda m: None)
+                hlx.download(lambda m: None, allow_unverified=True)
         self.assertIsNone(hlx.installed_version())
         self.assertFalse(os.path.exists(hlx.package("9.9.8")))
         self.assertFalse(os.path.exists(hlx.package("9.9.8") + ".tmp"))
@@ -193,7 +193,7 @@ class HlxDownload(HlxHome):
         data = zip_bytes(GOOD)
         self.release(data)
         with mock.patch.object(F, "_curl_resume", FakeCurl(data, [])):
-            hlx.download(lambda m: None)
+            hlx.download(lambda m: None, allow_unverified=True)
         pkg = hlx.package("9.9.8")
         tmp = pkg + ".tmp2"
         shutil.copytree(pkg, tmp)
@@ -274,7 +274,7 @@ class HlxGameFiles(HlxHome):
         real, n = os.replace, [0]
 
         def killed(a, b):
-            n[0] += 1
+            n[0] += str(a).endswith(hlx.TMP)                                 # лише файли гри (не кеш / стан)
             if n[0] == 2:                                                    # друга заміна — процес убито
                 raise SystemExit("kill")
             return real(a, b)
