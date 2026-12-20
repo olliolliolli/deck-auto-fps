@@ -137,6 +137,19 @@ if [ "$APPID" = 2694490 ] && [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1
       _POE_WARN=1 ;;
   esac
 fi
+# --- 0.99.1: легка гра тримає 60 FPS і без генерації кадрів — AutoFPS вимкнув для неї генерацію MAKO
+#     (прапорець $CFG/fg_off_<appid>, ставить і знімає плагін; повернути — вкладка MAKO). Параметри запуску
+#     й профілі MAKO не змінюються — лише цей запуск іде без шару MAKO (так само, як уроком падінь нижче)
+if [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ] && [ -f "$CFG/fg_off_$APPID" ]; then
+  _l=":${VK_INSTANCE_LAYERS:-}:"
+  for _ly in VK_LAYER_MAKO_render VK_LAYER_MAKO_spatial_scaling; do
+    while [[ "$_l" == *":$_ly:"* ]]; do _l="${_l/:$_ly:/:}"; done
+  done
+  _l="${_l#:}"; _l="${_l%:}"
+  if [ -n "$_l" ]; then export VK_INSTANCE_LAYERS="$_l"; else unset VK_INSTANCE_LAYERS; fi
+  unset ENABLE_MAKO ENABLE_MAKO_SPATIAL_SCALING MAKO_SPLIT_LAYER_CHAIN; export DISABLE_MAKO=1
+  log "генерацію кадрів MAKO вимкнено: гра легка, тримає 60 FPS і без неї (AutoFPS; повернути — вкладка MAKO)"
+fi
 # --- правила рушіїв і уроки падінь (engine_rules.json + lessons.json): MAKO для гри вимкнено уроком
 #     (гра закривалась з ним), додаткові аргументи запуску (Cyberpunk: --launcher-skip). Відповідь —
 #     лише рядки MAKO=off <чому> / ARG=<аргумент> / NOTE=<текст>; будь-яка помилка = правил немає.

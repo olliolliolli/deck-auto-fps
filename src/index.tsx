@@ -771,6 +771,43 @@ function MakoRunWarning({ appid, opts, reload }: { appid: number; opts: string; 
   );
 }
 
+type FgAuto = { appid: string; state: "off" | "need" | "user" | null; why: string; t: number | null; target: number };
+const fgAutoState = callable<[appid: number], FgAuto>("fg_auto_state");
+const fgAutoUser = callable<[appid: number], boolean>("fg_auto_user");
+
+/** 0.99.1: генерацію кадрів цій грі вимкнув AutoFPS (гра легка, тримає 60 і без неї) — що зроблено й як повернути. */
+function FgAutoNote({ appid }: { appid: number }) {
+  const [st, setSt] = useState<FgAuto | null>(null);
+  const [busy, act] = useAct();
+  useEffect(() => {
+    setSt(null);
+    fgAutoState(appid).then(setSt).catch(() => setSt(null));   // старіший бекенд — мовчимо
+  }, [appid]);
+  if (st?.state !== "off") return null;
+  return (
+    <div style={{ ...C.card, marginTop: "8px" }}>
+      <div style={{ fontSize: "13px", fontWeight: 700 }}>Генерацію кадрів вимкнув AutoFPS</div>
+      <div style={C.dim}>
+        Гра легка й тримає {st.target} FPS і без генерації: так рівніші кадри й менша затримка. Гра запускається без MAKO,
+        параметри запуску не змінено
+      </div>
+      <ActionButton
+        disabled={!!busy}
+        onClick={() =>
+          act("Повертаю…", async () => {
+            if (await fgAutoUser(appid)) {
+              setSt({ ...st, state: "user" });
+              toaster.toast({ title: "AutoFPS", body: "Генерацію кадрів MAKO повернуто — з наступного запуску гри. Більше не вимикатиму" });
+            }
+          })
+        }
+      >
+        {busy || "Увімкнути генерацію знову"}
+      </ActionButton>
+    </div>
+  );
+}
+
 /** AutoFPS у параметрах запуску (наявний лаунчер MAKO лишається першим). */
 async function ensureAutofps(appid: number): Promise<boolean> {
   const cur = await readLaunchOptions(appid);
@@ -1847,6 +1884,7 @@ function MakoTab({ st }: { st: Status }) {
         if (on) {
           await setGameEnabled(appid, true);
           await setSetting("fg_tool", "mako");
+          await fgAutoUser(appid).catch(() => false);   // 0.99.1: генерацію вимикав AutoFPS — це вибір гравця
         }
         toaster.toast({ title: "AutoFPS", body: on ? "MAKO + AutoFPS — з наступного запуску гри" : "MAKO для цієї гри вимкнено" });
       }
@@ -1935,6 +1973,7 @@ function MakoTab({ st }: { st: Status }) {
           </PanelSectionRow>
         )}
         {appid !== null && opts !== null && <MakoRunWarning appid={appid} opts={opts} reload={reloadOpts} />}
+        {appid !== null && hasMako(opts ?? "") && <FgAutoNote appid={appid} />}
       </PanelSection>
 
       {cfg && (
