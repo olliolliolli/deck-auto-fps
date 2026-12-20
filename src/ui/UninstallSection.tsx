@@ -27,16 +27,19 @@ export type PrepareResp = {
   /** роздільність, яку гравець сам вибрав у меню AutoFPS: їй повертати саме це значення */
   res_user?: Record<string, string>;
   data_mb?: number;
+  /** колишні файли HelixSR гравця, які AutoFPS переніс із тек ігор (hlx/helixsr-takeover), МБ — «Видалити кеш» їх лишає */
+  takeover_mb?: number;
   /** не null — бекенд надіслав autofps_mako_cap_restore; обробник фронтенду повертає ліміт MAKO */
   mako_cap?: unknown;
   /** чи існує ~/.local/bin/mako-run; false — прибрати mako-run з параметрів запуску */
   mako_run?: boolean;
   error?: string;
 };
-type DeleteResp = { ok?: boolean; freed_mb?: number; error?: string } | number | null;
+type DeleteResp = { ok?: boolean; freed_mb?: number; error?: string; kept_takeover_mb?: number } | number | null;
 
 const prepareUninstall = callable<[], PrepareResp>("prepare_uninstall");
-const deletePluginData = callable<[], DeleteResp>("delete_plugin_data");
+/** withTakeover — разом із колишніми файлами HelixSR гравця (окреме підтвердження) */
+const deletePluginData = callable<[withTakeover?: boolean], DeleteResp>("delete_plugin_data");
 
 /** Роздільності ігор на телевізорі: {appid: [було до ТВ, поставив AutoFPS]} (index.tsx, dockSync). */
 export const DOCK_PREV = "autofps_dock_prev";
@@ -134,14 +137,15 @@ export async function steamCleanup(r: PrepareResp): Promise<{ done: string[]; le
 }
 
 export function UninstallSection({ gameRunning }: { gameRunning: boolean }) {
-  const [busy, setBusy] = useState<"" | "prep" | "del">("");
-  const [armed, setArmed] = useState<"" | "prep" | "del">("");
-  const [res, setRes] = useState<{ done: string[]; left: string[]; mb: number; changed: boolean } | null>(null);
+  const [busy, setBusy] = useState<"" | "prep" | "del" | "helix">("");
+  const [armed, setArmed] = useState<"" | "prep" | "del" | "helix">("");
+  const [res, setRes] = useState<{ done: string[]; left: string[]; mb: number; helixMb: number; changed: boolean } | null>(null);
   const [freed, setFreed] = useState<number | null>(null);
+  const [keptHelix, setKeptHelix] = useState(0);
   const [delErr, setDelErr] = useState("");
   const armT = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(armT.current), []);
-  const arm = (what: "prep" | "del") => {
+  const arm = (what: "prep" | "del" | "helix") => {
     setArmed(what);
     window.clearTimeout(armT.current);
     armT.current = window.setTimeout(() => setArmed(""), 8000);
@@ -174,7 +178,7 @@ export function UninstallSection({ gameRunning }: { gameRunning: boolean }) {
           else left.push("Не дочекався повернення ліміту MAKO — перевір «Ліміт справжніх кадрів» у вкладці MAKO");
         }
       }
-      setRes({ done, left, mb: Number(r.data_mb ?? 0), changed });
+      setRes({ done, left, mb: Number(r.data_mb ?? 0), helixMb: Number(r.takeover_mb ?? 0), changed });
       toaster.toast({
         title: "AutoFPS: підготовка до видалення",
         body: !changed
@@ -184,24 +188,26 @@ export function UninstallSection({ gameRunning }: { gameRunning: boolean }) {
             : "Усе повернуто. Тепер AutoFPS можна видалити в Decky",
       });
     } catch (e) {
-      setRes({ done: [], left: [`Не вдалося: ${errText(e)}`], mb: 0, changed: false });
+      setRes({ done: [], left: [`Не вдалося: ${errText(e)}`], mb: 0, helixMb: 0, changed: false });
       toaster.toast({ title: "AutoFPS", body: `Підготовка до видалення не вдалася: ${errText(e)}` });
     } finally {
       setBusy("");
     }
   };
 
-  const delData = async () => {
-    if (armed !== "del") return arm("del");
+  const delData = async (helix = false) => {
+    const what = helix ? "helix" : "del";
+    if (armed !== what) return arm(what);
     setArmed("");
-    setBusy("del");
+    setBusy(what);
     setDelErr("");
     try {
-      const r = await deletePluginData();
+      const r = await deletePluginData(helix);
       if (r && typeof r === "object" && r.ok === false) throw new Error(r.error || "бекенд відмовив");
       const mb = typeof r === "number" ? r : Number(r?.freed_mb ?? 0);
-      setFreed(mb);
-      toaster.toast({ title: "AutoFPS", body: `Кеш видалено${mb ? `: ${mbText(mb)}` : ""}` });
+      setFreed((freed ?? 0) + mb);
+      setKeptHelix(helix || typeof r !== "object" || !r ? 0 : Number(r.kept_takeover_mb ?? 0));
+      toaster.toast({ title: "AutoFPS", body: `${helix ? "Колишні файли HelixSR видалено" : "Кеш видалено"}${mb ? `: ${mbText(mb)}` : ""}` });
     } catch (e) {
       setDelErr(errText(e));                             // напр. FSR 4 ще стоїть у грі (оригінали — у кеші)
       toaster.toast({ title: "AutoFPS", body: `Кеш не видалено: ${errText(e)}` });
@@ -245,11 +251,30 @@ export function UninstallSection({ gameRunning }: { gameRunning: boolean }) {
             description={
               delErr
                 ? `Не видалено: ${delErr}`
-                : "Завантажений FSR 4 Lite, REFramework і інші файли AutoFPS у ~/.local/share/autofps. Ігор і сейвів не стосується. Поки FSR 4 стоїть хоч в одній грі, кеш не видаляється (там оригінали файлів гри)"
+                : "Завантажений FSR 4 Lite, REFramework і інші файли AutoFPS у ~/.local/share/autofps. Ігор і сейвів не стосується. Поки в кеші лежать оригінальні файли хоч однієї гри (FSR 4 не прибрано або оригінал не повернувся), кеш не видаляється" +
+                  (res.helixMb > 0
+                    ? `. Колишні файли HelixSR (${mbText(res.helixMb)}), які AutoFPS забрав із тек ігор, лишаються — їх видаляє окрема кнопка`
+                    : "")
             }
-            onClick={delData}
+            onClick={() => delData(false)}
           >
             {busy === "del" ? "Видаляю…" : armed === "del" ? "⚠ Точно? Натисни ще раз" : `Видалити кеш (${mbText(res.mb)})`}
+          </ActionButton>
+        </PanelSectionRow>
+      )}
+      {freed !== null && keptHelix > 0 && (
+        <PanelSectionRow>
+          <ActionButton
+            danger
+            disabled={!!busy}
+            description={
+              delErr
+                ? `Не видалено: ${delErr}`
+                : "Файли HelixSR, які AutoFPS переніс із тек ігор, коли брав FSR 4 на себе (~/.local/share/autofps/hlx/helixsr-takeover). AutoFPS їх не використовує; видаляй, лише якщо HelixSR тобі більше не потрібен"
+            }
+            onClick={() => delData(true)}
+          >
+            {busy === "helix" ? "Видаляю…" : armed === "helix" ? "⚠ Точно? Натисни ще раз" : `Видалити й колишні файли HelixSR (${mbText(keptHelix)})`}
           </ActionButton>
         </PanelSectionRow>
       )}

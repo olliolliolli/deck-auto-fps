@@ -25,7 +25,9 @@ jobs:
           pip install -q pyflakes
           python3 -m pyflakes main.py defaults/bin/*.py tests/*.py
           bash -n defaults/bin/autofps
-          python3 -m unittest discover -s tests -v
+          # тести — з тимчасовою домашньою текою (і tests/_home.py ізолює кожен прогін); test_zz_home_guard
+          # перевіряє, що справжні ~/.config/autofps і ~/.cache/autofps не змінились
+          HOME="$(mktemp -d)" python3 -m unittest discover -s tests -v
       - name: Тести інтерфейсу (vitest)
         run: |
           npm ci --no-audit --no-fund

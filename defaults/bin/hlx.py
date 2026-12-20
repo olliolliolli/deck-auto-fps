@@ -23,6 +23,7 @@ import mmap
 import os
 import re
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -1214,6 +1215,9 @@ def _undo(appid, install, files, log=print, updated=False):
     return left
 
 
+GONE_ERROR = "тека гри недоступна (карта пам'яті не вставлена?) — нічого не змінено"
+
+
 def remove(appid, log=print, keep=False):
     """Прибрати FSR 4 Lite з гри й повернути оригінальні файли. keep=True — гра лишається «увімкненою»
     (перевстановлення / безпечний режим). Запис загубився, а наші файли в грі є — спершу відновлює запис
@@ -1225,6 +1229,12 @@ def remove(appid, log=print, keep=False):
 def _remove(appid, log=print, keep=False):
     appid = str(appid)
     g = load_game(appid)
+    if g.get("files") and not os.path.isdir(g.get("install") or ""):
+        g = _relocate(appid, g, log)             # гру перенесли в іншу бібліотеку — файли там само (відносні)
+        if not os.path.isdir(g.get("install") or ""):
+            # тека гри недоступна (SD-карту вийнято): без неї «прибрати» означало б стерти запис і бекап,
+            # а dxgi.dll / OptiScaler лишились би в грі без запису — нічого не чіпаємо
+            raise RuntimeError(GONE_ERROR)
     if not g.get("files"):
         inst = g.get("install") if os.path.isdir(g.get("install") or "") else find_install(appid)
         rec = recover(appid, inst, g.get("name", ""), log) if inst else None
@@ -1499,12 +1509,23 @@ def _orphan_marks(known):
     return out
 
 
-def remove_all(log=print, running="", scan_orphans=True):
+def remove_all(log=print, running="", scan_orphans=True, busy=None, skip=()):
     """Прибрати FSR 4 Lite (HLX / OptiScaler / REFramework) з УСІХ ігор з поверненням оригіналів, без
     перевстановлення (для «Підготувати до видалення»). Гру, що зараз запущена (running), не чіпаємо.
+    busy(appid, тека гри) → True — гра запущена (зокрема без обгортки, без current.json): теж не чіпаємо.
+    skip — appid, які вже пробували прибрати (рядок про них уже є у звіті) — не повторюємо.
     scan_orphans — ще й ігри Steam з нашою позначкою без запису (запис загубився).
     Повертає {"done": [рядки], "left": [рядки «що не вдалось і чому»], "appids": [прибрані appid]}."""
     done, left, appids, seen = [], [], [], set()
+    skip = {str(a) for a in skip or ()}
+
+    def running_now(appid, inst):
+        if appid == str(running or ""):
+            return True
+        try:
+            return bool(busy and busy(appid, inst or ""))
+        except Exception:  # noqa: BLE001
+            return False
 
     def one(appid, label):
         had = bool(load_game(appid).get("files"))
@@ -1526,23 +1547,29 @@ def remove_all(log=print, running="", scan_orphans=True):
 
     for fn in sorted(glob.glob(os.path.join(os.path.dirname(game_file("0")), "*.json"))):
         appid = os.path.splitext(os.path.basename(fn))[0]
+        if appid in skip:
+            seen.add(appid)
+            continue
         g = load_game(appid)
         label = g.get("name") or appid
-        if appid == str(running or ""):
-            if g.get("files"):
-                left.append(f"FSR 4 {label}: гра запущена — закрий її й повтори")
-            continue
         if not g.get("files") and not g.get("enabled"):
             continue                              # нічого не стоїть (позначку шукає скан нижче)
         seen.add(appid)
+        if running_now(appid, g.get("install")):
+            if g.get("files"):
+                left.append(f"FSR 4 {label}: гра запущена — закрий її й повтори")
+            continue
         one(appid, label)
     if scan_orphans:
         try:
-            orphans = _orphan_marks(seen | {str(running or "")})
+            orphans = _orphan_marks(seen | skip | {str(running or "")})
         except OSError as e:
             orphans = []
             left.append(f"FSR 4: не вдалося переглянути бібліотеки Steam ({e})")
         for appid, inst in orphans:
+            if running_now(appid, inst):
+                left.append(f"FSR 4 {appid}: гра запущена — закрий її й повтори")
+                continue
             with LOCK:
                 rec = recover(appid, inst, "", log)
             if rec:
@@ -1565,24 +1592,39 @@ def _relocate(appid, g, log=print):
     return g
 
 
+def ensure_budget():
+    """Скільки секунд є в ensure: ENSURE_BUDGET, але не більше за залишок бюджету обгортки (AUTOFPS_DEADLINE_S —
+    обгортка ставить його на кілька секунд менше за свій timeout, щоб ми встигли відкотитись самі)."""
+    try:
+        env = float(os.environ.get("AUTOFPS_DEADLINE_S") or ENSURE_BUDGET)
+    except ValueError:
+        env = ENSURE_BUDGET
+    return max(0.0, min(ENSURE_BUDGET, env))
+
+
 def ensure(appid, log=print, wait=10.0):
     """Перед запуском: (override для Wine | None, метод). Перевстановлює після оновлення гри/HLX.
     Файли саме змінює меню AutoFPS довше за wait с — цей запуск без змін (гра запускається завжди)."""
     t0 = time.monotonic()
+    b = ensure_budget()
     try:
-        LOCK.acquire(wait)
+        LOCK.acquire(max(0.5, min(wait, b - 2)))
     except Busy:
         log("HLX: AutoFPS саме змінює файли FSR 4 — цей запуск без перевірки")
         return None, ""
     try:
-        return _ensure(appid, log, deadline=t0 + ENSURE_BUDGET)
+        return _ensure(appid, log, deadline=t0 + b)
     finally:
         LOCK.release()
 
 
-# обгортка дає hlx.py ensure 120 с (timeout); копіювання ~300 МБ на повільну SD-карту може не встигнути —
-# тоді зупиняємось самі й відкочуємо зроблене, а не чекаємо, поки нас уб'ють посеред копіювання
+# обгортка дає hlx.py ensure до 120 с (timeout), але не більше за залишок свого бюджету (AUTOFPS_DEADLINE_S);
+# копіювання ~300 МБ на повільну SD-карту може не встигнути — тоді зупиняємось самі й відкочуємо зроблене,
+# а не чекаємо, поки нас уб'ють посеред копіювання (а якщо таки вб'ють SIGTERM — обробник у main() відкочує так само)
 ENSURE_BUDGET = 85.0
+# менше секунд до дедлайну — перевстановлення (~300 МБ) при запуску навіть не починаємо: одразу needs_menu
+# (перевстановлення з меню, поза стартом гри), а не обірване копіювання щозапуску по колу
+MIN_REINSTALL_S = 8.0
 SLOW_ERROR = ("Копіювання FSR 4 Lite не встигло перед запуском гри (повільна SD-карта?). "
               "Увімкни FSR 4 ще раз у меню AutoFPS — там без обмеження часу")
 
@@ -1631,7 +1673,14 @@ def _ensure(appid, log=print, deadline=None):
         frozen = frozen or "минулого разу копіювання не встигло перед запуском — увімкни FSR 4 ще раз у меню"
     cur = installed_version()
     reroute = g.get("route") == "direct" and prefers_scaler(appid)
-    if not _intact(g) or (cur and cur != g.get("version")) or reroute:
+    stale = not _intact(g) or (cur and cur != g.get("version")) or reroute
+    late = deadline is not None and deadline - time.monotonic() < MIN_REINSTALL_S
+    if stale and late and _intact(g) and not g.get("pending") and not frozen:
+        # нова версія HLX / кращий маршрут, а встановлене ціле — оновлення не термінове: цей запуск зі старим,
+        # спробуємо наступного разу (або з меню), а не обірване копіювання перед стартом гри
+        log("HLX: оновлення FSR 4 відкладено — мало часу до запуску гри; цей запуск із встановленою версією")
+        stale = False
+    if stale:
         if frozen:
             if g.get("pending") and g.get("files"):
                 remove(appid, log, keep=True)       # напівготове встановлення (обрив) — геть, проксі першим
@@ -1640,6 +1689,17 @@ def _ensure(appid, log=print, deadline=None):
         why = ("краще через OptiScaler (у цій грі «direct» дає звичайний FSR 3.1)" if reroute else
                "нова версія HLX" if _intact(g) else
                "попереднє встановлення обірвалось" if g.get("pending") else "файли змінено (оновлення гри?)")
+        if late:
+            # файли гри змінено (оновлення гри?) / обрив, а часу перед запуском замало навіть почати:
+            # прибрати напівготове (проксі першим), перевстановлення — з меню, поза стартом гри
+            if g.get("files"):
+                remove(appid, log, keep=True)
+                g = load_game(appid)
+            g.update(error=SLOW_ERROR, needs_menu=True)
+            save_game(appid, g)
+            log(f"HLX: потрібне перевстановлення ({why}), але до запуску гри лишилось "
+                f"{max(0.0, deadline - time.monotonic()):.0f} с — цей запуск без FSR 4, перевстановлення з меню")
+            return None, ""
         log(f"HLX: перевстановлюю — {why}")
         try:
             remove(appid, log, keep=True)
@@ -1765,6 +1825,12 @@ def status(appid=None, install_path="", name=""):
     return out
 
 
+def _on_term(signum, frame):
+    """SIGTERM від timeout обгортки: один раз — Slow (відкат), повторні — ігноруємо, щоб відкат дійшов до кінця."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise Slow("обгортка зупинила FSR 4: час перед запуском гри вичерпано")
+
+
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "suspend":
         if load_game(sys.argv[2]).get("files"):
@@ -1773,11 +1839,15 @@ def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "ensure":
         # обгортка: DLL=<override> METHOD=hlx-direct|hlx-scaler LL=<ліміт обмежувача OptiScaler>
         stem, method = None, ""
+        # timeout обгортки вбиває нас SIGTERM: не помирати посеред копіювання, а кинути Slow там, де ми є —
+        # встановлення відкочується (проксі першим, позначка pending знята), _ensure ставить needs_menu
+        signal.signal(signal.SIGTERM, _on_term)
         try:
             if load_game(sys.argv[2]).get("enabled"):
                 stem, method = ensure(sys.argv[2], log=lambda m: print(m, file=sys.stderr))
         except Exception as e:  # noqa: BLE001
             print(f"HLX error: {e!r}", file=sys.stderr)          # гра запускається без FSR 4
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)            # відповідь обгортці — до кінця
         hg = load_game(sys.argv[2])
         ok = stem and hg.get("enabled") and hg.get("route") == "scaler"
         print(f"DLL={stem or ''}")

@@ -75,6 +75,8 @@ export type Status = {
   mango_cap?: number;
   native_p10?: number;
   launch_option?: string;
+  /** 1.0: «Підготувати до видалення» зроблено — обгортка нічого не змінює в іграх (банер «Увімкнути знову») */
+  uninstall_prepared?: boolean;
   lsfg_launcher?: string;
   game_update?: unknown;
   message: string;

@@ -226,7 +226,8 @@ OPTI_DLL=""; OPTI_METHOD=""; OPTI_LL=0
 # FSR 4 Lite копіює файли в теку гри — не починаємо, якщо лишилось < 5 с (обірваний крок гірший за пропущений)
 if [ "$SKIP_GAME" = 0 ] && [ "$SKIP_FSR" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/hlx.py" ] \
     && _t="$(budget 120 "FSR 4 Lite" 5)"; then
-  OPTI_OUT="$(AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout "$_t" python3 "${J[@]}" "$DIR/hlx.py" ensure "$APPID" 2>>"$LOG")"
+  # 1.0: hlx знає справжній залишок (на 3 с менше за timeout) — сам зупиняє копіювання й відкочує, а не гине від SIGTERM
+  OPTI_OUT="$(AUTOFPS_DEADLINE_S=$(( _t > 4 ? _t - 3 : 1 )) AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout "$_t" python3 "${J[@]}" "$DIR/hlx.py" ensure "$APPID" 2>>"$LOG")"
   OPTI_DLL="$(echo "$OPTI_OUT" | sed -n 's/^DLL=//p' | tr -cd 'a-zA-Z0-9_,')"
   OPTI_METHOD="$(echo "$OPTI_OUT" | sed -n 's/^METHOD=//p')"
   OPTI_LL="$(echo "$OPTI_OUT" | sed -n 's/^LL=//p' | tr -cd '0-9')"
@@ -374,13 +375,25 @@ if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ]; th
   PFX_COMPAT="${NX_COMPAT:-${STEAM_COMPAT_DATA_PATH:-$HOME/.local/share/Steam/steamapps/compatdata/$APPID}}"
   # окремою сесією (setsid): Steam не має вважати гру «ще запущеною», поки ми чекаємо wineserver
   AUTOFPS_PFX_COMPAT="${PFX_COMPAT%/}" AUTOFPS_COMPAT="$NX_COMPAT" AUTOFPS_INSTALL="$NX_INSTALL" setsid -f bash -c '
+    # ключ префікса: realpath без кінцевих «/» і «/pfx» — однаковий для WINEPREFIX=<compat>/pfx/,
+    # STEAM_COMPAT_DATA_PATH=<compat> і шляху через посилання (/run/media/SDCard → /run/media/deck/SDCard)
+    pfx_key() {
+      local _k
+      _k="$(realpath -m -- "$1" 2>/dev/null)" || _k="$1"
+      _k="${_k%/}"; _k="${_k%/pfx}"
+      printf "%s" "${_k%/}"
+    }
+    WANT_PFX="$(pfx_key "$AUTOFPS_PFX_COMPAT")"
     prefix_busy() {   # wineserver з WINEPREFIX / STEAM_COMPAT_DATA_PATH цієї гри ще працює
-      local _p _e
+      local _p _l _v
       for _p in $(pgrep -x wineserver 2>/dev/null); do
-        _e="$(tr "\000" "\n" <"/proc/$_p/environ" 2>/dev/null)"
-        [ -n "$_e" ] || continue
-        printf "%s\n" "$_e" | grep -qxF -e "WINEPREFIX=$AUTOFPS_PFX_COMPAT/pfx" -e "WINEPREFIX=$AUTOFPS_PFX_COMPAT/pfx/" \
-          -e "STEAM_COMPAT_DATA_PATH=$AUTOFPS_PFX_COMPAT" -e "STEAM_COMPAT_DATA_PATH=$AUTOFPS_PFX_COMPAT/" && return 0
+        while IFS= read -r -d "" _l; do
+          case "$_l" in
+            WINEPREFIX=?*|STEAM_COMPAT_DATA_PATH=?*)
+              _v="${_l#*=}"
+              [ "$(pfx_key "$_v")" = "$WANT_PFX" ] && return 0 ;;
+          esac
+        done 2>/dev/null <"/proc/$_p/environ"
       done
       return 1
     }

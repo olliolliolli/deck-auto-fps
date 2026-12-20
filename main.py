@@ -125,14 +125,14 @@ _JSON_CACHE = {}
 
 
 def _load_json_cached(path, default):
-    """1.0: JSON, що читається часто (статус меню щосекунди, tick), — заново лише якщо змінився файл (mtime, розмір).
+    """1.0: JSON, що читається часто (статус меню щосекунди, tick), — заново лише якщо змінився файл (mtime, розмір, inode).
     Повертає СПІЛЬНИЙ об'єкт: лише для читання (змінювати — копію)."""
     try:
         st = os.stat(path)
     except OSError:
         _JSON_CACHE.pop(path, None)
         return default
-    sig = (st.st_mtime_ns, st.st_size)
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)   # st_ino: атомарна заміна (os.replace) тим самим розміром за той самий тік
     c = _JSON_CACHE.get(path)
     if c is not None and c[0] == sig:
         return c[1]
@@ -249,7 +249,7 @@ _FPS_MODES = ("auto", "vrr")
 SETTING_CHOICES = {
     "mode": _FPS_MODES, "bat_mode": ("same",) + _FPS_MODES, "ac_mode": ("same",) + _FPS_MODES,
     "auto_tdp": ("battery", "always", "off"), "fg_tool": ("mako", "none"), "fg_mode": ("external",),
-    "quality_target": ("auto",), "quiet": C.QUIET_MODES,
+    "quality_target": ("auto",), "quiet": C.QUIET_MODES, "update_channel": ("stable", "test"),
 }
 SETTING_DIGITS = {"mode": (15, 240), "bat_mode": (15, 240), "ac_mode": (15, 240), "quality_target": (20, 120)}
 SETTING_RANGE = {"headroom": (0.5, 1.0), "drop_ratio": (0.5, 1.0), "warmup_s": (0, 600), "probe_s": (5, 600),
@@ -637,6 +637,9 @@ class Plugin:
             self.settings[k] = DEFAULT_SETTINGS[k]
         if bad:
             decky.logger.warning(f"налаштування: недопустимі значення замінено типовими: {bad}")
+        # 1.0: до 1.0 AutoFPS оновлювався тестовими збірками (vX.Y.Z-bN); тепер типовий канал — стабільний.
+        # Гравець стояв на тестових — один рядок у «Останні дії», як їх увімкнути (без тосту)
+        channel_note = not fresh and "update_channel" not in saved and self._was_test_install()
         if not fresh and (bad or any(k not in saved for k in DEFAULT_SETTINGS)):
             _save_json(SETTINGS_FILE, self.settings)
         stale = C.stale_game_profiles()
@@ -710,6 +713,11 @@ class Plugin:
         self._reset_game_state()
         self.last_appid = None
         self.events = []
+        if channel_note:
+            self.events.append({"t": int(time.time()), "title": "AutoFPS: оновлення",
+                                "body": "Тепер AutoFPS пропонує лише стабільні релізи. Тестові збірки з main — "
+                                        "«Сервіс» → «Оновлення» → «Тестові збірки»"})
+            decky.logger.info("канал оновлень: стабільний (до 1.0 стояли тестові збірки) — підказка в «Останні дії»")
         self.loop = asyncio.get_event_loop()
         import concurrent.futures
         self.io = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="afps-io")
@@ -6916,6 +6924,7 @@ class Plugin:
             "tune": self._tune_status(),
             "events": list(reversed(getattr(self, "events", []))),
             "launch_option": LAUNCH_OPTION,
+            "uninstall_prepared": C.uninstall_prepared(),   # 1.0: банер «підготовлено до видалення» в меню
             "lsfg_launcher": fg_launchers()["mako"],
             "fg_launchers": fg_launchers(),
             "power": {"ac": self.ac, "battery": self._battery_now()[3],
@@ -7096,16 +7105,52 @@ class Plugin:
             return self._modify_tune(appid, fn)
         return await self._in_io(job)
 
-    def _revert_core(self, running, full=False):
+    PROC = "/proc"
+
+    def _busy_checker(self, running=""):
+        """busy(appid, тека гри="", префікс="") → чи запущена гра. Не лише за current.json: гра, запущена без
+        обгортки (прапорець uninstall_prepared — обгортка лише exec, або параметри запуску прибрано вручну), теж
+        запущена — за процесами (SteamAppId в оточенні, префікс Proton, exe / аргумент з теки гри)."""
+        import safe_io as S
+        snap = S.processes(self.PROC)
+        empty = not (snap["appids"] or snap["prefixes"] or snap["paths"])
+        games = {}
+        if not empty:
+            try:
+                games = self._installed_games(shortcuts=False)
+            except Exception:  # noqa: BLE001
+                games = {}
+        memo = {}
+
+        def busy(appid, install="", compat=""):
+            a = str(appid)
+            if running and a == str(running):
+                return True
+            if empty:
+                return False
+            key = (a, install, compat)
+            if key not in memo:
+                inst = install or (games.get(a) or {}).get("install") or ""
+                comps = [c for c in (compat,) if c]
+                if inst:
+                    comps.append(os.path.join(os.path.dirname(os.path.dirname(inst.rstrip("/"))), "compatdata", a))
+                comps.append(os.path.join(HOME, ".local", "share", "Steam", "steamapps", "compatdata", a))
+                memo[key] = S.game_busy(snap, a, inst) or any(S.game_busy(snap, compat=c) for c in comps)
+            return memo[key]
+        return busy
+
+    def _revert_core(self, running, full=False, busy=None):
         """Спільне для «Повернути все» і «Підготувати до видалення» (1.0): прибрати з ігор і системи все, що туди
         поклав AutoFPS, — ОДРАЗУ, а не з наступного запуску (після видалення плагіна наступного запуску вже не буде).
-        running — appid запущеної гри (її не чіпаємо). full — підготовка до видалення: що не вдалося одразу, —
-        у «left» (а не «з наступного запуску»). Повертає {"done": [...], "left": [...], "pending": [...]}."""
+        running — appid запущеної гри (її не чіпаємо); busy(appid, тека, префікс) — ще й ігри, запущені без
+        обгортки (за процесами). full — підготовка до видалення: що не вдалося одразу, — у «left» (а не «з
+        наступного запуску»). Повертає {"done": [...], "left": [...], "pending": [...], "hlx_tried": [appid]}."""
         import autotune as AT
         import intro as IN
         import ue_tweaks as UE
         log = decky.logger.info
-        done, left, pending = [], [], []
+        done, left, pending, tried = [], [], [], []
+        is_busy = busy or self._busy_checker(running)
         try:
             names = {a: g.get("name", "") for a, g in self._installed_games().items()}
         except Exception:  # noqa: BLE001
@@ -7131,14 +7176,24 @@ class Plugin:
             g = _load_json(fn, {})
             if not (g.get("files") or g.get("enabled")):
                 continue
-            if appid == running:
-                pending.append(f"FSR 4: {g.get('name') or nm(appid)} — гра запущена")
+            tried.append(appid)                   # remove_all цю гру вже не повторює (без подвійних рядків)
+            name = g.get("name") or nm(appid)
+            if is_busy(appid, g.get("install") or ""):
+                pending.append(f"FSR 4: {name} — гра запущена")
                 continue
             self._preset_hlx_off(appid)
-            if g.get("files"):
-                safe(f"FSR 4 прибрано: {g.get('name') or nm(appid)}", lambda a=appid: H.remove(a, log) and None)
-            else:
-                H.remove(appid, log)              # не встановлено, але ввімкнено — не ставити при запуску
+            try:
+                g2 = H.remove(appid, log) or {}   # без файлів — лише вимкнути (не ставити при запуску)
+            except Exception as e:  # noqa: BLE001
+                if g.get("files"):
+                    left.append(f"FSR 4 {name}: {e}")
+                decky.logger.warning(f"повернути все — FSR 4 {appid}: {e!r}")
+                continue
+            if g2.get("left"):
+                left.append(f"FSR 4 {name}: не вдалося повернути {', '.join(g2['left'])[:160]} "
+                            "(бекап AutoFPS збережено)")
+            elif g.get("files"):
+                done.append(f"FSR 4 прибрано: {name}")
 
         # 2. графіка ігор — оригінал одразу (незапущені ігри); «лише читання» знято
         dev = dict(getattr(self, "device", None) or {}) or None
@@ -7148,6 +7203,7 @@ class Plugin:
         for k, e in snap.items():
             appid = k.split(":")[0]
             ch = False
+            running_now = is_busy(appid, str(e.get("install") or ""), AT._compat_of(appid, e))
             if e.get("locked"):
                 C.unlock_files(e.pop("locked"))
                 e.pop("rule_lock", None)
@@ -7155,7 +7211,7 @@ class Plugin:
                 ch = True
             if e.get("applied_values"):
                 ch = True
-                if appid == running:
+                if running_now:
                     e["restore_pending"] = True
                     e["note"] = "Оригінал буде повернуто при наступному запуску"
                     pending.append(f"графіка: {nm(appid)} — гра запущена")
@@ -7175,7 +7231,7 @@ class Plugin:
                         (left if full else pending).append(f"графіка {nm(appid)}: {why}{tail}")
             # блок примусової графіки в Engine.ini (force_ini) — і коли файл графіки не знайшовся
             cfg = str(e.get("config") or "")
-            if appid != running and cfg.lower().endswith(".ini") and "/Saved/" in cfg:
+            if not running_now and cfg.lower().endswith(".ini") and "/Saved/" in cfg:
                 eng = os.path.join(os.path.dirname(cfg), "Engine.ini")
                 if os.path.isfile(eng):
                     try:
@@ -7198,7 +7254,7 @@ class Plugin:
                 continue
             path = e.get("path")
             if path and os.path.isfile(path):
-                if appid == running:
+                if is_busy(appid, str(e.get("install") or ""), path.split("/pfx/")[0] if "/pfx/" in path else ""):
                     pending.append(f"твік Unreal: {nm(appid)} — гра запущена")
                     continue
 
@@ -7218,7 +7274,7 @@ class Plugin:
         for appid, e in ust.items():
             if not isinstance(e, dict):
                 continue
-            if appid == running:
+            if is_busy(appid, str(e.get("install") or "")):
                 pending.append(f"твік Unity: {nm(appid)} — гра запущена")
                 continue
             for path, saved in (e.get("files") or {}).items():
@@ -7234,8 +7290,8 @@ class Plugin:
             _save_json(UE.UNITY_STATE, ust)
 
         # 5. пропуск заставок — файли відео / рядки ini назад
-        for appid in list(_load_json(IN.STATE_FILE, {})):
-            if appid == running:
+        for appid, e in list((_load_json(IN.STATE_FILE, {}) or {}).items()):
+            if is_busy(appid, str((e if isinstance(e, dict) else {}).get("install") or "")):
                 pending.append(f"заставки: {nm(appid)} — гра запущена")
                 continue
             safe(f"заставки повернуто: {nm(appid)}", lambda a=appid: IN.remove(a, log))
@@ -7247,7 +7303,7 @@ class Plugin:
         quiet_apps = [a for a, g in games.items() if isinstance(g, dict) and g.get("quiet_res")]
         marks = [a for a in (_load_json(RFX.QUIET_MARK, {}) or {}) if a not in quiet_apps]
         for a in quiet_apps + marks:
-            if a == running:
+            if is_busy(a):
                 pending.append(f"1440×900: {nm(a)} — гра запущена, повернеться після неї")
             else:
                 safe(f"1440×900 у грі повернуто: {nm(a)}",
@@ -7280,7 +7336,7 @@ class Plugin:
                 done.append(f"резервні копії прибрано ({n})")
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"резервні копії: {e!r}")
-        return {"done": done, "left": left, "pending": pending}
+        return {"done": done, "left": left, "pending": pending, "hlx_tried": tried}
 
     def _drop_backups(self):
         """*.autofps.bak поруч із файлами ігор, графіка яких уже не наша (немає applied_values)."""
@@ -7415,10 +7471,12 @@ class Plugin:
                                                       "файли запущеної гри змінювати не можна"],
                     "launch_appids": [], "res_appids": [], "res_user": {}, "data_mb": self._data_mb(),
                     "running": True}
-        r = self._revert_core("", full=True)
+        busy = self._busy_checker("")
+        r = self._revert_core("", full=True, busy=busy)
         done, left = r["done"], r["left"] + r["pending"]
         try:   # FSR 4 Lite і в іграх без запису AutoFPS (за позначкою в теці гри) — A1 remove_all
-            ra = H.remove_all(decky.logger.info, running="", scan_orphans=True) or {}
+            ra = H.remove_all(decky.logger.info, running="", scan_orphans=True, busy=busy,
+                              skip=r.get("hlx_tried") or ()) or {}
             done += [x for x in ra.get("done") or [] if x not in done]
             left += [x for x in ra.get("left") or [] if x not in left]
         except Exception as e:  # noqa: BLE001
@@ -7436,7 +7494,7 @@ class Plugin:
         launch = self._launch_appids()
         res, user = self._res_appids()
         out = {"ok": not left, "done": done, "left": left, "launch_appids": launch, "res_appids": res,
-               "res_user": user, "data_mb": self._data_mb(), "mako_cap": mako,
+               "res_user": user, "data_mb": self._data_mb(), "takeover_mb": self._takeover_mb(), "mako_cap": mako,
                "mako_run": M.mako_run_present()}
         decky.logger.info(f"підготовка до видалення: {len(done)} повернуто, не вдалося {left}, "
                           f"параметри запуску {len(launch)}, роздільність {len(res)}")
@@ -7458,34 +7516,100 @@ class Plugin:
             return {"ok": False, "done": [], "left": [str(e)], "launch_appids": [], "res_appids": [],
                     "res_user": {}, "data_mb": 0.0}
 
-    def _delete_plugin_data_sync(self):
+    @staticmethod
+    def _has_files(path):
+        """У теці є хоч один файл (на будь-якій глибині)."""
+        return any(files for _r, _d, files in os.walk(path))
+
+    def _hlx_originals_busy(self):
+        """Ігри, оригінальні файли яких досі лежать у кеші (hlx/backup/<appid>): FSR 4 ще стоїть (files), оригінал
+        повернути не вдалося (left — бекап лишено навмисно) або тека бекапу не порожня — і бекапи без запису.
+        Видалити кеш тоді — стерти ЄДИНІ копії файлів гри (гру Nexus / Game Pass Steam не відновить)."""
+        busy, seen = [], set()
+        for fn in sorted(glob.glob(os.path.join(os.path.dirname(H.game_file("0")), "*.json"))):
+            appid = os.path.splitext(os.path.basename(fn))[0]
+            seen.add(appid)
+            g = _load_json(fn, {})
+            if g.get("files") or g.get("left") or self._has_files(H._backup_dir(appid)):
+                busy.append(g.get("name") or f"гра {appid}")
+        for bdir in sorted(glob.glob(os.path.join(H.root(), "backup", "*"))):
+            appid = os.path.basename(bdir)
+            if appid not in seen and os.path.isdir(bdir) and self._has_files(bdir):
+                busy.append(f"гра {appid} (оригінали без запису)")
+        return busy
+
+    def _takeover_dir(self):
+        """Колишні файли HelixSR гравця, які AutoFPS переніс із тек ігор (takeover_helixsr) — не наш кеш."""
+        return os.path.join(self.DATA_DIR, "hlx", "helixsr-takeover")
+
+    def _takeover_mb(self):
+        import cleanup as CL
+        d = self._takeover_dir()
+        if not os.path.isdir(d):
+            return 0.0
+        try:
+            mb = round(CL.du(d, time.monotonic() + 10)[0] / 2 ** 20, 1)
+        except Exception:  # noqa: BLE001
+            mb = 0.0
+        return max(mb, 0.1) if self._has_files(d) else 0.0      # дрібні файли — не «0 МБ» (кнопка в меню)
+
+    def _delete_plugin_data_sync(self, with_takeover=False):
         if str(self.appid or (self._detect_game() or {}).get("appid") or ""):
             return {"ok": False, "freed_mb": 0.0, "error": "Зараз запущена гра — закрий її й натисни ще раз"}
         # оригінали файлів ігор, замінених FSR 4 Lite, лежать у цій теці (hlx/backup) — спершу повернути їх
-        busy = []
-        for fn in glob.glob(os.path.join(os.path.dirname(H.game_file("0")), "*.json")):
-            g = _load_json(fn, {})
-            if g.get("files"):
-                busy.append(g.get("name") or os.path.splitext(os.path.basename(fn))[0])
+        busy = self._hlx_originals_busy()
         if busy:
             return {"ok": False, "freed_mb": 0.0,
-                    "error": "Спершу «Підготувати до видалення»: FSR 4 Lite ще стоїть у " + ", ".join(busy[:5])}
+                    "error": "Кеш не видаляю: у ньому єдині копії оригінальних файлів гри (FSR 4 Lite) — "
+                             + ", ".join(busy[:5]) + ". Спершу «Підготувати до видалення»; якщо файли не "
+                             "повернулись — встав карту пам'яті з грою або поверни їх вручну з "
+                             "~/.local/share/autofps/hlx/backup/<appid> у теку гри"}
         before = self._data_mb()
+        keep = "" if with_takeover else self._takeover_dir()
+        kept = self._takeover_mb() if keep else 0.0
         errs = []
-        if os.path.isdir(self.DATA_DIR):
-            if sys.version_info >= (3, 12):
-                shutil.rmtree(self.DATA_DIR, onexc=lambda fn, p, exc: errs.append(f"{os.path.basename(p)}: {exc}"))
-            else:
-                shutil.rmtree(self.DATA_DIR, onerror=lambda fn, p, exc: errs.append(f"{os.path.basename(p)}: {exc[1]}"))
-        left = self._data_mb() if os.path.isdir(self.DATA_DIR) else 0.0
-        decky.logger.info(f"кеш AutoFPS видалено: {before - left:.1f} МБ" + (f", помилки {errs[:3]}" if errs else ""))
-        return {"ok": not errs, "freed_mb": round(max(0.0, before - left), 1), "error": errs[0] if errs else ""}
 
-    async def delete_plugin_data(self):
-        """Видалити ~/.local/share/autofps (кеш HLX тощо) — після підтвердження в інтерфейсі.
-        Повертає {"ok", "freed_mb", "error"}."""
+        def onerr(fn, p, exc):
+            errs.append(f"{os.path.basename(p)}: {exc[1] if isinstance(exc, tuple) else exc}")
+
+        def rm(path):
+            if os.path.isdir(path) and not os.path.islink(path):
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(path, onexc=onerr)
+                else:
+                    shutil.rmtree(path, onerror=onerr)
+            else:
+                try:
+                    os.remove(path)
+                except OSError as e:
+                    errs.append(f"{os.path.basename(path)}: {e}")
+
+        if os.path.isdir(self.DATA_DIR):
+            if keep and os.path.isdir(keep):
+                # колишні файли HelixSR гравця лишаємо (окреме підтвердження в інтерфейсі), решту — геть
+                hlx_dir = os.path.dirname(keep)
+                for name in os.listdir(self.DATA_DIR):
+                    p = os.path.join(self.DATA_DIR, name)
+                    if os.path.normpath(p) != os.path.normpath(hlx_dir):
+                        rm(p)
+                for name in os.listdir(hlx_dir):
+                    p = os.path.join(hlx_dir, name)
+                    if os.path.normpath(p) != os.path.normpath(keep):
+                        rm(p)
+            else:
+                rm(self.DATA_DIR)
+        left = self._data_mb() if os.path.isdir(self.DATA_DIR) else 0.0
+        decky.logger.info(f"кеш AutoFPS видалено: {before - left:.1f} МБ" + (f", помилки {errs[:3]}" if errs else "")
+                          + (f", колишні файли HelixSR лишено ({kept} МБ)" if kept else ""))
+        return {"ok": not errs, "freed_mb": round(max(0.0, before - left), 1), "error": errs[0] if errs else "",
+                "kept_takeover_mb": kept}
+
+    async def delete_plugin_data(self, with_takeover=False):
+        """Видалити ~/.local/share/autofps (кеш HLX тощо) — після підтвердження в інтерфейсі. Колишні файли HelixSR
+        гравця (hlx/helixsr-takeover) — лише з with_takeover=True (окреме підтвердження).
+        Повертає {"ok", "freed_mb", "error", "kept_takeover_mb"}."""
         try:
-            return await self._blocking(self._delete_plugin_data_sync)
+            return await self._blocking(self._delete_plugin_data_sync, bool(with_takeover))
         except Exception as e:  # noqa: BLE001
             decky.logger.exception("видалення кешу")
             return {"ok": False, "freed_mb": 0.0, "error": str(e)}
@@ -7565,6 +7689,11 @@ class Plugin:
         _save_json(SETTINGS_FILE, self.settings)
         self._after_setting(key, value)
         return True
+
+    async def uninstall_reenable(self):
+        """1.0: кнопка «Увімкнути знову» на банері «AutoFPS підготовлено до видалення» — зняти прапорець."""
+        await self._in_io(self._uninstall_undo)
+        return {"ok": not C.uninstall_prepared()}
 
     def _uninstall_undo(self):
         """1.0: після «Підготувати до видалення» гравець передумав — будь-яка дія в меню (налаштування, підбір,
@@ -8537,9 +8666,23 @@ class Plugin:
     # ---------------- «Перевірити оновлення» (AutoFPS, MAKO, FSR 4 Lite) — на вимогу
 
     # 1.0: стабільні релізи — теги vX.Y.Z (не pre-release, workflow release.yml); тестові збірки з main —
-    # pre-release vX.Y.Z-bN (build.yml). За замовчуванням оновлювач бачить лише стабільні.
-    AFPS_RELEASES = "https://api.github.com/repos/olliolliolli/deck-auto-fps/releases?per_page=40"
+    # pre-release vX.Y.Z-bN (build.yml). За замовчуванням оновлювач бачить лише стабільні: /releases/latest
+    # (найновіший не-pre-release; у списку з сотнею тестових збірок стабільний випадав би за сторінку).
+    AFPS_RELEASES = "https://api.github.com/repos/olliolliolli/deck-auto-fps/releases?per_page=100"
+    AFPS_LATEST = "https://api.github.com/repos/olliolliolli/deck-auto-fps/releases/latest"
     UPDATE_CHANNELS = ("stable", "test")
+
+    def _was_test_install(self):
+        """Чи стояла тестова збірка: поточний пакет зібраний CI з номером (-bN) або раніше працювали версії до 1.0
+        (їх роздавали лише тестовими збірками vX.Y.Z-bN)."""
+        try:
+            if self._plugin_meta()[1] is not None:
+                return True
+            import versions
+            order = (_load_json(versions.FILE, {}) or {}).get("order") or []
+            return any(self._ver_tuple(str(v)) < (1, 0, 0) for v in order if self._ver_tuple(str(v)))
+        except Exception:  # noqa: BLE001
+            return False
 
     @staticmethod
     def _plugin_meta():
@@ -8561,6 +8704,15 @@ class Plugin:
         (стабільний реліз або зібрано вручну) — як стабільна."""
         return (cls._ver_tuple(ver), 1, 0) if build is None else (cls._ver_tuple(ver), 0, int(build))
 
+    @classmethod
+    def _rel_newer(cls, ver, build, cur, cur_b):
+        """Реліз (ver, build) — оновлення для встановленого (cur, cur_b)? Стабільний X.Y.Z НЕ новіший за встановлену
+        тестову X.Y.Z-bN: тестові збірки версії X.Y.Z — це шлях до тегу vX.Y.Z (після тегу CI вимагає підняти
+        версію), тож після оновлення через v1.0.0-bN той самий код удруге як v1.0.0 не пропонуємо."""
+        if build is None and cur_b is not None and cls._ver_tuple(ver) == cls._ver_tuple(cur):
+            return False
+        return cls._rel_key(ver, build) > cls._rel_key(cur, cur_b)
+
     def _autofps_latest(self, channel=None):
         """Найновіший реліз AutoFPS з AutoFPS.zip і sha256 для каналу: stable — лише стабільні
         (vX.Y.Z, не pre-release); test — ще й тестові збірки з main (vX.Y.Z-bN)."""
@@ -8570,7 +8722,17 @@ class Plugin:
                "url": "", "sha256": "", "update": False, "error": "", "channel": channel,
                "prerelease": False}
         try:
-            rels = json.loads(F.http_get(self.AFPS_RELEASES, timeout=20))
+            try:
+                rels = json.loads(F.http_get(self.AFPS_RELEASES if channel == "test" else self.AFPS_LATEST,
+                                             timeout=20))
+            except RuntimeError as e:
+                if channel == "test" or "404" not in str(e):
+                    raise
+                rels = []                         # /releases/latest: 404 — стабільних релізів ще немає
+            if isinstance(rels, dict) and rels.get("tag_name") is not None:
+                rels = [rels]                     # /releases/latest — один реліз
+            elif isinstance(rels, dict) and str(rels.get("message", "")).lower() == "not found":
+                rels = []                         # стабільних релізів ще немає
             if not isinstance(rels, list):
                 raise ValueError("GitHub повернув не список релізів")
             best = None
@@ -8599,7 +8761,7 @@ class Plugin:
                 d = str(asset.get("digest") or "")
                 out.update(latest=ver, latest_build=build, url=asset["browser_download_url"], prerelease=pre,
                            sha256=d.split(":", 1)[1] if d.startswith("sha256:") else "")
-                out["update"] = self._rel_key(ver, build) > self._rel_key(cur, cur_b)
+                out["update"] = self._rel_newer(ver, build, cur, cur_b)
         except Exception as e:  # noqa: BLE001
             out["error"] = str(e)[:200]
         return out

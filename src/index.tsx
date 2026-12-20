@@ -33,6 +33,7 @@ import { Ue5Section } from "./ui/Ue5Section";
 import { LessonsNote } from "./ui/LessonsNote";
 import { CleanupSection } from "./ui/CleanupSection";
 import { DOCK_PREV, UninstallSection } from "./ui/UninstallSection";
+import { PreparedBanner } from "./ui/PreparedBanner";
 import { ActionButton, AToggle, BigButton, Check, FButton, FooterNote, Label, MoreBlock, Note, Pills, Select } from "./ui/widgets";
 import { appliedQuietRes, planQuietRes, QUIET_PREV, settleQuietRes, type QuietOp } from "./quietRes";
 import { errText, must, safe, toastErr, useAct } from "./ui/act";
@@ -2781,6 +2782,7 @@ function Content() {
           <BackendBanner err={err} down={down} onRetry={again} />
         </PanelSection>
       )}
+      <PreparedBanner prepared={!!st.uninstall_prepared} />
       <PanelSection>
         <TabBar tab={tab} setTab={setTab} />
       </PanelSection>

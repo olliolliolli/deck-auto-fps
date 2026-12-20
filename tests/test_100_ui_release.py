@@ -11,12 +11,13 @@ import types
 import unittest
 from unittest import mock
 
+import _home  # noqa: E402  1.0: тимчасова домашня тека — до імпорту модулів плагіна
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "defaults", "bin"))
 d = types.ModuleType("decky")
 d.logger = logging.getLogger("t")
-d.DECKY_USER_HOME = os.path.expanduser("~")
+d.DECKY_USER_HOME = _home.isolate()
 d.DECKY_PLUGIN_DIR = ROOT
 
 
@@ -83,10 +84,11 @@ class Latest(unittest.TestCase):
         self.assertFalse(r["update"])
 
     def test_test_build_to_stable_same_version(self):
-        # стояла тестова 1.0.0-b210, канал стабільний → пропонуємо стабільну 1.0.0
+        # стояла тестова 1.0.0-b210, канал стабільний: стабільна 1.0.0 — той самий код (тестові збірки 1.0.0 —
+        # шлях до тегу), повторно не пропонуємо (рев'ю 1.0, п. 8а)
         r = self.run_latest("1.0.0", 210)
         self.assertEqual(r["latest"], "1.0.0")
-        self.assertTrue(r["update"])
+        self.assertFalse(r["update"])
 
     def test_newer_test_build_not_downgraded(self):
         # стоїть тестова 1.0.1-b215, канал стабільний: 1.0.0 старіша — не пропонуємо

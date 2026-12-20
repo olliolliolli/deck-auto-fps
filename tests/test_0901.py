@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 
+import _home  # noqa: E402  1.0: тимчасова домашня тека — до імпорту модулів плагіна
+_home.isolate()
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "defaults", "bin"))
 import generic_settings as G  # noqa: E402
 
