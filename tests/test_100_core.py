@@ -673,7 +673,7 @@ class Resumed(Base):
 class Misc(Base):
     def test_gtt_rescan_after_empty(self):
         n = []
-        with mock.patch.object(main.Plugin, "_gtt_paths", []), mock.patch.object(main.Plugin, "_gtt_scan_t", 0.0), \
+        with mock.patch.object(main.Plugin, "_gtt_paths", []), mock.patch.object(main.Plugin, "_gtt_scan_t", time.monotonic() - 1000.0), \
                 mock.patch("glob.glob", lambda pat: n.append(pat) or []):
             main.Plugin._gtt()
             main.Plugin._gtt()                                   # одразу вдруге — без нового пошуку
