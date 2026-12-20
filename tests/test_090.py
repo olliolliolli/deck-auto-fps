@@ -45,14 +45,25 @@ class Metrics(unittest.TestCase):
         self.assertEqual(st["secs"], 60.0)
 
     def test_dips_lower_1pct_low_but_not_mean(self):
-        # скарга Stellar Blade: середнє ~29, але кожен 10-й кадр 40 мс — 1% low падає до 25
+        # скарга Stellar Blade: середнє ~29, але кожен 10-й кадр 40 мс — 1% low з одиночних кадрів падає до 25
         fr = [40.0 if i % 10 == 0 else 33.0 for i in range(480)]
         st = C.smooth_stats(fr, 30)
         self.assertGreater(st["avg"], 29)
-        self.assertLess(st["low1"], 25.5)
+        self.assertLess(st["low1_raw"], 25.5)
         self.assertEqual(st["events"], 0)                  # 40 мс — ще не ривок (поріг 66 мс)
+        # 30 + MAKO без VRR (суворий поріг 0.90): кожен довгий кадр генерація розтягує — вирок з одиночних кадрів
         self.assertEqual(C.smooth_verdict(st, 30, strict=True), "bad")
+        # 0.96.1: без генерації при базі 30 одиночні кадри 40 мс серед 33 — тремтіння, посекундно 1% low ≈ 28,8
+        self.assertAlmostEqual(st["low1"], 28.8, delta=0.2)
+        self.assertNotEqual(C.smooth_verdict(st, 30), "bad")
+
+    def test_sustained_dips_bad(self):
+        # 0.96.1: справжні просідання — цілі секунди по 40 мс кожні 2,5 с — і посекундний 1% low їх бачить
+        fr = [40.0 if (i // 4) % 10 == 0 else 33.0 for i in range(480)]
+        st = C.smooth_stats(fr, 30)
+        self.assertLess(st["low1"], 25.5)
         self.assertEqual(C.smooth_verdict(st, 30), "bad")
+        self.assertEqual(C.smooth_verdict(st, 30, strict=True), "bad")
 
     def test_short_hitch_scaled_by_sampling(self):
         fr = steady(240)
@@ -93,7 +104,9 @@ class Metrics(unittest.TestCase):
         # меню 200 FPS: кадр 10 мс при медіані 5 мс — не ривок (ціль 60: 16,7 + 8 мс)
         fr = [5.0] * 100 + [20.0] + [5.0] * 100
         self.assertEqual(C.smooth_stats(fr, 60)["events"], 0)
-        self.assertEqual(C.smooth_stats(fr, 0)["events"], 1)    # без цілі — від медіани (2× і +8 мс)
+        # 0.96.1: і без цілі 20 мс — не ривок: видима затримка — від 50 мс (HITCH_MIN_MS)
+        self.assertEqual(C.smooth_stats(fr, 0)["events"], 0)
+        self.assertEqual(C.smooth_stats([5.0] * 100 + [60.0] + [5.0] * 100, 0)["events"], 1)
 
     def test_empty_and_garbage(self):
         st = C.smooth_stats([0, -1, 73452300.0], 30)
@@ -268,7 +281,8 @@ class TdpGate(unittest.TestCase):
     def test_mid_settles_after_two_windows_without_saving(self):
         now = time.time()
         p = self.plugin(now)
-        feed(p, now, [25.0 if i % 25 else 28.6 for i in range(240)])   # 1% low ~35: на межі (34…36)
+        # 0.96.1: MAKO при базі 40 — поріг 75 % (30), «добре» від 32; секунда по 32,3 мс (31 FPS) — на межі
+        feed(p, now, [32.3 if (i // 4) % 6 == 0 else 25.0 for i in range(240)])
         self.assertEqual(p._smooth_power(), "mid")
         self.tick(p, now, 40.0)
         self.assertEqual((p.log, p.tdp_state), ([], "descending"))     # одне вікно — ще не вирок
@@ -288,7 +302,7 @@ class TdpGate(unittest.TestCase):
         now = time.time()
         p = self.plugin(now)
         p.tdp_state = "settled"
-        feed(p, now, [25.0 if i % 8 else 32.0 for i in range(240)])    # 1% low ~31 < 34
+        feed(p, now, [36.0 if (i // 4) % 8 == 0 else 25.0 for i in range(240)])    # секунди по 28 FPS < 30
         self.assertEqual(p._smooth_power(), "bad")
         self.tick(p, now, 40.0)                    # p10 тримає, але кадри нерівні
         self.assertEqual(p.log, [])
@@ -319,7 +333,7 @@ class MonitorSmooth(unittest.TestCase):
     def test_three_bad_windows_step_down_once(self):
         now = time.time()
         p = self.plugin(now)
-        rough = [16.7 if i % 6 else 22.0 for i in range(400)]            # 1% low ~45 < 0,85·60
+        rough = [22.0 if (i // 4) % 6 == 0 else 16.7 for i in range(400)]   # секунди по 45 FPS < 0,85·60
         for k in range(3):
             t = now + k * 30
             p.sm_clean = []
@@ -335,7 +349,7 @@ class MonitorSmooth(unittest.TestCase):
         now = time.time()
         p = self.plugin(now)
         p._tdp_rescue = lambda: p.rescues.append(1) or True
-        feed(p, now, [16.7 if i % 6 else 22.0 for i in range(400)], span=100)
+        feed(p, now, [22.0 if (i // 4) % 6 == 0 else 16.7 for i in range(400)], span=100)
         p.sm_bad = 2
         self.assertTrue(p._smooth_monitor(now, 59.0))
         self.assertEqual((p.rescues, p.downs), ([1], []))
@@ -344,7 +358,7 @@ class MonitorSmooth(unittest.TestCase):
         now = time.time()
         p = self.plugin(now)
         p.sm_bad = 2
-        feed(p, now, [16.7 if i % 25 else 19.0 for i in range(240)])     # 1% low ~53: на межі (51…54)
+        feed(p, now, [18.9 if (i // 4) % 6 == 0 else 16.7 for i in range(240)])   # секунди по 53 FPS: на межі
         self.assertFalse(p._smooth_monitor(now, 59.0))
         self.assertEqual(p.sm_bad, 2)                                    # гістерезис: не скинули
 

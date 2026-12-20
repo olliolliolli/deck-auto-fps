@@ -12,9 +12,9 @@ const lessonsAllow = callable<[appid: string, v: string], { ok: boolean; error?:
 
 const STATE: Record<string, string> = {
   confirmed: "причину підтверджено",
-  suspect: "під підозрою",
-  bisect: "перевіряю по одному за запуск",
-  class: "падало в інших іграх цього рушія",
+  suspect: "під підозрою — згодом перевірю ще раз",
+  bisect: "причина серед кількох змін — повертаю по одній за запуск",
+  class: "з цим падали інші ігри на цьому рушії",
 };
 
 /** Список уроків вибраної гри; кожен пункт — з кнопкою «Увімкнути для цієї гри» (ризик бере гравець). */
@@ -34,7 +34,7 @@ export function LessonsNote({ st }: { st: Status }) {
         <PanelSectionRow key={x.var}>
           <ActionButton
             disabled={!!busy}
-            description={`${x.label}: ${x.why}${STATE[x.state] ? ` (${STATE[x.state]})` : ""}. З наступного запуску гри; якщо впаде знову — AutoFPS знову вимкне`}
+            description={`${x.label}: ${x.why}${STATE[x.state] ? ` (${STATE[x.state]})` : ""}. Увімкнеш — діє з наступного запуску; якщо гра знову впаде, AutoFPS знову вимкне`}
             onClick={async () => {
               setBusy(x.var);
               const r = await lessonsAllow(appid, x.var).catch((e) => ({ ok: false, error: String(e) }));

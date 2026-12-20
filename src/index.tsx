@@ -152,7 +152,7 @@ function NexusSection() {
         <PanelSectionRow>
           <ActionButton
             disabled={!!busy}
-            description="AutoFPS завантажить AppImage з GitHub (перевірить контрольні суми), без root. Неофіційний клієнт — на власний ризик для акаунта Microsoft"
+            description="Завантажить Nexus з GitHub (~130 МБ) і перевірить контрольну суму. Неофіційний клієнт: акаунт Microsoft — на твій ризик"
             onClick={async () => {
               setBusy("Завантажую Nexus (~130 МБ)…");
               const r = await nexusInstall();
@@ -184,11 +184,11 @@ function NexusSection() {
                   load();
                 }}
               />
-              <Note>Nexus підставить це місце на сторінці гри («Install location») — там його ще можна змінити для окремої гри. Уже встановлені ігри не переносяться</Note>
+              <Note>Nexus пропонуватиме це місце при встановленні («Install location»), для окремої гри його можна змінити. Уже встановлені ігри не переносяться</Note>
             </>
           )}
           <PanelSectionRow>
-            <ActionButton onClick={() => addToSteam()} description="Ярлик «Xbox (Nexus)» у бібліотеці Steam — з нього входиш у акаунт і ставиш ігри">
+            <ActionButton onClick={() => addToSteam()} description="Ярлик «Xbox (Nexus)» у бібліотеці Steam: з нього входиш в акаунт і ставиш ігри">
               Додати Nexus у Steam
             </ActionButton>
           </PanelSectionRow>
@@ -201,7 +201,7 @@ function NexusSection() {
             <ActionButton
               danger
               disabled={!!busy || nx.running || !nx.ours}
-              description={nx.ours ? "Прибирає лише програму — ігри, сейви й акаунт лишаються, але ярлики ігор не запускатимуться, доки не встановиш Nexus знову" : "Nexus ставив не AutoFPS — прибери його так само, як ставив"}
+              description={nx.ours ? "Прибирає лише програму: ігри, сейви й акаунт лишаються, але ярлики ігор не запускатимуться, доки не встановиш Nexus знову" : "Nexus ставив не AutoFPS: прибери його так само, як ставив"}
               onClick={async () => {
                 const r = await nexusRemove();
                 toaster.toast({ title: "AutoFPS", body: r.ok ? "Nexus прибрано" : `Не вдалося: ${r.error}` });
@@ -275,7 +275,7 @@ const setGameResolution = callable<[appid: number, res: string], boolean>("set_g
 const setGameQuiet = callable<[appid: string, on: boolean], boolean>("set_game_quiet");
 const quietResState = callable<[], { want: Record<string, string>; tv: boolean; res: string }>("quiet_res_state");
 const quietResApplied = callable<[apps: string[]], boolean>("quiet_res_applied");
-const restoreOriginal = callable<[], boolean>("restore_original");
+const restoreOriginal = callable<[appid?: string], boolean>("restore_original");
 const collectDiagnostics = callable<[], { ok: boolean; path?: string; error?: string }>("collect_diagnostics");
 const displayState = callable<[], DisplayState>("display_state");
 const displayRestored = callable<[], boolean>("display_restored");
@@ -438,7 +438,7 @@ function EnergySection({ st }: { st: Status }) {
   if (!e || e.soc == null) {
     return (
       <PanelSection title="Енергія">
-        <Note>Розклад споживання з'явиться після гри від батареї (≥5 хв): APU, графіка, процесор, екран і решта, частка MAKO</Note>
+        <Note>Після гри від батареї (від 5 хв) тут з'явиться, на що йде енергія: графіка, процесор, екран, частка MAKO</Note>
       </PanelSection>
     );
   }
@@ -446,7 +446,7 @@ function EnergySection({ st }: { st: Status }) {
   const parts = [
     { k: "Графіка", v: e.gfx != null && e.cpu != null && e.misc != null ? Math.max(0, (e.soc ?? 0) - (e.cpu ?? 0) - (e.misc ?? 0)) : null, c: "#1a9fff" },
     { k: "Процесор", v: e.cpu, c: "#ffb547" },
-    { k: "SoC", v: e.misc, c: "#b48cff" },
+    { k: "Решта APU", v: e.misc, c: "#b48cff" },
     { k: "Екран і решта", v: e.rest, c: "#4cd964" },
   ].filter((p) => p.v != null && (p.v as number) > 0.05) as { k: string; v: number; c: string }[];
   const sum = parts.reduce((a, p) => a + p.v, 0) || 1;
@@ -470,7 +470,7 @@ function EnergySection({ st }: { st: Status }) {
         ))}
         {e.mako != null && <div style={C.dim}>MAKO: ≈{Math.round(e.mako * 100)} % роботи GPU</div>}
         {e.br != null && <div style={C.dim}>Яскравість {Math.round(e.br)} %</div>}
-        {live?.throttle === "power" && <div style={{ ...C.dim, color: C.warn }}>APU упирається в ліміт потужності профілю</div>}
+        {live?.throttle === "power" && <div style={{ ...C.dim, color: C.warn }}>APU упирається в стелю живлення</div>}
         {live?.throttle === "hot" && <div style={{ ...C.dim, color: "#ff6b6b" }}>APU обмежує частоти через температуру</div>}
       </div>
       {(adv?.items ?? []).slice(1).map((it) => (
@@ -478,7 +478,7 @@ function EnergySection({ st }: { st: Status }) {
           • <b style={{ color: "#dfe6ef" }}>{it.title}</b> — {it.body}
         </div>
       ))}
-      <Note>Порада щодо економії — у вкладці «Гра» після гри. Сам ліміт FPS вати майже не знижує: частоту тримає профіль живлення</Note>
+      <Note>Порада, як заощадити, — у вкладці «Гра» після гри. Нижчий ліміт FPS сам мало економить: споживання здебільшого задає живлення</Note>
     </PanelSection>
   );
 }
@@ -550,7 +550,7 @@ function ScalingSection() {
           />
         </PanelSectionRow>
       )}
-      <Note>Коли гра рендерить нижче за екран (роздільність гри у «Графіка» або в її меню) — чим добудовувати картинку. Для ігор без FSR 4. Те саме, що в меню Steam → Продуктивність</Note>
+      <Note>Чим розтягувати картинку, коли гра рендерить нижче за роздільність екрана. Те саме, що Steam → Продуктивність. З FSR 4 Lite не потрібно</Note>
     </>
   );
 }
@@ -710,7 +710,7 @@ function FpsSlider({ label, value, maxHz, vrr, onCommit }: { label: string; valu
   return (
     <SliderField
       label={`${label}: ${text}`}
-      description={mode === "auto" ? "Найвищий рівень, який гра тримає стабільно" : undefined}
+      description={mode === "auto" ? "Найвищий FPS, який гра тримає рівно (AutoFPS підбирає сам)" : undefined}
       value={pos}
       min={0}
       max={last}
@@ -729,7 +729,7 @@ const TUNE_STATE: Record<string, string> = {
   done: "підібрано",
   cpu: "не впливає на FPS",
   off: "вимкнено",
-  wait: "очікує",
+  wait: "почнеться з наступного запуску",
   user: "твої налаштування",
 };
 
@@ -897,7 +897,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
     : running
       ? st.message
       : enabled
-        ? "Профіль збережено для цієї гри"
+        ? "Готово: AutoFPS спрацює, щойно запустиш гру"
         : "";
 
   return (
@@ -908,7 +908,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       <ProfileCard st={st} />
 
       <Label>Ліміт FPS {ac ? "· від зарядки" : "· від батареї"}</Label>
-      {s.stable_mode && mode === "vrr" && <Note>Стабільно й економно: замість VRR — рівний ліміт «Авто» й економне живлення</Note>}
+      {s.stable_mode && mode === "vrr" && <Note>Увімкнено «Стабільно й економно»: замість VRR діє рівний ліміт «Авто» і найнижче живлення, що його тримає</Note>}
       <Pills
         options={[...fpsPills, { id: "custom", label: fpsPills.some((p) => p.id === mode) ? "…" : mode }]}
         value={fpsPills.some((p) => p.id === mode) ? mode : "custom"}
@@ -974,7 +974,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
                   }
                 }}
               />
-              <Note>Тріщить звук (напр. при стрільбі)? Більший буфер прибирає тріск ціною невеликої затримки{audio.known ? ". Для цієї гри — увімкнено за замовчуванням" : ""}</Note>
+              <Note>Тріщить звук (напр. під час стрільби)? Більший буфер прибирає тріск, але звук трохи запізнюється. З наступного запуску гри{audio.known ? ". Для цієї гри буфер увімкнено заздалегідь" : ""}</Note>
             </>
           )}
           {st.quiet && st.quiet.mode !== "off" && st.quiet.appid === String(appid) && (
@@ -982,8 +982,8 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
               label="Тихий режим у цій грі"
               description={
                 st.quiet.game_off
-                  ? "Вимкнено для цієї гри: живлення й графіка як без тихого режиму, рідна роздільність"
-                  : `Діє загальний тихий режим${st.quiet.res_note ? ` · ${st.quiet.res_note}` : st.quiet.res ? ` · гра йде в ${st.quiet.res}` : ""}${st.quiet.ceil ? ` · стеля: ${st.quiet.ceil}` : ""}`
+                  ? "Для цієї гри тихий режим вимкнено: живлення й графіка — як без нього, роздільність — рідна (з наступного запуску)"
+                  : `Діє тихий режим із вкладки «Режим»${st.quiet.res_note ? ` · ${st.quiet.res_note}` : st.quiet.res ? ` · гра йде в ${st.quiet.res}` : ""}${st.quiet.ceil ? ` · стеля: ${st.quiet.ceil}` : ""}`
               }
               checked={!st.quiet.game_off}
               onChange={async (v) => {
@@ -992,7 +992,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
               }}
             />
           )}
-          <Note>Чиста картинка, UE5 твік і пропуск заставок — для всіх ігор у «Графіка» → «Графіка ігор»</Note>
+          <Note>Чиста картинка, UE5 твік і пропуск заставок — у вкладці «Графіка» (для всіх ігор)</Note>
           {enabled && (
             <FButton
               onClick={() => toggleAutofps(false)}
@@ -1094,8 +1094,8 @@ function FsrTab() {
         (g.error ? `\n⚠ ${g.error}` : "");
     } else if (g.helixsr && !g.anticheat) {
       canEnable = true;
-      title = "Тут FSR від HelixSR";
-      desc = "AutoFPS поверне оригінальні файли гри й поставить свій HLX FSR 4 Lite (з оновленнями й відкатом).";
+      title = "Тут уже є FSR 4 від HelixSR";
+      desc = "У грі вже стоїть FSR 4 від HelixSR, поставлений вручну. AutoFPS поверне оригінальні файли й поставить свій FSR 4 Lite — з оновленнями й вимкненням однією кнопкою.";
     } else if (g.anticheat || (!g.route && g.why)) {
       title = g.anticheat ? "Недоступно: античит" : "FSR 4 Lite недоступний";
       desc = g.why;
@@ -1107,8 +1107,8 @@ function FsrTab() {
           ? "У грі є власний FSR 3.1 — його бібліотеку буде замінено на HLX FSR 4 Lite (оригінал зберігається)." +
             (g.ref ? " Для Capcom (RE Engine) разом ставиться REFramework — без нього гра падає." : "")
           : g.vk
-            ? "Гра на Vulkan: FSR 4 Lite — через міст OptiScaler HelixSR Vulkan→DX12 (експеримент: коштує трохи FPS, порівняй з FSR 3.1 гри). Якщо гра не запуститься — вимкни FSR 4 тут"
-            : "У грі є DLSS/XeSS — буде OptiScaler зі збіркою HelixSR, HLX FSR 4 Lite замість DLSS.";
+            ? "Гра на Vulkan: FSR 4 Lite працює через міст OptiScaler (експеримент, коштує трохи FPS — порівняй з FSR 3.1 гри). Якщо гра не запуститься, вимкни FSR 4 тут"
+            : "У грі є DLSS або XeSS: AutoFPS поставить OptiScaler, і замість DLSS працюватиме FSR 4 Lite. Оригінальні файли зберігаються.";
     }
   }
 
@@ -1158,7 +1158,7 @@ function FsrTab() {
           <PanelSectionRow>
             <AToggle
               label={(g.ratio ?? 0) > 0 && g.ratio !== 2 ? `Рендер ${Math.round(100 / (g.ratio ?? 1))} % (підбирає AutoFPS)` : "Більше FPS: рендер 50 %"}
-              description="Гра рендерить удвічі менше пікселів, FSR 4 Lite добудовує до повної роздільності. Для ігор, де графіка вже на мінімумі. Діє з наступного запуску"
+              description="Гра рендерить у половині роздільності по кожній стороні (у 4 рази менше пікселів), FSR 4 Lite добудовує до повної. Коли графіка вже на мінімумі, а FPS не вистачає. З наступного запуску гри"
               checked={(g.ratio ?? 0) > 0}
               disabled={!!busy}
               onChange={async (v: boolean) => {
@@ -1174,9 +1174,9 @@ function FsrTab() {
             <AToggle
               label="Менша затримка (обмежувач OptiScaler)"
               description={
-                "Експеримент: ліміт кадрів тримає OptiScaler на початку кадру (як NVIDIA Reflex), а не MangoHud у кінці — керування відгукується швидше. " +
-                (g.ll_base ? `Ліміт цього запуску: ${g.ll_base} FPS гри. ` : "Потрібен фіксований ліміт FPS (не «Авто» / VRR). ") +
-                "Діє з наступного запуску; якщо гра без Reflex — без виграшу, вимкни"
+                "Експеримент: кадри обмежує OptiScaler на початку кадру (як NVIDIA Reflex), тож керування відгукується швидше. " +
+                (g.ll_base ? `Ліміт цього запуску: ${g.ll_base} FPS гри. ` : "Потрібен фіксований ліміт FPS (не «Авто» і не VRR). ") +
+                "З наступного запуску гри. Якщо в грі немає Reflex, виграшу не буде — вимкни"
               }
               checked={!!g.ll}
               disabled={!!busy}
@@ -1193,7 +1193,7 @@ function FsrTab() {
         <div style={C.card}>
           <div style={{ fontSize: "13px" }}>{ver}</div>
           <div style={C.dim}>
-            {st?.update && st.latest ? `Доступна ${st.latest}${st.verified ? "" : " (ще не перевірена AutoFPS)"}` : st?.latest ? "Актуальна версія" : st?.check_error ? `Перевірка: ${st.check_error}` : "FSR 4.1.2 Lite (INT8) від HelixSR для RDNA2/3"}
+            {st?.update && st.latest ? `Доступна ${st.latest}${st.verified ? "" : " (ще не перевірена AutoFPS)"}` : st?.latest ? "Актуальна версія" : st?.check_error ? `Перевірка: ${st.check_error}` : "FSR 4.1.2 Lite від HelixSR — для графіки AMD без апаратного FSR 4 (як у Legion Go S)"}
           </div>
         </div>
         {st?.update && (
@@ -1335,7 +1335,7 @@ function MakoSettings({
         <PanelSectionRow>
           <AToggle
             label="Окремо: консоль і док"
-            description="Свої налаштування від батареї й від зарядки — MAKO перемикає сам"
+            description="Різні налаштування від батареї й від зарядки — MAKO перемикає їх сам"
             checked={!!resp.separate_power_modes}
             onChange={async (v: boolean) => {
               try {
@@ -1362,7 +1362,7 @@ function MakoSettings({
 
       {group === "fg" && (
         <>
-          {T("frame_generation_provisioned", "Генерація кадрів" + R, "Завантажувати генерацію при запуску гри. Вимкни, якщо потрібні лише масштабування чи шейдери")}
+          {T("frame_generation_provisioned", "Генерація кадрів" + R, "Генерація кадрів MAKO вмикається при запуску гри. Вимкни, якщо потрібні лише масштабування чи шейдери")}
           {prov && (
             <>
               {P("Модель", [
@@ -1374,10 +1374,10 @@ function MakoSettings({
               {mako &&
                 P("Режим MAKO FG", FG_MODES.filter((m) => !ultra || !["quality", "balanced"].includes(m.data)).map((m) => ({ id: m.data, label: m.short })),
                   String(cfg.mako_fg_mode ?? ""), (v) => set({ mako_fg_mode: v }))}
-              {T("adaptive", "Адаптивна генерація", "Генерує стільки кадрів, скільки треба до цільового FPS")}
+              {T("adaptive", "Адаптивна генерація", "Генерує стільки кадрів, скільки треба до цілі. Тоді AutoFPS обмежує кадри гри іншим способом — з наступного запуску")}
               {cfg.adaptive ? (
                 <>
-                  {T("adaptive_auto_base_fps_cap", "Дробовий адаптивний", "Ліміт справжніх кадрів — частка від цілі (вимкнено — «стабільна база»: старт з половини цілі)", {
+                  {T("adaptive_auto_base_fps_cap", "Дробовий адаптивний", "Увімкнено: справжні кадри — гнучка частка цілі. Вимкнено: «стабільна база», старт з половини цілі", {
                     invert: true,
                     patch: (v) => (v ? { adaptive: true, adaptive_auto_base_fps_cap: false, dynamic_cadence_recovery: false } : { adaptive_auto_base_fps_cap: true, dynamic_cadence_recovery: false }),
                   })}
@@ -1398,7 +1398,7 @@ function MakoSettings({
               {P("VRR у грі", [
                 { id: "follow-steam", label: "Як у Steam" }, { id: "on", label: "Увімк." }, { id: "off", label: "Вимк." },
               ], String(cfg.gamescope_vrr_mode ?? "follow-steam"), (v) => set({ gamescope_vrr_mode: v }), false)}
-              <Note>AutoFPS сам тримає ліміт справжніх кадрів гри — «Ліміт справжніх кадрів» у вкладці «Інше» лиши вимкненим</Note>
+              <Note>Ліміт справжніх кадрів AutoFPS ставить сам: під час гри — у «Інше» → «Ліміт справжніх кадрів», після гри повертає як було. Вручну його не змінюй</Note>
             </>
           )}
         </>
@@ -1413,7 +1413,7 @@ function MakoSettings({
                 { id: "native", label: "Без" }, { id: "mako", label: "MAKO" }, { id: "ls1", label: "LS1" }, { id: "ls1-performance", label: "LS1 швидко" },
               ], ultra ? "mako" : String(cfg.scaling_method ?? "mako"), (v) => (ultra ? undefined : set({ scaling_method: v })))}
               {ultra && <Note>Ультра-швидкодія: метод — MAKO</Note>}
-              {T("scaling_supersampling", "Суперсемплінг", "Дозволити вище за ліміт виводу gamescope (якість)")}
+              {T("scaling_supersampling", "Суперсемплінг", "Дозволити роздільність вище за вихідну: якісніше, але важче")}
               {S("scaling_factor", "Коефіцієнт", 1, 2, 0.1, { round: 1, fmt: (v) => `×${v.toFixed(1)}` })}
               {(ultra ? "mako" : cfg.scaling_method) !== "native" && S("scaling_sharpness", "Різкість", 0, 1, 0.01, { round: 2, fmt: (v) => v.toFixed(2) })}
             </>
@@ -1423,16 +1423,16 @@ function MakoSettings({
 
       {group === "perf" && (
         <>
-          {T("anti_lag", "Anti-Lag (експеримент)" + R, "Менша затримка вводу в DXVK / VKD3D")}
+          {T("anti_lag", "Anti-Lag (експеримент)" + R, "Менша затримка керування в іграх на DirectX")}
           {T("disable_steam_overlay", "Вимкнути оверлей Steam" + R)}
-          {T("ultra_performance", "Ультра-швидкодія" + R, "Найменше навантаження: легша модель і нижча роздільність руху", {
+          {T("ultra_performance", "Ультра-швидкодія" + R, "Найменше навантаження: легша модель і грубіший розрахунок руху", {
             patch: (v) => ({ ultra_performance: v, flow_scale: v ? (mako ? 0.6 : 0.7) : 0.8, performance_mode: v }),
           })}
           {S("flow_scale", "Роздільність руху (flow scale)", 0.25, 1, 0.05, { round: 2, fmt: (v) => v.toFixed(2), disabled: ultra, description: "Менше — швидше, але більше артефактів" })}
           {P("Запас GPU", [
             { id: "0", label: "Вимк." }, { id: "5", label: "5 %" }, { id: "10", label: "10 %" }, { id: "15", label: "15 %" }, { id: "20", label: "20 %" },
           ], String(cfg.gpu_headroom_percent ?? 0), (v) => set(v === "0" ? { gpu_headroom_percent: 0 } : { gpu_headroom_percent: Number(v), dynamic_cadence_recovery: false }))}
-          {T("allow_fp16", "FP16" + R, "Швидша точність обчислень (для всіх профілів). Вимкни, якщо є артефакти")}
+          {T("allow_fp16", "FP16" + R, "Швидші обчислення з нижчою точністю (для всіх профілів). Вимкни, якщо з'являться артефакти")}
         </>
       )}
 
@@ -1474,16 +1474,16 @@ function MakoSettings({
           {cfg.disable_hdr_exposure === false &&
             P("Якість HDR", [{ id: "quality", label: "Якість" }, { id: "balanced", label: "Баланс" }, { id: "performance", label: "Швидко" }],
               String(cfg.hdr_quality ?? "performance"), (v) => set({ hdr_quality: v }), false)}
-          {T("dynamic_cadence_recovery", "Відновлення ритму", "Для ігор, що самі перемикають свій FPS. Вимикає дробовий режим, ліміт справжніх кадрів і запас GPU", {
+          {T("dynamic_cadence_recovery", "Відновлення ритму", "Для ігор, що самі перемикають свій FPS. Вимикає дробовий режим, ліміт справжніх кадрів і запас GPU — AutoFPS тоді обмежує кадри іншим способом", {
             patch: (v) => (v ? { dynamic_cadence_recovery: true, adaptive_auto_base_fps_cap: false, adaptive_fractional_real_frame_priority: "auto", base_fps_cap: 0, gpu_headroom_percent: 0 } : { dynamic_cadence_recovery: false }),
           })}
           {cfg.dynamic_cadence_recovery &&
             P("Інтервал перевірки", ["0.25", "0.5", "1", "2", "3"].map((x) => ({ id: x, label: `${x} с` })),
               String(Number(cfg.dynamic_cadence_probe_interval_seconds ?? 2)), (v) => set({ dynamic_cadence_probe_interval_seconds: Number(v) }))}
           {T("gamescope_wsi_compatibility", "Шар Gamescope WSI" + R)}
-          {T("swapchain_image_count_compatibility", "Мінімум буферів гри" + R, "Зберегти кількість swapchain-зображень, яку просить гра")}
-          {T("mailbox_presentation_compatibility", "Показ через MAILBOX" + R, "Замість FIFO — для ігор з ривками показу")}
-          {T("disable_steamdeck_mode", "Вимкнути режим Steam Deck" + R, "AutoFPS має такий самий перемикач у «Режим» — досить одного")}
+          {T("swapchain_image_count_compatibility", "Мінімум буферів гри" + R, "Лишити грі стільки буферів кадрів, скільки вона просить")}
+          {T("mailbox_presentation_compatibility", "Показ через MAILBOX" + R, "Інший спосіб показу кадрів — для ігор з ривками")}
+          {T("disable_steamdeck_mode", "Вимкнути режим Steam Deck" + R, "Те саме, що «Вимикати режим Steam Deck в іграх» у вкладці «Режим», — досить одного")}
           {T("enable_zink", "Zink для OpenGL-ігор" + R)}
           {cfg.enable_zink && T("zink_gamescope_composition", "Композиція Gamescope для Zink" + R)}
           {T("force_alsa_audio", "Звук через ALSA" + R, "Для ігор з проблемним звуком")}
@@ -1496,7 +1496,7 @@ function MakoSettings({
             <PanelSectionRow>
               <AToggle
                 label={"Шейдери vkBasalt" + R}
-                description="Ефекти поверх гри (різкість, кольори, згладжування). Вимикає MangoHud від MAKO"
+                description="Ефекти поверх гри: різкість, кольори, згладжування. Вимикає MangoHud від MAKO"
                 checked={layer === "vkbasalt"}
                 onChange={(v: boolean) => set({ external_vulkan_layer: v ? "vkbasalt" : "" })}
               />
@@ -1541,7 +1541,7 @@ function MakoSettings({
             fmt: (v) => (v ? `${v} FPS` : "вимк."),
             disabled: cfg.frame_generation_enabled === false || (cfg.adaptive && cfg.adaptive_auto_base_fps_cap !== false) || fractional,
             patch: (v) => ({ base_fps_cap: v, adaptive_fractional_real_frame_priority: "auto", dynamic_cadence_recovery: false }),
-            description: "З AutoFPS лиши вимкненим — ліміт тримає AutoFPS",
+            description: "Під час гри сюди пише свій ліміт AutoFPS і після гри повертає. Вручну не змінюй",
           })}
           {T("frame_generation_refresh_threshold", "Пауза генерації на низькій частоті", "Не генерувати, коли частота екрана нижча за поріг", {
             patch: (v) => ({ frame_generation_refresh_threshold: v ? 60 : 0 }),
@@ -1550,13 +1550,13 @@ function MakoSettings({
           <PanelSectionRow>
             <AToggle
               label={"MangoHud від MAKO" + R}
-              description="Видимий оверлей MangoHud через MAKO (AutoFPS і так вантажить невидимий для замірів). Вимикає шейдери vkBasalt"
+              description="Показати лічильник MangoHud (AutoFPS і так запускає прихований — для замірів). Вимикає шейдери vkBasalt"
               checked={layer === "mangohud"}
               onChange={(v: boolean) => set({ external_vulkan_layer: v ? "mangohud" : "" })}
             />
           </PanelSectionRow>
           {layer === "mangohud" && T("mangohud_count_real_frames", "MangoHud: лише справжні кадри" + R)}
-          {T("disable_mako", "Не завантажувати MAKO" + R, "Діагностика: наступний запуск гри без MAKO")}
+          {T("disable_mako", "Не завантажувати MAKO" + R, "Діагностика: ігри з цим профілем запускаються без MAKO, доки не вимкнеш")}
           <Label>Ручні перевизначення</Label>
           {TX("gpu", "GPU" + R, "Назва, vendor:device або PCI — порожньо: авто")}
           {TX("dll", "Lossless.dll" + R, "Шлях до Lossless.dll — порожньо: автопошук")}
@@ -1689,14 +1689,14 @@ function MakoTab() {
           </div>
           <div style={C.dim}>
             {notInstalled
-              ? "Генерація кадрів MAKO FG для SteamOS"
+              ? "Генерація кадрів MAKO для SteamOS: більше кадрів на екрані"
               : rendererOld
                 ? `Рендерер ${inst?.installed_engine_version ?? "?"} — потрібно ${inst?.expected_engine_version}`
                 : info?.update ? "Налаштування й профілі збережуться" : `Рендерер ${inst?.installed_engine_version ?? info?.renderer ?? "?"} · актуальна версія`}
           </div>
         </div>
         {(notInstalled || info?.update) && info?.url && !info.sha256 && (
-          <Note>GitHub не дав контрольну суму релізу — оновлення з AutoFPS вимкнено, онови через Decky</Note>
+          <Note>GitHub не дав контрольну суму релізу, тому AutoFPS його не ставить — онови MAKO через магазин Decky</Note>
         )}
         {(notInstalled || info?.update) && info?.url && !!info.sha256 && (
           <PanelSectionRow>
@@ -1733,7 +1733,7 @@ function MakoTab() {
           <PanelSectionRow>
             <AToggle
               label="MAKO + AutoFPS"
-              description={hasMako(opts) ? "Параметри: " + opts : "Додасть обидва лаунчери: mako-run → autofps-launch"}
+              description={hasMako(opts) ? "Параметри запуску: " + opts : "Додасть MAKO й AutoFPS у параметри запуску гри. З наступного запуску"}
               checked={hasMako(opts)}
               disabled={!!notInstalled}
               onChange={toggleGame}
@@ -1787,7 +1787,7 @@ function GameResolution({ nativeH }: { nativeH: number }) {
           }
         }}
       />
-      <Note>{RES_16_10.find((r) => idOf(r) === sel)?.label}</Note>
+      <Note>{RES_16_10.find((r) => idOf(r) === sel)?.label} — гра запуститься так з наступного запуску. Нижче — більше FPS і менше нагріву, але м'якша картинка</Note>
     </>
   );
 }
@@ -1870,9 +1870,9 @@ function SoundSection() {
             }}
           />
           <Note>
-            Лише вбудовані динаміки: підсилення з м'яким обмежувачем (без хрипу на вибухах) і зрізом басу, якого динаміки не відтворюють.
-            Звук чутно й на низьких кроках повзунка. Навушники, HDMI, Bluetooth — без змін. Почни з +6; +12 — найгучніше, але
-            динаміки працюють на межі (можливе спотворення й нагрів на повній гучності)
+            Лише вбудовані динаміки: гучніше, з м'яким обмежувачем (без хрипу на вибухах), чутно й на малій гучності.
+            Навушники, HDMI і Bluetooth — без змін. Почни з +6; +12 — найгучніше, але на повній гучності можливі
+            спотворення й нагрів динаміків
           </Note>
         </>
       )}
@@ -1880,7 +1880,7 @@ function SoundSection() {
         <PanelSectionRow>
           <AToggle
             label="Динаміки без клацань"
-            description="Лише динаміки/навушники консолі: не «засинають» у тиші — без клацання на початку звуку. Трохи більше споживання"
+            description="Динаміки й навушники консолі не «засинають» у тиші — звук починається без клацання. Трохи більше споживання. Перемикай, коли гра закрита"
             checked={awake}
             disabled={busy}
             onChange={async (v: boolean) => {
@@ -1896,7 +1896,7 @@ function SoundSection() {
       <PanelSectionRow>
         <ActionButton
           disabled={busy}
-          description="Якщо звук хрипить чи зник (напр. після сну). У запущеній грі звук може зникнути до її перезапуску"
+          description="Якщо звук хрипить чи зник (напр. після сну). Лише коли гра закрита"
           onClick={async () => {
             setBusy(true);
             const r = await restartAudio();
@@ -1924,7 +1924,7 @@ function RevertAllButton() {
       <ActionButton
         danger
         disabled={busy}
-        description="Прибирає з усіх ігор FSR 4 Lite, твіки Engine.ini / boot.config, пропуск заставок і «лише читання»; графіка ігор повернеться до оригіналу при наступному запуску кожної гри. Налаштування AutoFPS лишаються"
+        description="Прибирає з усіх ігор те, що туди додав AutoFPS: FSR 4 Lite, твіки Unreal і Unity, пропуск заставок, 1440×900 тихого режиму. Графіка кожної гри стане оригінальною з її наступного запуску. Запущену гру пропускає. Налаштування AutoFPS лишаються"
         onClick={async () => {
           if (!armed) {
             setArmed(true);
@@ -2046,13 +2046,13 @@ function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         <Label>Керування</Label>
         <AToggle
           label="AutoFPS керує FPS"
-          description="Ліміт FPS і живлення для ігор з AutoFPS. Вимкнено — лише підбір графіки й заміри"
+          description="AutoFPS ставить ліміт FPS і керує живленням в іграх, де він увімкнений. Вимкнеш — лишиться лише підбір графіки"
           checked={s.enabled}
           onChange={(v) => update("enabled", v)}
         />
         <AToggle
           label="Підбір графіки"
-          description="Знижує налаштування гри, лише якщо FPS не дотягує до цілі (вище твоїх — ніколи). Для всіх ігор"
+          description="Не тримає гра ліміт FPS — AutoFPS знижує її графіку, є запас — повертає, але не вище твоїх налаштувань. Змінює з наступного запуску гри. Для ігор, налаштування яких він уміє читати (Unreal, Unity й інші)"
           checked={s.autotune}
           onChange={(v) => update("autotune", v)}
         />
@@ -2077,10 +2077,10 @@ function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         />
         <Note>
           {power === "stable"
-            ? "Замість VRR без ліміту — рівний ліміт, який гра тримає, і найтихіший профіль живлення (з турбо чи без), на якому він тримається — від батареї й від зарядки. Менше Вт і нагріву, рівні кадри. З MAKO на екрані ×2"
+            ? "Замість VRR — рівний ліміт «Авто» (найвищий FPS, який гра тримає) і найнижче живлення, на якому він тримається. І від батареї, і від зарядки. Менше нагріву, рівні кадри"
             : power === "battery"
-              ? "Від батареї — найтихіший профіль, на якому гра тримає ліміт FPS. На зарядці профіль не змінюю"
-              : "Профіль живлення не змінюю — його вибираєш ти або Steam (захист від перегріву лишається)"}
+              ? "Від батареї — найнижче живлення, на якому гра тримає ліміт FPS. Від зарядки живлення не змінюю. З лімітом VRR — лише з «Економія від батареї у VRR»"
+              : "Живлення вибираєш ти або Steam. AutoFPS лише знижує його при перегріві і не дає піднятися вище стелі тихого режиму"}
           {!st.power?.tdp_available ? ". Керування живленням на цьому пристрої недоступне" : ""}
         </Note>
         <Label>Тихий режим</Label>
@@ -2096,10 +2096,10 @@ function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         />
         <Note>
           {(s.quiet ?? "max_quiet") === "max_quiet"
-            ? "Найменша потужність, що тримає ціль рівно: спершу графіка нижче (у вимогливих іграх — 1440×900), живлення вище лише коли й мінімальна графіка не тягне. Без турбо (крім упору в процесор), APU до 75 °C. З MAKO — база 40 (80 на екрані)"
+            ? "Найменша потужність, за якої гра тримає ціль рівно. Спершу знижую графіку (вимогливим іграм — 1440×900), живлення піднімаю, лише коли й мінімальна графіка не тягне. Без турбо (хіба що гра впирається в процесор), APU до 75 °C. З MAKO ціль — 40 FPS гри (80 на екрані)"
             : s.quiet === "quiet"
-              ? "Не вище «Продуктивний» без турбо (турбо — лише при упорі в процесор), графіка під цю стелю, APU до 80 °C"
-              : "Живлення й графіку підбираю як раніше (до повної потужності)"}
+              ? "Живлення не вище профілю «Продуктивний» без турбо (турбо — лише якщо гра впирається в процесор), графіка — під цю стелю, APU до 80 °C"
+              : "Без тихого режиму: живлення — аж до повної потужності, графіку підбираю під неї"}
           {s.quiet !== "off" && !st.power?.tdp_available ? ". Керування живленням недоступне — діє лише графіка" : ""}
         </Note>
         <PanelSectionRow>
@@ -2108,7 +2108,7 @@ function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         <MoreBlock id="main">
           <AToggle
             label="Турбо CPU: авто (експеримент)"
-            description="У іграх, що впираються у відеокарту, порівнює сесії з турбо й без і лишає краще: без турбо відеокарті дістається більше з 23 Вт — холодніше, частота GPU рівніша"
+            description="В іграх, що впираються у відеокарту, по черзі грає сесії з турбо й без і лишає краще: вищий FPS або холодніше. Діє, лише коли тихий режим вимкнено і живленням не керує AutoFPS"
             checked={!!s.boost_ab}
             disabled={stable}
             why={stable ? "Не діє в режимі «Стабільно й економно»: турбо там вибирає підбір живлення" : undefined}
@@ -2116,7 +2116,7 @@ function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           />
           <AToggle
             label="Економія від батареї у VRR"
-            description="Від батареї з лімітом «VRR»: тихіший профіль, поки гра має запас FPS (у 1,3 раза вище цілі). Без цього у VRR живлення не знижується"
+            description="Від батареї з лімітом VRR знижує живлення, поки FPS тримається з запасом (у 1,3 раза вище цілі). Без цього у VRR живлення не знижується"
             checked={!!s.vrr_eco}
             disabled={stable}
             why={stable ? "Не діє в режимі «Стабільно й економно»: там замість VRR рівний ліміт" : undefined}
@@ -2124,13 +2124,13 @@ function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           />
           <AToggle
             label="Вимикати режим Steam Deck в іграх"
-            description="Ігри бачать звичайний ПК: усі налаштування графіки, кнопки Xbox, без урізаних пресетів для Deck. Діє з наступного запуску гри"
+            description="Ігри бачать звичайний ПК, а не Steam Deck: усі налаштування графіки, підказки кнопок Xbox, без урізаних пресетів. З наступного запуску гри"
             checked={s.no_deck_mode ?? true}
             onChange={(v) => update("no_deck_mode", v)}
           />
           <AToggle
             label="30 FPS, коли не граєш"
-            description="Пауза, меню Steam, ролик чи відійшов — 10 с без геймпада: 30 FPS (менше Вт і тепла). Перший рух — ліміт одразу назад. В іграх з MAKO не діє: ліміт MAKO посеред гри не чіпаємо"
+            description="10 с без натискань геймпада (пауза, ролик, відійшов) — ліміт 30 FPS: менше нагріву й споживання. Перший рух — ліміт одразу назад. Не діє в іграх з MAKO і в перші 2 хв гри"
             checked={s.idle_fps ?? true}
             onChange={(v) => update("idle_fps", v)}
           />
@@ -2140,7 +2140,7 @@ function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       <PanelSection title="Телевізор">
         <AToggle
           label="Авто для телевізора"
-          description="При підключенні: картинка 16:9 без смуг і звук на телевізор; при відключенні — назад"
+          description="Підключив телевізор — ігри йдуть у 16:9 без смуг, звук іде на телевізор. Відключив — усе назад. Запущену гру треба перезапустити"
           checked={(s.dock_auto ?? true) && (s.dock_audio ?? true)}
           onChange={async (v) => {
             await update("dock_auto", v);
@@ -2162,12 +2162,13 @@ function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
 /** Графіка: загальні налаштування графіки ігор і вибрана гра. */
 function GfxTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
   const s = st.settings;
+  const sel = useSelected();     // гра, вибрана вище (GamePicker) — на неї й діють кнопки
   return (
     <>
       <PanelSection title="Графіка ігор">
         <AToggle
           label="Чиста картинка"
-          description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпаються. З наступного запуску гри"
+          description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпає. Якщо гра з нею впаде, AutoFPS вимкне її для цієї гри. З наступного запуску гри"
           checked={!!s.clean_picture}
           onChange={(v) => update("clean_picture", v)}
         />
@@ -2175,7 +2176,7 @@ function GfxTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unk
         <LessonsNote st={st} />
         <AToggle
           label="Пропуск заставок"
-          description="Без логотипів видавця й рушія на старті. Відомі ігри (Lies of P, Jedi: Survivor, Ghost of Tsushima, God of War, Days Gone, Silent Hill 2, Starfield, Fallout 4, Skyrim…) — перевірений спосіб, інші на Unreal — загальний. Ігри з античитом не чіпаються. Вимкнути — повертає як було"
+          description="Без логотипів видавця й рушія на старті: для відомих ігор — перевірений спосіб, для інших на Unreal — загальний. Ігри з античитом не чіпає. Вимкнеш — файли повернуться як було. З наступного запуску гри"
           checked={!!s.skip_intros}
           onChange={(v) => update("skip_intros", v)}
         />
@@ -2185,19 +2186,21 @@ function GfxTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unk
         <GameResolution nativeH={st.device.res?.[1] ?? 0} />
         <PanelSectionRow>
           <ActionButton
+            description={`${sel !== null ? gameTitle(sel) : "Вибрана гра"}: графіка, яку змінював AutoFPS, і твіки Unreal / Unity — як до нього. З наступного запуску`}
             onClick={async () => {
-              const ok = await restoreOriginal();
+              const ok = await restoreOriginal(sel !== null ? String(sel) : undefined);
               toaster.toast({ title: "AutoFPS", body: ok ? "Оригінальні налаштування гри повернуться при наступному запуску" : "Цю гру ще не запускали з AutoFPS" });
             }}
           >
             Повернути оригінальну графіку гри
           </ActionButton>
         </PanelSectionRow>
-        {st.tune?.appid && (
+        {sel !== null && (
           <PanelSectionRow>
             <ActionButton
+              description={`${gameTitle(sel)}: підбір графіки почнеться з нуля — від того, що зараз стоїть у меню гри. З наступного запуску`}
               onClick={async () => {
-                const r = await retune(st.tune!.appid);
+                const r = await retune(String(sel));
                 toaster.toast({ title: "AutoFPS", body: r.message });
               }}
             >
@@ -2222,6 +2225,7 @@ function ServiceTab({ st, update }: { st: Status; update: (k: keyof Settings, v:
       <PanelSection>
         <PanelSectionRow>
           <ActionButton
+            description="Стан пристрою й журнали AutoFPS — у файл ~/autofps-diagnostics.txt, щоб надіслати разом з описом проблеми"
             onClick={async () => {
               const r = await collectDiagnostics();
               toaster.toast({ title: "AutoFPS", body: r.ok ? `Збережено ${r.path}` : `Не вдалося: ${r.error}` });

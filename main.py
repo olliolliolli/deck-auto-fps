@@ -794,6 +794,8 @@ class Plugin:
         self.calib = None
         self.tm_raw, self.tm_windows, self.tm_t, self.tm_saved_n = [], [], 0.0, 0
         self.tm_forecast = None
+        self.tm_fc_toasted = None     # 0.96.1: тост-прогноз графіки цієї сесії вже був (restart / same)
+        self.tm_fc_pending = None
         self.tm_pending = None
         self.tm_over = []
         self.ue_checked = False
@@ -1775,7 +1777,13 @@ class Plugin:
         """Що обгортка зробила перед стартом: оновлення гри."""
         notes = []
         upd = _load_json(os.path.join(CACHE_DIR, "game_updated.json"), None)
-        if upd and str(upd.get("appid")) == str(self.appid) and int(upd.get("t", 0)) >= self.game_started - 300:
+        seen = getattr(self, "upd_seen", None)
+        if seen is None:
+            seen = self.upd_seen = set()
+        # 0.96.1: записка — про один запуск (PoE2 20.12: наступний запуск за 3 хв знову казав «Гру оновлено»)
+        if upd and str(upd.get("appid")) == str(self.appid) and int(upd.get("t", 0)) >= self.game_started - 300 \
+                and (str(self.appid), int(upd.get("t", 0))) not in seen:
+            seen.add((str(self.appid), int(upd.get("t", 0))))
             self.game_update = upd
             notes.append("Гру оновлено — FSR 4 і твіки перевірено/відновлено"
                          + (", графіку перевірю на цьому запуску" if upd.get("retune") else ""))
@@ -1938,7 +1946,8 @@ class Plugin:
                 keep = [c for c in crash if not (isinstance(c, dict) and list(c.get("sig") or []) == ["abnormal_end"])]
                 off = g.get("off") or {}
                 weak = [v for v, o in off.items() if isinstance(o, dict) and o.get("state") == "suspect"
-                        and str(o.get("why") or "").endswith("(abnormal_end)")]
+                        and (list(o.get("sig") or []) == ["abnormal_end"]
+                             or str(o.get("why") or "").endswith("(abnormal_end)"))]
                 if len(keep) == len(crash) and not weak:
                     continue
                 g["crash"] = keep
@@ -1975,7 +1984,11 @@ class Plugin:
         """Тихий режим для поточної гри: off | quiet | max_quiet (вимкнено для гри — off)."""
         a = getattr(self, "appid", None)
         g = (getattr(self, "games", None) or {}).get(str(a)) if a else None
-        return C.quiet_for(getattr(self, "settings", {}), g)
+        s = getattr(self, "settings", {})
+        hold = getattr(self, "quiet_hold", None)
+        if hold is not None:
+            s = dict(s, quiet=hold)              # 0.96.1: перемикач ще в дебаунсі — гра на попередньому режимі
+        return C.quiet_for(s, g)
 
     def _qgame(self):
         a = getattr(self, "appid", None)
@@ -2150,7 +2163,8 @@ class Plugin:
             self.qres, self.quiet_res_verified = None, None
             return
         want = "x".join(map(str, C.QUIET_RES)) if self._quiet_res_active() else None
-        ok = None if want is None else r["display"] == want
+        # 0.96.1: «1440x904» — це 1440×900 (гра вирівнює розмір), не «Steam ще не застосував»
+        ok = None if want is None else C.res_close(r["display"], want)
         prev = (getattr(self, "qres", None) or {}).get("verified")
         self.qres = {"display": r["display"], "render": r["render"], "verified": ok, "want": want}
         self.quiet_res_verified = ok
@@ -2311,7 +2325,9 @@ class Plugin:
         # плавність — лише на поточній сходинці живлення (після _quiet_power_up — заново)
         since = max(getattr(self, "game_started", 0.0), getattr(self, "sm_power_t", 0.0))
         st = self._smooth(since, span=self.SM_KEEP_S)
-        rough = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S) == "bad"
+        rough = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S,
+                                 mako=self._mako2()) == "bad" \
+            and not self._rough_excuse(st, target, value)        # 0.96.1: ривки від пам'яті — не «графіка нижче»
         tg = getattr(self, "tm_gpu", [])
         gpu = percentile(tg, 0.5) if len(tg) >= 3 else None
         nxt = self._quiet_next_power(self.tdp_cur, gpu) \
@@ -2585,13 +2601,24 @@ class Plugin:
             te = {}
         advisor_has_it = getattr(self, "sess", None) is not None and not int(te.get("mem_drop") or 0) \
             and str(te.get("engine") or "").startswith(MEM_ENGINES)
+        ours = str(te.get("engine") or "").startswith(MEM_ENGINES) and self.settings.get("autotune", True)
+        md = int(te.get("mem_drop") or 0) if ours else 0
+        # 0.96.1: текстури вже знижено (mem_drop ≥ 1) — «знизь текстури» не радимо (R&C 20.12: mem_drop=2, а тост
+        # радив знизити ще). На межі — чесно, що графіка не допоможе (раз на 7 днів); між — лише журнал
+        quiet_toast = ours and md >= 1 and (md < self.GTT_MAX_DROP or bool(te.get("mem_noop")))
         if not hungry and not drop and spk_mem >= 5 and spk_mem >= spk * 0.3 and not advisor_has_it \
-                and self._mem_toast_due(self.appid):
-            ours = str(te.get("engine") or "").startswith(MEM_ENGINES) and self.settings.get("autotune", True)
-            self._notify("AutoFPS: ривки через нестачу пам'яті",
-                         f"{spk_mem} з {spk} ривків збіглися з підкачкою. " +
-                         ("Знизь у грі текстури на рівень — так вони зникнуть (якщо повториться, AutoFPS зробить це сам)"
-                          if ours else "Текстури вже мінімальні — причина в обсязі RAM, не в налаштуваннях"))
+                and not quiet_toast and self._mem_toast_due(self.appid):
+            if not ours:
+                tail = "Текстури вже мінімальні — причина в обсязі RAM, не в налаштуваннях"
+            elif md >= self.GTT_MAX_DROP:
+                tail = ("Текстури вже знижено до межі. Ці ривки — від підвантаження даних з підкачки, "
+                        "графіка тут не допоможе")
+            else:
+                tail = "Знизь у грі текстури на рівень — так вони зникнуть (якщо повториться, AutoFPS зробить це сам)"
+            self._notify("AutoFPS: ривки через нестачу пам'яті", f"{spk_mem} з {spk} ривків збіглися з підкачкою. " + tail)
+        elif quiet_toast and spk_mem >= 5:
+            decky.logger.info(f"пам'ять: {spk_mem} з {spk} ривків збіглися з підкачкою — текстури вже знижено "
+                              f"(mem_drop={md}), пораду не показую")
         decky.logger.info(f"пам'ять: підкачка +{grew:.1f} ГБ (пік {r.swap_peak:.1f}, медіана {med:.1f}), простій {stall:.1f} с, "
                           f"ривки {spk} (через пам'ять {spk_mem})"
                           f" — mem_drop={drop.get('n', '-')}")
@@ -4754,15 +4781,58 @@ class Plugin:
         if key != getattr(self, "tm_fc_pending", None):
             self.tm_fc_pending = key         # прогноз має повторитись у наступному вікні — без «пилки»
             return
+        if new != cur and self._fc_defer_for_res(value, target):
+            return                           # тихий режим ще може вибрати 1440×900 — спершу його рішення
         self.tm_forecast = key
+        # 0.96.1: тост-прогноз — щонайбільше один за сесію (R&C 20.12: «2/8», потім «4/8»; «8/8», потім «7/8»).
+        # Уточнення — лише в журнал; остаточну сходинку autotune вибере на старті за всіма замірами сесії
+        if getattr(self, "tm_fc_toasted", None) == "restart" or (new == cur and getattr(self, "tm_fc_toasted", None)):
+            decky.logger.info(f"прогноз графіки уточнено: {note}" if new != cur
+                              else f"прогноз графіки: сходинка {cur + 1}/{steps} без змін (≈{value:.0f} FPS)")
+            return
         if new != cur:
+            self.tm_fc_toasted = "restart"
+            self._arb_fc_claim(note)
             self._notify("AutoFPS: графіку підібрано — перезапусти гру",
-                         f"{note}. Гра бере налаштування лише при старті: вийди й запусти знову")
+                         f"{self._fc_text(note, new, steps)}. Гра бере налаштування лише при старті: вийди й запусти знову")
         elif e.get("converged"):
+            self.tm_fc_toasted = "same"
             self._notify("AutoFPS: графіка підібрана", note)
         else:
+            self.tm_fc_toasted = "same"
             self._notify("AutoFPS: графіку заміряно",
                          f"На цих налаштуваннях ≈{value:.0f} FPS (ціль {target}). Уточнюю, поки граєш")
+
+    @staticmethod
+    def _fc_text(note, new, steps):
+        """Текст прогнозу без обіцянки точної сходинки: заміри тривають до кінця сесії, і на старті autotune може
+        вибрати сусідню (R&C 20.12: тост «8/8», а збереглась 7/8)."""
+        s = re.sub(r"знижую до сходинки (\d+)/(\d+)", r"з наступного запуску графіка нижча (за цим заміром — сходинка \1/\2)",
+                   str(note or ""))
+        s = re.sub(r"підвищую до сходинки (\d+)/(\d+)",
+                   r"з наступного запуску графіка вища (за цим заміром — сходинка \1/\2)", s)
+        if s == str(note or ""):
+            s = f"{s}. З наступного запуску — сходинка ≈{new + 1}/{steps}" if s else \
+                f"З наступного запуску — сходинка ≈{new + 1}/{steps}"
+        return s + ". Точну сходинку виберу на старті за всіма замірами цієї гри"
+
+    def _fc_defer_for_res(self, value, target):
+        """0.96.1 (PoE2 20.12): тихий режим ще може поставити 1440×900 (вимоглива гра, рідна роздільність) — прогноз
+        «графіка нижче» не оголошуємо, доки тихий режим не вирішив (≥ 2 хв чистої гри). Інакше тост обіцяв «знижую до
+        3/3», а за 30 с 1440×900 змінювала драбину — і на старті заміри рідної роздільності не діяли («вимірюю»)."""
+        if self._quiet() == "off" or (getattr(self, "device", None) or {}).get("tv") or not self._quiet_res_ok():
+            return False
+        if getattr(self, "quiet_next", None) is not None or getattr(self, "arb", None) is not None:
+            return False
+        return self._live_s() < self.QUIET_LIVE_S
+
+    def _arb_fc_claim(self, note):
+        """Прогноз «графіка нижче з наступного запуску» оголошено — це і є зміна з наступного запуску цієї сесії:
+        1440×900 / ще одна позначка тихого режиму в цій сесії вже ні (інакше драбина зміниться і рішення пропаде)."""
+        if getattr(self, "arb", None) and (self.arb or {}).get("kind") != "gfx":
+            return
+        if self._arb_claim("gfx", f"підбір графіки: {note}") and getattr(self, "quiet_next", None) is None:
+            self.quiet_next = "gfx"
 
     # ---------------- decision logic
 
@@ -4825,18 +4895,27 @@ class Plugin:
             # 0.90: сходинка проходить, лише якщо й кадри рівні — 1% low і ривки за всю чисту гру сесії
             # (графіка за сесію не змінюється; ривки через підкачку не враховуються)
             st = self._smooth(getattr(self, "game_started", 0.0), span=self.SM_KEEP_S)
-            v = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S)
+            v = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S,
+                                 mako=self._mako2())
             if v is not None:
-                entry["last"].update(low1=round(st["low1"], 1), stut=round(st["stutters_min"], 1),
-                                     smooth=v != "bad")
+                excuse = self._rough_excuse(st, target, p10) if v == "bad" else None
+                entry["last"].update(low1=round(C.smooth_low(st, self._fg_strict(target)), 1),
+                                     stut=round(st["stutters_min"], 1),
+                                     smooth=v != "bad" or bool(excuse))
+                if excuse:
+                    entry["last"]["rough_excused"] = excuse
                 if v == "bad" and (getattr(self, "tm_forecast", None) is None
                                    or time.time() - getattr(self, "tm_log_t", 0.0) >= 120):
                     # 0.95: після «графіку підібрано» — у журнал не частіше ніж раз на 2 хв
                     self.tm_log_t = time.time()
                     held = st.get("avg", 0) >= target * 0.97
-                    decky.logger.info("замір графіки: " + ("середнє тримає, але кадри нерівні" if held
-                                                           else "середнє нижче цілі, кадри нерівні") +
-                                      f" ({C.smooth_text(st)}) при цілі {target}")
+                    if excuse:
+                        decky.logger.info(f"замір графіки: кадри нерівні через {excuse} — графіку не знижую "
+                                          f"({C.smooth_text(st)}, оцінка {p10:.0f}) при цілі {target}")
+                    else:
+                        decky.logger.info("замір графіки: " + ("середнє тримає, але кадри нерівні" if held
+                                                               else "середнє нижче цілі") +
+                                          f" ({C.smooth_text(st)}) при цілі {target}")
         mark = getattr(self, "quiet_tune_mark", None)
         if mark == "hot" and int(entry.get("quiet_hot") or 0) >= self.QUIET_HOT_MAX:
             mark = None                              # через температуру вже знижено QUIET_HOT_MAX разів
@@ -4852,6 +4931,33 @@ class Plugin:
             entry["last"]["gpu"] = round(percentile(g, 0.5), 1)
         entry["last"].update(self._tune_meta(entry))     # 0.95: умови заміру і «впритул у ліміт»
         _save_json(TUNE_FILE, tune)
+
+    ROUGH_HELD = 0.97        # 0.96.1: середнє тримає ціль…
+    ROUGH_EST = 1.15         # …і оцінка запасу (замір сходинки) щонайменше стільки від цілі
+    ROUGH_GTT = 0.85         # відеопам'ять (GTT) заповнена щонайменше на стільки — ривки від підвантаження
+    ROUGH_MAKO_LOW = 0.70    # MAKO при базі ≥ 40: 1% low щонайменше стільки від цілі — генерація згладжує
+
+    def _rough_excuse(self, st, target, est=None):
+        """0.96.1: «кадри нерівні» (1% low) не знижують сходинку графіки, якщо причина не в графіці (R&C 20.12: середнє
+        39 при цілі 40, оцінка 49, 1% low 31 — а ривки від підкачки й GTT 91 %; графіку звели до мінімуму, ривки
+        лишились). Повертає причину (для журналу) або None — тоді вирок «нерівні» діє, як у 0.90 (Stellar Blade:
+        30 + MAKO, середнє 29 — там справді треба нижче)."""
+        if not st or not target:
+            return None
+        avg = float(st.get("avg") or 0.0)
+        held = avg >= target * self.ROUGH_HELD
+        if held and est is not None and float(est) >= target * self.ROUGH_EST:
+            return "підвантаження (середнє тримає, запас є)"
+        r = getattr(self, "reader", None)
+        spk, spk_mem = int(getattr(r, "spikes", 0) or 0), int(getattr(r, "spikes_mem", 0) or 0)
+        ev, ev_mem = int(st.get("events") or 0), int(st.get("events_mem") or 0)
+        gtt = max(float(getattr(self, "gtt_peak", 0.0) or 0.0), float(getattr(self, "gtt_frac", 0.0) or 0.0))
+        if (spk >= 5 and spk_mem * 2 > spk) or (ev_mem >= 3 and ev_mem > ev) or gtt >= self.ROUGH_GTT:
+            return "пам'ять / підвантаження" + (f" (GTT {gtt:.0%})" if gtt >= self.ROUGH_GTT else "")
+        if held and getattr(self, "sfg", 0) >= 2 and not self._fg_strict(target) \
+                and float(st.get("low1") or 0.0) >= target * self.ROUGH_MAKO_LOW:
+            return "підвантаження (MAKO згладжує, 1% low у межах)"
+        return None
 
     def _tune_cond(self, entry=None):
         """Умови заміру графіки (0.95): у моделі «FPS від сходинки» порівнюємо лише заміри за тих самих умов."""
@@ -6251,7 +6357,11 @@ class Plugin:
         now = time.time() if now is None else now
         span = span or self.SM_SPAN_S
         fr = [x[1:4] for x in getattr(self, "sm_clean", []) if x[0] >= since and now - x[0] <= span]
-        return C.smooth_stats(fr, getattr(self, "base", 0))
+        return C.smooth_stats(fr, getattr(self, "base", 0), mako=self._mako2())
+
+    def _mako2(self):
+        """0.96.1: генерація кадрів ×2+ у цій сесії — м'якший поріг посекундного 1% low і ривок лише від 60 мс."""
+        return int(getattr(self, "sfg", 0) or 0) >= 2
 
     def _fg_strict(self, base=None):
         """MAKO генерує кадри, а база нижча за 40 (без VRR): базу тримаємо ідеально рівно — повне
@@ -6266,7 +6376,7 @@ class Plugin:
         st = self._smooth(since)
         if self._vrr():
             return C.smooth_verdict(st, self.base, use_low=False, min_secs=self.SM_MIN_S)
-        return C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_MIN_S)
+        return C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_MIN_S, mako=self._mako2())
 
     def _smooth_monitor(self, now, minute):
         """Моніторинг «Авто»: середнє тримає, а кадри нерівні кілька вікон поспіль — спершу повертаємо
@@ -6275,7 +6385,7 @@ class Plugin:
             return False
         self.sm_mon_t = now
         st = self._smooth(max(getattr(self, "sm_level_t", 0.0), now - self.SM_EVAL_SPAN), now=now)
-        v = C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_EVAL_MIN)
+        v = C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_EVAL_MIN, mako=self._mako2())
         if v == "bad":
             self.sm_bad = getattr(self, "sm_bad", 0) + 1
         elif v == "good":
@@ -6347,7 +6457,8 @@ class Plugin:
                 x["rough"] = sorted(set(int(v) for v in x.get("rough", [])) | {lvl})
                 x.pop("converged", None)
                 x["last"] = {"level": lvl, "p10": round(st["avg"], 1), "target": target, "t": int(time.time()),
-                             "smooth": False, "low1": round(st["low1"], 1), "stut": round(st["stutters_min"], 1)}
+                             "smooth": False, "low1": round(C.smooth_low(st, self._fg_strict()), 1),
+                             "stut": round(st["stutters_min"], 1)}
             if self._modify_tune(self.appid, fn):
                 decky.logger.info(f"плавність: сходинка {lvl + 1} нерівна з MAKO ({txt}) — підбір графіки знову")
                 self._fg_advise("rough_tune", "AutoFPS: кадри нерівні — знижу графіку",
@@ -6398,7 +6509,7 @@ class Plugin:
                                 f"від {C.FG_MIN_BASE} рівних. Знизь графіку або вимкни генерацію у вкладці MAKO")
             return
         strict = self._fg_strict()
-        v = C.smooth_verdict(st, base, strict=strict, min_secs=self.SM_EVAL_MIN)
+        v = C.smooth_verdict(st, base, strict=strict, min_secs=self.SM_EVAL_MIN, mako=self._mako2())
         if v == "bad":
             self.fg_bad = getattr(self, "fg_bad", 0) + 1
         elif v == "good":
@@ -6505,7 +6616,7 @@ class Plugin:
         if st["secs"] < self.SM_MIN_S:
             return None
         v = C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_MIN_S,
-                             use_low=not self._vrr())
+                             use_low=not self._vrr(), mako=self._mako2())
         return {"avg": round(st["avg"], 1), "low1": round(st["low1"], 1),
                 "stutters_min": round(st["stutters_min"], 1), "verdict": v, "secs": int(st["secs"])}
 
@@ -6529,6 +6640,18 @@ class Plugin:
         if ac and not raw_dis and w >= 0.5:
             out["charge_w"] = round(w, 1)          # скільки зараз іде в батарею
         return out
+
+    def _render_frac(self, appid=None):
+        """0.96.1: фактична частка рендеру від виходу (OptiScaler.log цієї сесії, інакше остання перевірка в
+        games.json → quiet_res_check). R&C: 720x456 з 1440x904 → 0.5 (власний апскейлер гри вже на 50 %). None — невідомо."""
+        a = str(appid or getattr(self, "appid", "") or "")
+        q = getattr(self, "qres", None) or {}
+        if not (q.get("render") and str(getattr(self, "appid", "") or "") == a):
+            q = ((getattr(self, "games", None) or {}).get(a) or {}).get("quiet_res_check") or {}
+        if not isinstance(q, dict):
+            return None
+        f = C.render_frac(q.get("render"), q.get("display"))
+        return round(f, 3) if f else None
 
     def _qres_note(self):
         """Для меню: 1440×900 очікувалась, а гра (за OptiScaler.log) виводить рідну — не стверджуємо «діє»."""
@@ -6577,11 +6700,20 @@ class Plugin:
                 "note": e.get("note", ""), "summary": e.get("summary", ""),
                 "target": e.get("target"), "bound": e.get("bound"), "gpu_load": e.get("gpu_load")}
 
+    async def _in_io(self, fn):
+        """0.96.1: файлова робота callable — у потоці io, не в циклі подій (без io — одразу, як у тестах)."""
+        io = getattr(self, "io", None)
+        if io is None:
+            return fn()
+        return await asyncio.get_event_loop().run_in_executor(io, fn)
+
     async def retune(self, appid=None):
-        """Почати підбір графіки цієї гри з нуля (з наступного запуску). Повертає повідомлення."""
+        """Почати підбір графіки цієї гри з нуля (з наступного запуску). Повертає повідомлення.
+        appid — гра, вибрана в меню (0.96.1); без нього — остання гра, як раніше."""
         appid = str(appid or self._last_app() or "")
-        if not appid:
+        if not appid or appid == "0":
             return {"ok": False, "message": "Спершу запусти гру з AutoFPS"}
+        start_level = self.device["start_level"]
 
         def fn(e):
             for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last",
@@ -6591,10 +6723,10 @@ class Plugin:
                 e.pop(k, None)
             if e.get("pre_preset"):
                 e["original"] = {k: v for k, v in e.pop("pre_preset").items() if v is not None}
-            e["level"] = self.device["start_level"]
+            e["level"] = start_level
             e["start_from_user"] = True   # старт — від того, що зараз стоїть у меню гри
             e["note"] = "Підбір почнеться з наступного запуску гри — від твоїх налаштувань у меню"
-        if not self._modify_tune(appid, fn):
+        if not await self._in_io(lambda: self._modify_tune(appid, fn)):
             return {"ok": False, "message": "Цю гру ще не запускали з AutoFPS — підбір почнеться при першому запуску"}
         running = str(self.appid) == appid
         if running:
@@ -6604,22 +6736,26 @@ class Plugin:
         return {"ok": True, "message": ("Перезапусти гру: графіка змінюється лише при старті. " if running else "") +
                 "Далі просто грай: FPS міряється фоном, графіка змінюється з кожним запуском, поки не досягне цілі"}
 
-    async def restore_original(self):
-        """Повернути оригінальні налаштування гри (при наступному запуску)."""
-        appid = self._last_app()
-
-        if appid:   # твіки рушіїв (Engine.ini UE5, boot.config Unity) теж прибрати
-            for name in ("ue_tweaks.json", "unity_tweaks.json"):
-                uet = os.path.join(CFG_DIR, name)
-                d = _load_json(uet, {})
-                if str(appid) in d:
-                    d[str(appid)]["restore_pending"] = True
-                    _save_json(uet, d)
+    async def restore_original(self, appid=None):
+        """Повернути оригінальні налаштування гри (при наступному запуску). appid — гра, вибрана в меню (0.96.1);
+        без нього — остання гра, як раніше."""
+        appid = str(appid or self._last_app() or "")
+        if not appid or appid == "0":
+            return False
 
         def fn(e):
             e["restore_pending"] = True
             e["note"] = "Оригінал буде повернуто при наступному запуску"
-        return self._modify_tune(appid, fn)
+
+        def job():
+            for name in ("ue_tweaks.json", "unity_tweaks.json"):   # твіки рушіїв (Engine.ini UE5, boot.config Unity)
+                uet = os.path.join(CFG_DIR, name)
+                d = _load_json(uet, {})
+                if appid in d:
+                    d[appid]["restore_pending"] = True
+                    _save_json(uet, d)
+            return self._modify_tune(appid, fn)
+        return await self._in_io(job)
 
     def _revert_all_sync(self):
         """«Повернути всі ігри як було (перед видаленням)»: прибрати з ігор усе, що AutoFPS у них
@@ -6789,6 +6925,8 @@ class Plugin:
     async def set_setting(self, key, value):
         if key not in DEFAULT_SETTINGS:
             return False
+        if key == "quiet" and getattr(self, "quiet_hold", None) is None and getattr(self, "loop", None) is not None:
+            self.quiet_hold = str(self.settings.get("quiet", "off"))   # 0.96.1: до кінця дебаунсу гра — на старому
         self.settings[key] = value
         _save_json(SETTINGS_FILE, self.settings)
         self._after_setting(key, value)
@@ -6822,10 +6960,10 @@ class Plugin:
             if getattr(self, "phase", None) == "waiting":
                 self.phase, self.phase_t = "warmup", time.time()
         if key == "quiet":
-            self.quiet_ceil, self.quiet_turbo = None, False
-            self._emit("autofps_quiet_res")          # роздільність 1440×900 — додати / повернути
-            self._run_io(self._quiet_reset_tune)     # «не тягне на тихому живленні» — для іншого режиму не діє
-        if key in ("auto_tdp", "vrr_eco", "stable_mode", "quiet") and getattr(self, "phase", None) in ("locked", "manual"):
+            # 0.96.1: дебаунс — гравець перемикав тихий режим 8 разів за хвилину (PoE2 20.12): кожен клік скидав
+            # підбір графіки й міняв живлення посеред гри. Застосовуємо через QUIET_DEBOUNCE_S після останньої зміни
+            self._quiet_changed(reset_tune=True)
+        if key in ("auto_tdp", "vrr_eco", "stable_mode") and getattr(self, "phase", None) in ("locked", "manual"):
             self._tdp_begin()                    # одразу, а не з наступного запуску
         if key in ("mode", "bat_mode", "ac_mode", "enabled"):
             self.limit_user = None           # повзунок AutoFPS — ліміт знову веде AutoFPS
@@ -6852,12 +6990,49 @@ class Plugin:
         snap = json.loads(json.dumps(self.games))
         self._run_io(lambda: _save_json(GAMES_FILE, snap))     # запис — у потоці io, не в циклі подій
         decky.logger.info(f"тихий режим для {a}: {'як загальний' if on else 'вимкнено'}")
-        self._emit("autofps_quiet_res")
-        if str(self.appid or "") == a:
-            self.quiet_ceil, self.quiet_turbo = None, False
-            if self.phase in ("locked", "manual"):
-                self._tdp_begin()                  # одразу, а не з наступного запуску
+        self._quiet_changed(reset_tune=False, game=a)          # 0.96.1: дебаунс, як і загальний перемикач
         return True
+
+    QUIET_DEBOUNCE_S = 5.0
+
+    def _quiet_changed(self, reset_tune=False, game=None):
+        """Тихий режим змінено: застосувати до поточної гри (живлення, 1440×900 у Steam, «графіку перевірю заново») через
+        QUIET_DEBOUNCE_S після ОСТАННЬОЇ зміни, а не на кожен клік. Без циклу подій (тести, вивантаження) — одразу."""
+        self.quiet_deb_n = int(getattr(self, "quiet_deb_n", 0) or 0) + 1
+        self.quiet_deb_reset = bool(getattr(self, "quiet_deb_reset", False) or reset_tune)
+        games = getattr(self, "quiet_deb_games", None) or set()
+        if game is not None:
+            games.add(str(game))
+        else:
+            games.add("*")
+        self.quiet_deb_games = games
+        tok = self.quiet_deb_n
+        loop = getattr(self, "loop", None)
+        if loop is None:
+            self._quiet_apply(tok)
+            return
+        try:
+            loop.call_later(self.QUIET_DEBOUNCE_S, lambda: self._quiet_apply(tok))
+        except RuntimeError:                         # цикл подій уже закрито
+            self._quiet_apply(tok)
+
+    def _quiet_apply(self, tok):
+        if tok != getattr(self, "quiet_deb_n", 0):
+            return                                   # була новіша зміна — застосує її таймер
+        reset, self.quiet_deb_reset = bool(getattr(self, "quiet_deb_reset", False)), False
+        games, self.quiet_deb_games = getattr(self, "quiet_deb_games", None) or set(), set()
+        hold, self.quiet_hold = getattr(self, "quiet_hold", None), None
+        if hold is not None and games == {"*"} and str((getattr(self, "settings", None) or {}).get("quiet", "off")) == hold:
+            decky.logger.info("тихий режим: перемкнули й повернули як було — нічого не змінюю")
+            return
+        self._emit("autofps_quiet_res")              # роздільність 1440×900 — додати / повернути
+        if reset:
+            self._run_io(self._quiet_reset_tune)     # «не тягне на тихому живленні» — для іншого режиму не діє
+        cur = str(getattr(self, "appid", "") or "")
+        if cur and ("*" in games or cur in games):
+            self.quiet_ceil, self.quiet_turbo = None, False
+            if getattr(self, "phase", None) in ("locked", "manual"):
+                self._tdp_begin()                    # одразу (після дебаунсу), а не з наступного запуску
 
     async def set_game_resolution(self, appid, res):
         """Вибрана в AutoFPS роздільність гри (Steam ставить її сам; тут — для підбору графіки)."""
@@ -7521,7 +7696,8 @@ class Plugin:
         info = {"base": self.base, "mult": self.mult, "mode": self._mode(), "tv": bool(self.device.get("tv")),
                 "tune": {k: tune.get(k) for k in ("level", "steps", "bound", "user_level", "mem_drop",
                                                   "engine", "converged")},
-                "hlx": {"route": hg.get("route") if hg.get("enabled") else None, "ratio": hg.get("ratio")},
+                "hlx": {"route": hg.get("route") if hg.get("enabled") else None, "ratio": hg.get("ratio"),
+                        "render_frac": self._render_frac(appid)},
                 "mako": {"mult": self.sfg, "perf": bool(mk.get("performance_mode"))} if mk else {},
                 "mem": mem, **self._session_health()}
         rec = sess.finalize(info)
