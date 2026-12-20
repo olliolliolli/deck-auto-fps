@@ -275,7 +275,7 @@ const setGameResolution = callable<[appid: number, res: string], boolean>("set_g
 const setGameQuiet = callable<[appid: string, on: boolean], boolean>("set_game_quiet");
 const quietResState = callable<[], { want: Record<string, string>; tv: boolean; res: string }>("quiet_res_state");
 const quietResApplied = callable<[apps: string[]], boolean>("quiet_res_applied");
-const restoreOriginal = callable<[], boolean>("restore_original");
+const restoreOriginal = callable<[appid?: string], boolean>("restore_original");
 const collectDiagnostics = callable<[], { ok: boolean; path?: string; error?: string }>("collect_diagnostics");
 const displayState = callable<[], DisplayState>("display_state");
 const displayRestored = callable<[], boolean>("display_restored");
@@ -2162,6 +2162,7 @@ function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
 /** Графіка: загальні налаштування графіки ігор і вибрана гра. */
 function GfxTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
   const s = st.settings;
+  const sel = useSelected();     // гра, вибрана вище (GamePicker) — на неї й діють кнопки
   return (
     <>
       <PanelSection title="Графіка ігор">
@@ -2185,21 +2186,21 @@ function GfxTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unk
         <GameResolution nativeH={st.device.res?.[1] ?? 0} />
         <PanelSectionRow>
           <ActionButton
-            description={`Для гри, запущеної останньою${st.tune?.appid ? ` (${gameTitle(Number(st.tune.appid))})` : ""}: графіка, яку змінював AutoFPS, і твіки Unreal / Unity — як до нього. З наступного запуску`}
+            description={`${sel !== null ? gameTitle(sel) : "Вибрана гра"}: графіка, яку змінював AutoFPS, і твіки Unreal / Unity — як до нього. З наступного запуску`}
             onClick={async () => {
-              const ok = await restoreOriginal();
+              const ok = await restoreOriginal(sel !== null ? String(sel) : undefined);
               toaster.toast({ title: "AutoFPS", body: ok ? "Оригінальні налаштування гри повернуться при наступному запуску" : "Цю гру ще не запускали з AutoFPS" });
             }}
           >
             Повернути оригінальну графіку гри
           </ActionButton>
         </PanelSectionRow>
-        {st.tune?.appid && (
+        {sel !== null && (
           <PanelSectionRow>
             <ActionButton
-              description={`${gameTitle(Number(st.tune.appid))}: підбір графіки почнеться з нуля — від того, що зараз стоїть у меню гри. З наступного запуску`}
+              description={`${gameTitle(sel)}: підбір графіки почнеться з нуля — від того, що зараз стоїть у меню гри. З наступного запуску`}
               onClick={async () => {
-                const r = await retune(st.tune!.appid);
+                const r = await retune(String(sel));
                 toaster.toast({ title: "AutoFPS", body: r.message });
               }}
             >
