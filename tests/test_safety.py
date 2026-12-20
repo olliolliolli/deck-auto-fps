@@ -7,6 +7,8 @@ import tempfile
 import unittest
 import urllib.parse
 
+import _home  # noqa: E402  1.0: тимчасова домашня тека — до імпорту модулів плагіна
+_home.isolate()
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "defaults", "bin")
 sys.path.insert(0, BIN)
@@ -97,7 +99,7 @@ class Journal(Tmp):
         script = os.path.join(self.tmp, "mod.py")
         with open(script, "w") as f:
             f.write("import sys\nopen(sys.argv[1], 'w').write('changed')\n")
-        env = dict(os.environ, HOME=self.tmp, AUTOFPS_SESSION="cli")
+        env = dict(os.environ, HOME=self.tmp, USERPROFILE=self.tmp, AUTOFPS_SESSION="cli")
         target = os.path.join(self.game, "a.ini")
         subprocess.run([sys.executable, os.path.join(BIN, "journal.py"), "run", "9", script, target],
                        env=env, check=True)

@@ -89,18 +89,6 @@ def backlight_pct():
         return None
 
 
-def find_pids(comm):
-    out = []
-    for d in glob.glob("/proc/[0-9]*"):
-        try:
-            with open(os.path.join(d, "comm")) as f:
-                if f.read().strip() == comm:
-                    out.append(int(os.path.basename(d)))
-        except (OSError, ValueError):
-            continue
-    return out
-
-
 def drm_fds(pid):
     """fd процесу, що ведуть на /dev/dri/renderD* (у гри їх ~6 з ~2000 — шукати раз і кешувати)."""
     out = []

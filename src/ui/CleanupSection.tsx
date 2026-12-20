@@ -23,6 +23,13 @@ export type CleanItem = {
 export type CleanSnap = { items: CleanItem[]; error: string | null; pending: number; t: number };
 type DeleteResp = { ok: boolean; freed: number; deleted: string[]; errors: string[]; data_appids: string[] };
 
+/** 1.0: залишки чужих програм (lsfg-vk, HelixSR, поставлені вручну) — від бекенда (A1). */
+export type ForeignItem = { id: string; title: string; mb: number; paths: string[]; note?: string };
+type ForeignList = { ok: boolean; items?: ForeignItem[]; error?: string };
+type ForeignResp = { ok: boolean; removed?: string[]; errors?: string[] };
+const foreignLeftovers = callable<[], ForeignList>("foreign_leftovers");
+const foreignCleanup = callable<[ids: string[]], ForeignResp>("foreign_cleanup");
+
 const cleanupScan = callable<[running?: number | null], CleanSnap>("cleanup_scan");
 const cleanupState = callable<[], CleanSnap>("cleanup_state");
 const cleanupDelete = callable<[ids: string[], running?: number | null], DeleteResp>("cleanup_delete");
@@ -60,17 +67,111 @@ export function selectedSize(items: CleanItem[], sel: Set<string>): number {
 
 export const defaultSelection = (items: CleanItem[]) => new Set(items.filter((i) => i.safe).map((i) => i.id));
 
+/** «Залишки інших програм»: показується, лише якщо бекенд щось знайшов; прибирає вибране після
+ *  другого натискання. reloadKey — повторне сканування з «Прибирання». */
+export function ForeignLeftovers({ reloadKey, blocked }: { reloadKey: number; blocked: boolean }) {
+  const [items, setItems] = useState<ForeignItem[]>([]);
+  const [sel, setSel] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [armed, setArmed] = useState(false);
+  const armT = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(armT.current), []);
+  const load = async () => {
+    try {
+      const r = await foreignLeftovers();
+      const list = (r?.ok !== false && Array.isArray(r?.items) ? r.items : []).filter((i) => i && typeof i.id === "string");
+      setItems(list);
+      setSel(new Set(list.map((i) => i.id)));
+    } catch {
+      setItems([]);                                     // бекенд без цієї функції або збій — розділ не показуємо
+    }
+  };
+  useEffect(() => {
+    load();
+  }, [reloadKey]);
+  if (!items.length) return null;
+  const chosen = items.filter((i) => sel.has(i.id));
+  const mb = chosen.reduce((s, i) => s + (Number(i.mb) || 0), 0);
+  const run = async () => {
+    if (!armed) {
+      setArmed(true);
+      window.clearTimeout(armT.current);
+      armT.current = window.setTimeout(() => setArmed(false), 8000);
+      return;
+    }
+    setArmed(false);
+    setBusy(true);
+    try {
+      const r = await foreignCleanup(chosen.map((i) => i.id));
+      if (!r) throw new Error("бекенд не відповів");
+      const errs = r.errors ?? [];
+      const removed = r.removed ?? [];
+      toaster.toast({
+        title: "AutoFPS: прибирання",
+        body: (removed.length ? `Прибрано: ${removed.length} ${removed.length === 1 ? "шлях" : removed.length <= 4 ? "шляхи" : "шляхів"}` : "Нічого не прибрано") +
+          (errs.length ? `. Не вдалося: ${errs.join("; ").slice(0, 200)}` : ""),
+      });
+    } catch (e) {
+      toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e instanceof Error ? e.message : e)}` });
+    } finally {
+      setBusy(false);
+      await load();
+    }
+  };
+  return (
+    <div data-testid="cleanup-foreign">
+      <Label>Залишки інших програм · {fmtSize(items.reduce((s, i) => s + (Number(i.mb) || 0), 0) * 2 ** 20)}</Label>
+      <Note>Файли програм, поставлених окремо від AutoFPS (lsfg-vk, HelixSR вручну тощо). Прибирає лише вибране і після підтвердження. Під час гри HelixSR не прибирається</Note>
+      {items.map((it) => (
+        <div key={it.id}>
+          <AToggle
+            label={`${it.title || it.id} · ${fmtSize((Number(it.mb) || 0) * 2 ** 20)}`}
+            checked={sel.has(it.id)}
+            disabled={busy}
+            onChange={(v) => {
+              setArmed(false);
+              setSel((s) => {
+                const n = new Set(s);
+                if (v) n.add(it.id);
+                else n.delete(it.id);
+                return n;
+              });
+            }}
+          />
+          <div style={{ ...C.dim, padding: "0 2px 4px" }}>
+            {it.note ? `${it.note}. ` : ""}
+            {(it.paths ?? []).slice(0, 3).join(", ")}
+            {(it.paths?.length ?? 0) > 3 ? ` і ще ${it.paths.length - 3}` : ""}
+          </div>
+        </div>
+      ))}
+      <PanelSectionRow>
+        <ActionButton
+          danger
+          disabled={busy || blocked || !chosen.length}
+          description={blocked ? "Під час гри прибирання недоступне — закрий гру" : undefined}
+          onClick={run}
+        >
+          {busy ? "Прибираю…" : armed ? `⚠ Точно прибрати ${chosen.length}? Натисни ще раз` : `Прибрати вибране (${fmtSize(mb * 2 ** 20)})`}
+        </ActionButton>
+      </PanelSectionRow>
+    </div>
+  );
+}
+
 export function CleanupSection({ gameRunning }: { gameRunning: boolean }) {
   const [snap, setSnap] = useState<CleanSnap | null>(null);
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<"" | "scan" | "delete">("");
   const [armed, setArmed] = useState(false);
+  const [foreignKey, setForeignKey] = useState(0);
   const armT = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(armT.current), []);
 
   const scan = async () => {
     setBusy("scan");
     setArmed(false);
+    setForeignKey((k) => k + 1);
     try {
       const r = await cleanupScan(runningAppId());
       setSnap(r);
@@ -120,8 +221,9 @@ export function CleanupSection({ gameRunning }: { gameRunning: boolean }) {
       });
     } catch (e) {
       toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e)}` });
+    } finally {
+      setBusy("");
     }
-    setBusy("");
     await scan();
   };
 
@@ -186,6 +288,7 @@ export function CleanupSection({ gameRunning }: { gameRunning: boolean }) {
           </ActionButton>
         </PanelSectionRow>
       )}
+      <ForeignLeftovers reloadKey={foreignKey} blocked={blocked} />
     </PanelSection>
   );
 }

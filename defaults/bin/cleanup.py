@@ -11,7 +11,8 @@ appid зі списку «apps» бібліотеки в libraryfolders.vdf) + �
   shadercache   — steamapps/shadercache/<appid> видалених ігор (Steam створить заново)
   game_dir      — теки в steamapps/common, на які не посилається жоден appmanifest (моди, конфіги, журнали)
   prefix        — steamapps/compatdata/<appid> видалених ігор (можуть бути сейви без Steam Cloud)
-  autofps_data  — записи AutoFPS про видалені ігри (tune.json, games.json, hlx_games, ue_tweaks, lessons…)
+  autofps_data  — записи AutoFPS про видалені ігри (tune.json, games.json, hlx_games, ue_tweaks, lessons,
+                  intro_state, unity_tweaks, quiet_res_fix…)
 
 Видаляє лише delete(ids) — пункти з останнього сканування, повторно перевіривши, що гру не встановили знову
 і шлях — рівно <бібліотека>/steamapps/{common,shadercache,compatdata}/<ім'я> (або файли ~/.config/autofps).
@@ -296,6 +297,11 @@ def _hlx_dir():
     return _cfg("hlx_games")
 
 
+# інші файли AutoFPS із записами за appid: (файл у ~/.config/autofps, назва джерела)
+EXTRA_STATE = (("intro_state.json", "intro"), ("unity_tweaks.json", "unity_tweaks"),
+               ("quiet_res_fix.json", "quiet_res_fix"))
+
+
 def _data_sources():
     """{appid: {"size": байт≈, "src": [...], "install": шлях|"", "name": str}} з усіх файлів AutoFPS."""
     out = {}
@@ -332,6 +338,10 @@ def _data_sources():
     for k, v in (ue.items() if isinstance(ue, dict) else []):
         if isinstance(v, dict):
             add(k, "ue_tweaks", jlen(v), v.get("install") or "")
+    for fn, src in EXTRA_STATE:                 # 1.0: заставки, твік Unity, 1440×900 у грі
+        d = C.load_json(_cfg(fn), {})
+        for k, v in (d.items() if isinstance(d, dict) else []):
+            add(k, src, jlen(v), (v.get("install") or "") if isinstance(v, dict) else "")
     ls = C.load_json(_cfg("lessons.json"), {})
     lg = ls.get("games") if isinstance(ls, dict) else None
     for k, v in (lg.items() if isinstance(lg, dict) else []):
@@ -387,6 +397,20 @@ def _drop_data(appid, log=print):
         if isinstance(e, dict) and e.get("locked") and e.get("path"):
             C.unlock_files([e["path"]])
         C.save_json(_cfg("ue_tweaks.json"), ue)
+    if isinstance(ue, dict) and isinstance(ue.get("_ue5"), dict):
+        try:                                       # кеш «exe → UE5?»: записи видалених / старих exe — геть
+            import ue_tweaks as UE
+            if UE.prune_ue5_cache(ue["_ue5"]):
+                C.save_json(_cfg("ue_tweaks.json"), ue)
+        except Exception as e:  # noqa: BLE001
+            log(f"прибирання: кеш UE5 — {e!r}")
+    for fn, _src in EXTRA_STATE:
+        d = C.load_json(_cfg(fn), {})
+        if isinstance(d, dict) and a in d:
+            e = d.pop(a)
+            if fn == "unity_tweaks.json" and isinstance(e, dict):
+                C.unlock_files(list((e.get("files") or {}).keys()))   # boot.config до 1.0 бував «лише читання»
+            C.save_json(_cfg(fn), d)
     ls = C.load_json(_cfg("lessons.json"), {})
     if isinstance(ls, dict) and isinstance(ls.get("games"), dict) and a in ls["games"]:
         ls["games"].pop(a)                         # класові уроки (classes) лишаються — це досвід рушія

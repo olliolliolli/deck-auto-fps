@@ -14,12 +14,13 @@ import types
 import unittest
 from unittest import mock
 
+import _home  # noqa: E402  1.0: тимчасова домашня тека — до імпорту модулів плагіна
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "defaults", "bin"))
 d = types.ModuleType("decky")
 d.logger = logging.getLogger("t")
-d.DECKY_USER_HOME = os.path.expanduser("~")
+d.DECKY_USER_HOME = _home.isolate()
 d.DECKY_PLUGIN_DIR = ROOT
 
 
@@ -69,7 +70,7 @@ class Version(unittest.TestCase):
             with mock.patch.object(main, "_PLUGIN_DIR", tmp), \
                     mock.patch.object(main.F if hasattr(main, "F") else main.O, "http_get",
                                       lambda *a, **k: json.dumps(rels)):
-                r = main.Plugin.__new__(main.Plugin)._autofps_latest()
+                r = main.Plugin.__new__(main.Plugin)._autofps_latest("test")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         self.assertEqual((r["latest"], r["latest_build"], r["url"], r["sha256"]), ("0.87.0", 171, "b", "ff"))

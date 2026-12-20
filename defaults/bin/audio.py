@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autofps_common as C  # noqa: E402
+import safe_io as S  # noqa: E402
 
 # ігри з відомим тріском — буфер за замовчуванням (мс); гравець може змінити або вимкнути (0)
 KNOWN = {"3489700": 60}          # Stellar Blade: тріск при стрільбі / багатьох звуках
@@ -88,8 +89,7 @@ def set_speakers_awake(on):
     p = rule_path()
     if on:
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(RULE)
+        S.atomic_write(p, RULE.encode("utf-8"), respect_ro=False)
     elif os.path.exists(p):
         os.remove(p)
     _restart(["wireplumber"])            # правило діє після перезапуску менеджера сесії
@@ -225,8 +225,7 @@ def set_speaker_boost(db, sleep=None, wait_s=6.0):
         with open(p, encoding="utf-8") as f:
             prev = f.read()
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        f.write(boost_config(sink, db))
+    S.atomic_write(p, boost_config(sink, db).encode("utf-8"), respect_ro=False)
     live = False
     try:
         _restart(["filter-chain"])
@@ -243,13 +242,31 @@ def set_speaker_boost(db, sleep=None, wait_s=6.0):
     if prev is None:                         # повернути як було: попереднє підсилення або без нього
         os.remove(p)
     else:
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(prev)
+        S.atomic_write(p, prev.encode("utf-8"), respect_ro=False)
     try:
         _restart(["filter-chain"])
     except Exception:  # noqa: BLE001
         pass
     raise RuntimeError("фільтр не запустився — повернув як було")
+
+
+def revert_all():
+    """«Повернути все» / «Підготувати до видалення» (1.0): підсилення динаміків і «динаміки не засинають» —
+    геть (файли поза ~/.config/autofps, без нас вони лишились би назавжди). (зроблено, не вдалося)."""
+    done, left = [], []
+    if os.path.exists(boost_path()):
+        try:
+            set_speaker_boost(0)
+            done.append("підсилення динаміків вимкнено")
+        except Exception as e:  # noqa: BLE001
+            left.append(f"підсилення динаміків: {e}")
+    if speakers_awake():
+        try:
+            set_speakers_awake(False)
+            done.append("«динаміки не засинають» вимкнено")
+        except Exception as e:  # noqa: BLE001
+            left.append(f"«динаміки не засинають»: {e}")
+    return done, left
 
 
 def restart_audio():

@@ -11,7 +11,7 @@ import { ActionButton, AToggle, Note } from "./widgets";
 const ue5EnableGame = callable<[appid: string], { ok: boolean; error?: string }>("ue5_enable_game");
 
 /** Загальний перемикач «UE5 твік» (settings.ue5_tweak) і під ним — позначка гри, що падала. */
-export function Ue5Section({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
+export function Ue5Section({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<unknown> }) {
   return (
     <>
       <AToggle

@@ -1,0 +1,99 @@
+name: Release AutoFPS
+# Стабільний реліз: тег vX.Y.Z (напр. v1.0.0) на коміті в main, version у package.json — та сама.
+#   git tag -a v1.0.0 -m "AutoFPS 1.0.0" <коміт> && git push origin v1.0.0
+# Публікує не-pre-release з AutoFPS.zip, AutoFPS.zip.sha256 і нотатками з розділу CHANGELOG.md.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Наявний тег стабільного релізу (напр. v1.0.0)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      ver: ${{ steps.ver.outputs.ver }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Тег = версія з package.json
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER=$(node -p "require('./package.json').version")
+          if ! echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Тег $TAG — не стабільний (потрібно vX.Y.Z)"; exit 1
+          fi
+          if [ "$TAG" != "v$VER" ]; then
+            echo "::error::Тег $TAG, а в package.json version $VER — підніми версію або постав правильний тег"; exit 1
+          fi
+          if ! grep -q "^## \[$VER\]" CHANGELOG.md; then
+            echo "::error::У CHANGELOG.md немає розділу «## [$VER]»"; exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+      - name: Перевірки (pyflakes, bash -n, автотести)
+        run: |
+          pip install -q pyflakes
+          python3 -m pyflakes main.py defaults/bin/*.py tests/*.py
+          bash -n defaults/bin/autofps
+          # тести — з тимчасовою домашньою текою (і tests/_home.py ізолює кожен прогін); test_zz_home_guard
+          # перевіряє, що справжні ~/.config/autofps і ~/.cache/autofps не змінились
+          HOME="$(mktemp -d)" python3 -m unittest discover -s tests -v
+      - name: Тести інтерфейсу (vitest)
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+      - name: Збірка (без номера збірки — стабільний реліз)
+        run: bash build.sh
+      - name: Контрольна сума й нотатки
+        run: |
+          sha256sum AutoFPS.zip | tee AutoFPS.zip.sha256
+          VER="${{ steps.ver.outputs.ver }}"
+          awk -v v="## [$VER]" 'index($0, v) == 1 {on = 1; next} on && /^## / {exit} on {print}' CHANGELOG.md > notes.md
+          {
+            echo ""
+            echo "---"
+            echo "Встановлення: Decky → ⚙ → Режим розробника → Developer → Install Plugin from URL (посилання на AutoFPS.zip нижче) або Install Plugin from Zip."
+            echo "Оновлення з AutoFPS: Сервіс → Оновлення → Перевірити оновлення."
+            echo ""
+            echo "SHA-256 (AutoFPS.zip): \`$(cut -d' ' -f1 AutoFPS.zip.sha256)\`"
+          } >> notes.md
+          unzip -l AutoFPS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            AutoFPS.zip
+            AutoFPS.zip.sha256
+            notes.md
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Стабільний реліз
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${{ needs.build.outputs.tag }}"
+          gh release create "$TAG" AutoFPS.zip AutoFPS.zip.sha256 --verify-tag --latest \
+            --title "AutoFPS ${{ needs.build.outputs.ver }}" --notes-file notes.md

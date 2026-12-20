@@ -22,7 +22,7 @@ export function ProfileCard({ st }: { st: Status }) {
     >
       <Check color={C.accent} size={26} />
       <div style={{ minWidth: 0 }}>
-        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 8px", alignItems: "center" }}>
           <div style={{ fontSize: "15px", fontWeight: 800, textTransform: "uppercase" }}>{title}</div>
           <div
             style={{

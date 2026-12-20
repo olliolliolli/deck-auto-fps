@@ -26,6 +26,8 @@ for _p in (os.path.join(_PLUGIN_DIR, "bin"), os.path.join(_PLUGIN_DIR, "defaults
     if os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
 import autofps_common as C  # noqa: E402
+# 1.0: домашня тека — ДО імпорту решти модулів: mako / nexus рахують свої шляхи від C.HOME уже при імпорті
+C.set_home(decky.DECKY_USER_HOME)
 import fsr_common as F  # noqa: E402
 import power as P  # noqa: E402
 import hlx as H  # noqa: E402
@@ -36,7 +38,6 @@ import shortcuts as SC  # noqa: E402
 import idle as IDLE  # noqa: E402
 import nexus as NX  # noqa: E402
 
-C.set_home(decky.DECKY_USER_HOME)
 HOME = C.HOME
 CFG_DIR, CACHE_DIR, LOG_DIR = C.CFG_DIR, C.CACHE_DIR, C.LOG_DIR
 CURRENT_FILE, SETTINGS_FILE, GAMES_FILE = C.CURRENT_FILE, C.SETTINGS_FILE, C.GAMES_FILE
@@ -94,22 +95,52 @@ LAUNCH_OPTION = "~/.local/bin/autofps-launch %command%"
 
 def install_launcher():
     """Стабільний лаунчер у домашній теці (не залежить від назви теки плагіна і прав).
-    Якщо плагін видалять — гра все одно запуститься як звичайно."""
+    Якщо плагін видалять — гра все одно запуститься як звичайно.
+    1.0: шлях — через shlex.quote ($ і ` у JSON-рядку bash розкрив би); обгортка з синтаксичною помилкою чи
+    недописана (оновлення плагіна саме розпаковується) — гра стартує без неї; запис атомарний."""
     real = os.path.join(_PLUGIN_DIR, "bin", "autofps")
-    text = (
-        "#!/bin/bash\n"
-        "# AutoFPS launcher (створено плагіном AutoFPS)\n"
-        f'REAL={json.dumps(real)}\n'
-        'if [ -f "$REAL" ]; then exec bash "$REAL" "$@"; fi\n'
-        'exec "$@"\n'
-    )
+    text = launcher_text(real)
     os.makedirs(os.path.dirname(LAUNCHER), exist_ok=True)
     if _read(LAUNCHER) != text.strip():
-        with open(LAUNCHER, "w", encoding="utf-8") as f:
+        tmp = f"{LAUNCHER}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, LAUNCHER)
     os.chmod(LAUNCHER, 0o755)
 
+
+def launcher_text(real):
+    import shlex
+    return (
+        "#!/bin/bash\n"
+        "# AutoFPS launcher (створено плагіном AutoFPS)\n"
+        f"REAL={shlex.quote(real)}\n"
+        'if [ -f "$REAL" ] && bash -n "$REAL" 2>/dev/null; then exec bash "$REAL" "$@"; fi\n'
+        'exec "$@"\n'
+    )
+
 _read, _load_json, _save_json = C.read_text, C.load_json, C.save_json
+_JSON_CACHE = {}
+
+
+def _load_json_cached(path, default):
+    """1.0: JSON, що читається часто (статус меню щосекунди, tick), — заново лише якщо змінився файл (mtime, розмір, inode).
+    Повертає СПІЛЬНИЙ об'єкт: лише для читання (змінювати — копію)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        _JSON_CACHE.pop(path, None)
+        return default
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)   # st_ino: атомарна заміна (os.replace) тим самим розміром за той самий тік
+    c = _JSON_CACHE.get(path)
+    if c is not None and c[0] == sig:
+        return c[1]
+    data = _load_json(path, None)
+    if data is None:
+        return default
+    _JSON_CACHE[path] = (sig, data)
+    return data
 percentile, detect_device, window_stats = C.percentile, C.detect_device, C.window_stats
 
 
@@ -204,6 +235,7 @@ DEFAULT_SETTINGS = {
     "lowres_for_quality": False,       # екран 1080p+: пробувати рендер ≈HD, якщо так графіка вища
     "quiet": "max_quiet",      # тихий режим: off | quiet (стеля «Продуктивний» без турбо, APU ≤ 80 °C)
                                # | max_quiet (стеля «Збалансований» без турбо, APU ≤ 75 °C)
+    "update_channel": "stable",  # оновлення AutoFPS: stable (релізи vX.Y.Z) | test (ще й збірки з main)
 }
 
 # Ключі прибраних функцій: Lossless (fg_*), профілі спільноти, LAVD, старий OptiScaler / міст FSR2→FSR4.
@@ -211,6 +243,53 @@ DEFAULT_SETTINGS = {
 REMOVED_SETTINGS = ("fg_min_base", "fg_allow_3x", "fg_flow_scale", "fg_performance_mode", "fg_low_latency",
                     "fps_counts_generated", "community_profiles", "lavd_ab", "opti_upscaler", "opti_method",
                     "opti_gpu_arch", "opti_fg", "ref_sharpness", "bridge_version")
+
+
+_FPS_MODES = ("auto", "vrr")
+SETTING_CHOICES = {
+    "mode": _FPS_MODES, "bat_mode": ("same",) + _FPS_MODES, "ac_mode": ("same",) + _FPS_MODES,
+    "auto_tdp": ("battery", "always", "off"), "fg_tool": ("mako", "none"), "fg_mode": ("external",),
+    "quality_target": ("auto",), "quiet": C.QUIET_MODES, "update_channel": ("stable", "test"),
+}
+SETTING_DIGITS = {"mode": (15, 240), "bat_mode": (15, 240), "ac_mode": (15, 240), "quality_target": (20, 120)}
+SETTING_RANGE = {"headroom": (0.5, 1.0), "drop_ratio": (0.5, 1.0), "warmup_s": (0, 600), "probe_s": (5, 600),
+                 "tv_max_height": (480, 4320)}
+
+
+def setting_value(key, value):
+    """1.0: (допустиме?, нормалізоване значення) для налаштування за типом у DEFAULT_SETTINGS: bool — так/ні,
+    числа — у межах, рядки — зі списку або число FPS у межах (рядком, як надсилає інтерфейс)."""
+    default = DEFAULT_SETTINGS.get(key)
+    if isinstance(default, bool):
+        if isinstance(value, bool):
+            return True, value
+        if isinstance(value, int) and value in (0, 1):
+            return True, bool(value)
+        return False, value
+    if isinstance(default, (int, float)):
+        if isinstance(value, bool):
+            return False, value
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return False, value
+        lo, hi = SETTING_RANGE.get(key, (float("-inf"), float("inf")))
+        if not lo <= v <= hi:
+            return False, value
+        return True, (int(v) if isinstance(default, int) and v == int(v) else v)
+    if isinstance(default, str):
+        if isinstance(value, bool):
+            return False, value
+        v = str(value).strip() if isinstance(value, (str, int)) else None
+        if v is None:
+            return False, value
+        if v in SETTING_CHOICES.get(key, (v,) if key not in SETTING_DIGITS else ()):
+            return True, v
+        if key in SETTING_DIGITS and v.isdigit():
+            lo, hi = SETTING_DIGITS[key]
+            return (lo <= int(v) <= hi), str(int(v))
+        return False, value
+    return True, value
 
 
 def best_refresh(device, out_fps):
@@ -238,13 +317,26 @@ def _clean_env():
     return env
 
 
+_X_DEADLINE = [None]     # 1.0: спільний дедлайн (time.monotonic) для xprop під час вивантаження плагіна
+
+
+def _x_timeout():
+    t = 1.5
+    if _X_DEADLINE[0] is not None:
+        t = min(t, _X_DEADLINE[0] - time.monotonic())
+    return t
+
+
 def get_root_atoms(*names):
     """Значення атомів gamescope з кореневого вікна: {назва: int}."""
     xprop = shutil.which("xprop") or "/usr/bin/xprop"
     out = {}
+    t = _x_timeout()
+    if t <= 0.05:
+        return out
     try:
         r = subprocess.run([xprop, "-root", *names], env=_clean_env(), capture_output=True,
-                           text=True, timeout=1.5)
+                           text=True, timeout=t)
         for line in r.stdout.splitlines():
             m = re.match(r"^(\w+)\(CARDINAL\) = (\d+)", line)
             if m:
@@ -266,9 +358,13 @@ def tv_profile(base, hz, vrr):
 def set_root_atom(name, value):
     xprop = shutil.which("xprop") or "/usr/bin/xprop"
     cmd = [xprop, "-root", "-f", name, "32c", "-set", name, str(int(value))]
+    t = _x_timeout()
+    if t <= 0.05:
+        decky.logger.warning(f"xprop {name}: час на повернення вийшов")
+        return False
     try:
         r = subprocess.run(cmd, env=_clean_env(), capture_output=True,
-                           text=True, timeout=1.5)
+                           text=True, timeout=t)
         if r.returncode != 0:
             decky.logger.warning(f"xprop {name}={value}: {r.stderr.strip()}")
             return False
@@ -344,7 +440,9 @@ class LogReader:
         self.offset = 0
         self.cols = None
         self.buf = ""
-        self.hw = []      # [(частота GPU МГц, частота CPU МГц, навантаження GPU %)] — забирає _tick
+        self.hw = []      # [(частота GPU МГц, частота CPU МГц, навантаження GPU %, частота пам'яті МГц)] — забирає _tick
+        self.clk_hist = {}    # 1.0: частота GPU (крок 50 МГц) → рядків за сесію
+        self.mclk_hist = {}   # 1.0: частота відеопам'яті (gpu_mem_clock) → рядків за сесію
         self.swap_min = None  # підкачка (ГБ) за сесію: мінімум і пік — гра вичерпала пам'ять?
         self.swap_peak = 0.0
         self.swap_vals = []   # проріджені значення підкачки — медіана за сесію
@@ -482,7 +580,15 @@ class LogReader:
                 self.last_raw = raw
                 clk = float(parts[self.cols["gpu_core_clock"]]) if "gpu_core_clock" in self.cols else None
                 cpu = float(parts[self.cols["cpu_mhz"]]) if "cpu_mhz" in self.cols else None
-                self.hw.append((clk, cpu, gpu))
+                mclk = float(parts[self.cols["gpu_mem_clock"]]) if "gpu_mem_clock" in self.cols else None
+                self.hw.append((clk, cpu, gpu, mclk))
+                # 1.0: розподіл частот GPU і пам'яті за сесію (діагностика «легка гра на найнижчих частотах»)
+                if clk:
+                    k = int(round(clk / 50.0) * 50)
+                    self.clk_hist[k] = self.clk_hist.get(k, 0) + 1
+                if mclk:
+                    k = int(round(mclk))
+                    self.mclk_hist[k] = self.mclk_hist.get(k, 0) + 1
         except (ValueError, IndexError, KeyError):
             return
 
@@ -522,6 +628,7 @@ class Plugin:
         os.makedirs(PROFILES_DIR, exist_ok=True)
         self._log_handler = _own_log_setup()
         C.lock_log = decky.logger.warning          # проблеми із замком tune.json — у журнал плагіна
+        C.bad_log = decky.logger.warning           # 1.0: пошкоджені файли налаштувань (копія .bad) — теж
         self.device = detect_device()
         existed = os.path.exists(SETTINGS_FILE)
         saved = _load_json(SETTINGS_FILE, None)
@@ -533,21 +640,26 @@ class Plugin:
                 pass
         first = first_run_settings(self.device) if fresh else {}
         self.settings = {**DEFAULT_SETTINGS, **first, **(saved if not fresh else {})}
+        # 1.0: недопустимі значення у файлі — типові (mode "abc" інакше ламав кожен тік); бракує ключів — дописати
+        # (обгортка читає settings.json без DEFAULT_SETTINGS: lowres_for_quality там інакше вважався True)
+        bad = {k: self.settings[k] for k in DEFAULT_SETTINGS if not setting_value(k, self.settings[k])[0]}
+        for k in bad:
+            self.settings[k] = DEFAULT_SETTINGS[k]
+        if bad:
+            decky.logger.warning(f"налаштування: недопустимі значення замінено типовими: {bad}")
+        # 1.0: до 1.0 AutoFPS оновлювався тестовими збірками (vX.Y.Z-bN); тепер типовий канал — стабільний.
+        # Гравець стояв на тестових — один рядок у «Останні дії», як їх увімкнути (без тосту)
+        channel_note = not fresh and "update_channel" not in saved and self._was_test_install()
+        if not fresh and (bad or any(k not in saved for k in DEFAULT_SETTINGS)):
+            _save_json(SETTINGS_FILE, self.settings)
+        stale = C.stale_game_profiles()
+        if stale:
+            decky.logger.info(f"окремі налаштування ігор (game_settings.json, до 0.87) більше не діють: {stale}")
         if fresh:
             _save_json(SETTINGS_FILE, self.settings)
             decky.logger.info(("налаштування пошкоджені (копія .bad) — " if existed else "перше встановлення: ")
                               + f"перевірений набір {first}")
-        try:   # «лише читання» вимкнено (загально чи для гри) — повернути запис заблокованим файлам
-            with _tune_lock():
-                tune = _load_json(TUNE_FILE, {})
-                for k, e in tune.items():
-                    if isinstance(e, dict) and e.get("locked") and not e.get("force_ini") and not e.get("rule_lock") \
-                            and not C.settings_for(k.split(":")[0], dict(self.settings)).get("lock_config", False):
-                        C.unlock_files(e.pop("locked"))
-                        decky.logger.info(f"знято «лише читання»: {k}")
-                _save_json(TUNE_FILE, tune)
-        except Exception as e:  # noqa: BLE001
-            decky.logger.warning(f"unlock: {e}")
+        self._unlock_on_start()
         # 0.87: міграції часів до 0.66 (Lossless, старі режими живлення) прибрано — їхні прапорці
         # (fg_external_migrated, power_v2, ui_v3, mako_only, vrr_migrated…) лишаються в settings.json.
         # Ключі прибраних функцій — геть із settings.json (разово, при першому старті 0.87)
@@ -579,7 +691,8 @@ class Plugin:
             os.remove(os.path.join(CACHE_DIR, "steamui_mem.log"))   # постійний журнал пам'яті Steam прибрано в 0.87
         except OSError:
             pass
-        self.games = _load_json(GAMES_FILE, {})
+        # 1.0: пошкоджений / не-словник (null) — load_json уже зробив копію .bad; записи-не-словники — геть
+        self.games = {k: v for k, v in (_load_json(GAMES_FILE, {}) or {}).items() if isinstance(v, dict)}
         self.quiet_steam = {str(a) for a in (_load_json(C.QUIET_STEAM_FILE, []) or [])}
         if not self.settings.get("tdp_w_ac_clean"):
             # до 0.87 вати писались і на зарядці (це не споживання системи) — прибрати ці заміри
@@ -602,7 +715,6 @@ class Plugin:
             self.pw = P.PowerCtl(self.device, decky.logger.info)
             P.PowerCtl.spl = _load_spl(os.path.join(CFG_DIR, "spl.json"))
             self.gc = P.GpuClock(self.pw.tdp, decky.logger.info)
-            self._restore_after_restart()
         await asyncio.get_event_loop().run_in_executor(None, init_power)
         decky.logger.info(f"частота GPU: {'%s–%s МГц' % (self.gc.min, self.gc.max) if self.gc.available else self.gc.error}")
         self.telemetry = {}
@@ -611,6 +723,11 @@ class Plugin:
         self._reset_game_state()
         self.last_appid = None
         self.events = []
+        if channel_note:
+            self.events.append({"t": int(time.time()), "title": "AutoFPS: оновлення",
+                                "body": "Тепер AutoFPS пропонує лише стабільні релізи. Тестові збірки з main — "
+                                        "«Сервіс» → «Оновлення» → «Тестові збірки»"})
+            decky.logger.info("канал оновлень: стабільний (до 1.0 стояли тестові збірки) — підказка в «Останні дії»")
         self.loop = asyncio.get_event_loop()
         import concurrent.futures
         self.io = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="afps-io")
@@ -621,27 +738,78 @@ class Plugin:
         self.qam_t = 0.0
         self.last_crash_t = int(time.time())
         self.last_rollback_t = int(time.time())
+        self._write_flags()
+        decky.logger.info(f"AutoFPS started on {self.device['label']}")
+        # 1.0: встановлення / оновлення — Decky перезапускає плагін двічі за ~1 с (started → Unloaded → started).
+        # Усе, що змінює систему (повернення живлення після перезапуску, лаунчер, прибирання, урок обірваної сесії,
+        # цикл стеження), — через START_DELAY_S і лише якщо цей екземпляр ще живий
+        self.task = asyncio.get_event_loop().create_task(self._run())
+        self._hotplug_start()
+
+    START_DELAY_S = 2.0
+
+    async def _run(self):
+        await asyncio.sleep(self.START_DELAY_S)
+        if getattr(self, "stopping", False):
+            return
         try:
-            install_launcher()
+            if not await self._start_deferred():
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            decky.logger.exception("старт (відкладена частина)")   # стеження за грою — однаково запускаємо
+        await self._loop()
+
+    async def _start_deferred(self):
+        """Друга половина старту (після START_DELAY_S). False — плагін уже вивантажують."""
+        def job():
+            if getattr(self, "stopping", False):
+                return
+            self._restore_after_restart()
+            try:
+                install_launcher()
+            except Exception as e:  # noqa: BLE001
+                decky.logger.error(f"launcher install failed: {e}")
+        try:
+            await self.loop.run_in_executor(None, job)
         except Exception as e:  # noqa: BLE001
-            decky.logger.error(f"launcher install failed: {e}")
+            decky.logger.warning(f"старт: {e!r}")
+        if getattr(self, "stopping", False):
+            return False
         if getattr(self, "disp_orig", None) is not None and not self._detect_game():
             # плагін перезапустився вже після гри — наш ліміт ще стоїть у меню Steam: повернути
-            cur = get_root_atoms("GAMESCOPE_FPS_LIMIT", "GAMESCOPE_VRR_ENABLED")
-            self.applied_limit = cur.get("GAMESCOPE_FPS_LIMIT")
-            self.applied_vrr = cur.get("GAMESCOPE_VRR_ENABLED")
-            self._restore_display()
-        self._write_flags()
-        # плагіни HelixSR / Decky LSFG-VK видалено — прибрати їхні залишки; старий OptiScaler AutoFPS
-        # (до 0.87) — повернути оригінали ігор (у фоні, раз на старт)
+            def disp():
+                cur = get_root_atoms("GAMESCOPE_FPS_LIMIT", "GAMESCOPE_VRR_ENABLED")
+                self.applied_limit = cur.get("GAMESCOPE_FPS_LIMIT")
+                self.applied_vrr = cur.get("GAMESCOPE_VRR_ENABLED")
+                self._on_loop(self._restore_display)
+            self._run_io(disp)
+        # наш FSR 4 Lite у видалених зі Steam іграх — прибрати (у фоні, раз на старт). Залишки чужих
+        # плагінів (HelixSR / Decky LSFG-VK) — лише кнопкою (foreign_leftovers / foreign_cleanup), 1.0
         self.loop.call_later(10, lambda: None if getattr(self, "stopping", False)
                              else self._cleanup_pool.submit(self._cleanup_leftovers))
         # сесія гри обірвалась без виходу (зависання → примусове перезавантаження): current.json лишився —
         # урок і тост (у потоці: читання файлів і рушія гри не в циклі подій)
         self.loop.run_in_executor(None, self._stale_session_safe)
-        decky.logger.info(f"AutoFPS started on {self.device['label']}")
-        self.task = asyncio.get_event_loop().create_task(self._loop())
-        self._hotplug_start()
+        return True
+
+    def _unlock_on_start(self):
+        """Старт: «лише читання» вимкнено (загально чи для гри) — повернути запис заблокованим файлам."""
+        try:   # «лише читання» вимкнено (загально чи для гри) — повернути запис заблокованим файлам
+            with _tune_lock():
+                tune = _load_json(TUNE_FILE, {})
+                changed = False
+                for k, e in tune.items():
+                    if isinstance(e, dict) and e.get("locked") and not e.get("force_ini") and not e.get("rule_lock") \
+                            and not C.settings_for(k.split(":")[0], dict(self.settings)).get("lock_config", False):
+                        C.unlock_files(e.pop("locked"))
+                        decky.logger.info(f"знято «лише читання»: {k}")
+                        changed = True
+                if changed:                      # 1.0: без змін — не перезаписуємо (обгортка могла саме писати)
+                    _save_json(TUNE_FILE, tune)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"unlock: {e}")
 
     async def _unload(self):
         if getattr(self, "task", None):
@@ -656,11 +824,16 @@ class Plugin:
             watch.shutdown(wait=False, cancel_futures=True)
         io, self.io = getattr(self, "io", None), None
         if io is not None:
-            io.shutdown(wait=True)              # спершу — усе з черги (порядок FIFO)
-        self._boost_end()                       # тепер синхронно (Decky дає ~5 с до SIGKILL)
-        self._restore_display()
-        self._tdp_restore()
-        self._gpu_restore()
+            # 1.0: не чекаємо черги — задача, що висить на steamosctl / xprop (gamescope завис), інакше з'їдала весь
+            # час до SIGKILL, і профіль лишався «Продуктивний + турбо». Поточна задача перевіряє self.stopping
+            io.shutdown(wait=False, cancel_futures=True)
+        self._restore_all_sync()
+        idle_in = getattr(self, "idle_in", None)
+        if idle_in is not None:
+            try:
+                idle_in.close()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             ex = getattr(self.loop, "_default_executor", None)
             if ex is not None:
@@ -674,6 +847,33 @@ class Plugin:
                 h.close()
             except Exception:  # noqa: BLE001
                 pass
+
+    UNLOAD_BUDGET_S = 3.0   # Decky вбиває плагін через ~5 с після вивантаження
+
+    def _restore_all_sync(self, budget=None):
+        """Синхронно (черга io вже закрита) повернути живлення, частоту GPU, турбо й екран — за спільний дедлайн:
+        кожен steamosctl / xprop обрізається до залишку часу. Порядок — від найважливішого (живлення гріє)."""
+        budget = self.UNLOAD_BUDGET_S if budget is None else budget
+        end = time.monotonic() + budget
+        P.Tdp.deadline = _X_DEADLINE[0] = end
+
+        def run():
+            for name, fn in (("живлення", self._tdp_restore), ("частота GPU", self._gpu_restore),
+                             ("турбо", self._boost_end), ("екран", self._restore_display)):
+                if time.monotonic() >= end:
+                    decky.logger.warning(f"вивантаження: не встиг повернути — {name}")
+                    continue
+                try:
+                    fn()
+                except Exception as e:  # noqa: BLE001
+                    decky.logger.warning(f"вивантаження ({name}): {e!r}")
+        import threading
+        t = threading.Thread(target=run, name="afps-unload", daemon=True)
+        t.start()
+        t.join(max(0.1, budget + 0.3))
+        if t.is_alive():
+            decky.logger.warning("вивантаження: повернення не завершилось вчасно")
+        P.Tdp.deadline = _X_DEADLINE[0] = None
 
     async def _uninstall(self):
         # Decky кличе це й при оновленні — уже після _unload (executor закрито): лише синхронно
@@ -816,6 +1016,34 @@ class Plugin:
         self.sm_t = self.sm_level_t = self.sm_power_t = self.fg_adv_t = 0.0
         self.sm_drops = 0
         self.fg_advised, self.fg_advice_text = set(), ""
+        # 1.0: решта стану сесії — до цього переходила з попередньої гри (tm_gpu: навантаження GPU замірів графіки
+        # попередньої гри псувало вузьке місце, драбину й тихий режим наступної)
+        self.tm_gpu = []
+        self.mon_avgs = []
+        self.cool_since = 0
+        self.tdp_check_t = self.fg_watch_t = self.sm_mon_t = self.applied_t = 0.0
+        self.tdp_gpu = None
+        self.tdp_good = self.tdp_edge = 0
+        self.mako_cap_t, self.mako_cap_tries = 0.0, 0
+        self.mango_deferred = False
+        self.idle_back_t = 0.0
+        self.game_update = None
+        self.mako_share = EN.MakoShare()   # частка MAKO рахується з різниці замірів — не з процесів попередньої гри
+        self.probe_empty = 0         # 1.0: заміри без даних FPS поспіль (MangoHud не пише журнал)
+        # 1.0: легка гра йде ривками на найнижчих частотах — «стабільний рівень» (живлення / частота GPU)
+        self.stab_pw = None          # нижня межа живлення (ключ сходинки): тихіше не йдемо, доки діє
+        self.stab_gpu = None         # фіксована помірна частота GPU, яку зараз тримаємо (МГц)
+        self.stab_gpu_want = None    # частота зі збереженого рівня — поставити, щойно гра на рівні
+        self.stab_gpu_t = 0.0
+        self.stab_gpu_block = False  # фіксація душила процесор — у цій грі без неї
+        self.stab_probe = None       # повторна перевірка: збережений рівень, з якого пішли на сходинку нижче
+        self.stab_from = None        # сходинка, на якій ривки побачили вперше (нижче — «без підтримки»)
+        self.stab_steps = 0          # кроків угору в цій сесії
+        self.stab_t = self.stab_eval_t = 0.0
+        self.stab_toasted = False
+        self.stab_top_noted = False
+        self.sess_gpu_all = []       # навантаження GPU 10-с вікон чистої гри (і з фіксованим лімітом) — радник
+        self.resumed = False          # 1.0: плагін перезапустився посеред гри — сесію підхоплено
 
     def _restore_display(self):
         """Ліміт FPS / VRR — як було до гри, але лише якщо там і досі наше значення (Steam чи
@@ -1036,8 +1264,9 @@ class Plugin:
                           + (f" — {msg}" if msg else ""))
         return msg
 
-    def _lessons_end(self):
-        """Після гри: як вона закінчилась (last_exit.json обгортки + звіти UE + systemd-coredump) → уроки."""
+    def _lessons_end(self, switch=False):
+        """Після гри: як вона закінчилась (last_exit.json обгортки + звіти UE + systemd-coredump) → уроки.
+        switch — процес гри змінився (гра перезапустила себе): без кінця сесії від обгортки — без уроку (невідомо)."""
         if not self.appid:
             return
         appid, started, cur = str(self.appid), float(self.game_started), dict(self.cur_info or {})
@@ -1051,6 +1280,9 @@ class Plugin:
             try:
                 ex = self._last_exit_for(appid, started, str(cur.get("session") or ""))
                 signals = sorted((getattr(self, "_end_flags", {}) or {}).pop((appid, int(started)), set()))
+                if not ex and switch:
+                    decky.logger.info(f"уроки: {appid} — процес гри змінився без кінця сесії обгортки, не записую")
+                    return
                 if not ex:
                     signals.append("abnormal_end")      # обгортка не дописала кінець сесії
                     # current.json цієї сесії лишився (обгортку вбили) — прибрати, інакше на старті плагіна
@@ -1245,15 +1477,6 @@ class Plugin:
             C.save_json_durable(_gtt_hits_file(), d)
 
     @classmethod
-    def _gtt_marked(cls, appid):
-        """Гра хоч раз доходила до ліміту відеопам'яті (gtt_hits.json або позначка в tune.json)."""
-        if cls._gtt_hits(appid):
-            return True
-        tune = _load_json(TUNE_FILE, {}) or {}
-        return any(str(k).split(":")[0] == str(appid) and isinstance(e, dict) and e.get("gtt_hit")
-                   for k, e in tune.items())
-
-    @classmethod
     def _gtt_hit_since(cls, appid, started):
         """Позначка GTT цієї сесії (або пізніше): gtt_hits.json (0.95, незалежно від рушія) або tune.json."""
         try:
@@ -1333,8 +1556,8 @@ class Plugin:
             decky.logger.warning(f"version health: {e!r}")
 
     def _report_rollback(self):
-        rb = _load_json(os.path.join(CACHE_DIR, "last_rollback.json"), None)
-        if not rb or int(rb.get("t", 0)) <= getattr(self, "last_rollback_t", 0):
+        rb = _load_json_cached(os.path.join(CACHE_DIR, "last_rollback.json"), None)   # щосекунди — з кешу за mtime
+        if not isinstance(rb, dict) or int(rb.get("t", 0)) <= getattr(self, "last_rollback_t", 0):
             return
         self.last_rollback_t = int(rb["t"])
         n = len(rb.get("files") or [])
@@ -1488,7 +1711,8 @@ class Plugin:
         try:
             import ue_tweaks as UE
             a = str(self._profile_app(appid) or "")
-            return bool(a and (_load_json(UE.STATE_FILE, {}).get(a) or {}).get("crashed"))
+            st = _load_json_cached(UE.STATE_FILE, {}) if a else {}
+            return bool(a and isinstance(st, dict) and (st.get(a) or {}).get("crashed"))
         except Exception:  # noqa: BLE001
             return False
 
@@ -1630,6 +1854,8 @@ class Plugin:
                 snap = get_root_atoms("GAMESCOPE_FPS_LIMIT", "GAMESCOPE_VRR_ENABLED") or {}
                 self._disp_snap = snap
                 self._remember_orig("display", snap)
+            if getattr(self, "stopping", False):
+                return                              # 1.0: плагін вивантажують — ліміт уже повертають
             if apply_display(dev, limit, refresh, vrr=vrr) is False:
                 self._on_loop(self._display_failed)
         self._run_io(job)
@@ -1738,14 +1964,26 @@ class Plugin:
                              f"FSR 4 Lite прибрано з {len(gone)} видалених зі Steam ігор: {', '.join(gone)[:80]}")
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"залишки видалених ігор: {e!r}")
+
+    async def foreign_leftovers(self):
+        """Залишки видалених плагінів HelixSR-Decky / Decky LSFG-VK і бекап файлів HelixSR — для кнопки
+        «Прибрати залишки». Нічого не змінює: {"ok", "items": [{"id", "title", "mb", "paths", "note"}]}."""
         try:
-            gone = H.cleanup_leftovers(decky.logger.info,
-                                       game_running=self.appid is not None or self._detect_game() is not None)
-            if gone:
-                self._notify("AutoFPS: прибрано залишки",
-                             f"Після видалених плагінів HelixSR / Lossless прибрано {len(gone)} тек і файлів")
+            return {"ok": True, "items": await self._blocking(H.foreign_leftovers)}
         except Exception as e:  # noqa: BLE001
-            decky.logger.warning(f"прибирання залишків: {e!r}")
+            decky.logger.warning(f"foreign_leftovers: {e!r}")
+            return {"ok": False, "items": [], "error": str(e)}
+
+    async def foreign_cleanup(self, ids):
+        """Прибрати вибрані гравцем залишки (id з foreign_leftovers): {"ok", "removed": [шляхи], "errors": []}."""
+        def run():
+            running = self.appid is not None or self._detect_game() is not None
+            return H.foreign_cleanup(list(ids or []), decky.logger.info, running)
+        try:
+            return await self._blocking(run)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"foreign_cleanup: {e!r}")
+            return {"ok": False, "removed": [], "errors": [str(e)]}
 
     def _write_flags(self):
         """Прапорці для обгортки запуску (bash не читає JSON): ~/.config/autofps/no_deck_mode."""
@@ -1848,7 +2086,15 @@ class Plugin:
                 decky.logger.info("екран: профіль консолі")
             self._save_display_vrr()
             return
-        a = get_root_atoms("GAMESCOPE_VRR_CAPABLE", "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK")
+
+        def job():                               # 1.0: xprop (до 1,5 с, gamescope може не відповідати) — у потоці io
+            a = get_root_atoms("GAMESCOPE_VRR_CAPABLE", "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK")
+            self._on_loop(lambda: self._tv_apply_atoms(base, a))
+        self._run_io(job)
+
+    def _tv_apply_atoms(self, base, a):
+        if not getattr(self, "hp_ext", None):
+            return                               # поки читали атоми, телевізор уже відключили
         hz = a.get("GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK") or 60
         vrr = bool(a.get("GAMESCOPE_VRR_CAPABLE"))
         self.device = tv_profile(base, hz, vrr)
@@ -1884,9 +2130,7 @@ class Plugin:
             return
         # 0.91: «максимально тихо» — і для наявних користувачів (вимкнути: «Режим» → «Головне»)
         self.settings["quiet"] = "max_quiet"
-        self.settings["quiet_migrated"] = True
-        _save_json(SETTINGS_FILE, self.settings)
-        eco_n = 0
+        eco_n, ok = 0, False
         try:
             # графіку підбирали на повній потужності (23 Вт + турбо) — заміри заново, вже на тихому живленні
             tune, n = _load_json(TUNE_FILE, {}), 0
@@ -1921,8 +2165,13 @@ class Plugin:
                     n += 1
             if tune:
                 _save_json(TUNE_FILE, tune)
+            ok = True
         except Exception as e:  # noqa: BLE001
             n = f"помилка {e!r}"
+        if ok:
+            # 1.0: прапорець — лише після успіху (до 1.0 ставився до міграції: збій — і вона не повторювалась)
+            self.settings["quiet_migrated"] = True
+        _save_json(SETTINGS_FILE, self.settings)
         decky.logger.info(f"тихий режим: максимально тихо (міграція 0.91), графіку заново заміряю: {n}, "
                           f"пробний економ скасовано: {eco_n}")
 
@@ -1937,33 +2186,39 @@ class Plugin:
             tune = _load_json(TUNE_FILE, {}) or {}
             marked = {str(k).split(":")[0] for k, e in tune.items() if isinstance(e, dict) and e.get("gtt_hit")}
             marked |= {str(a) for a, ts in self._gtt_hits().items() if ts}
-            d = ER._lessons()
-            fixed = []
-            for a, g in (d.get("games") or {}).items():
-                if str(a) not in marked or not isinstance(g, dict):
-                    continue
-                crash = g.get("crash") or []
-                keep = [c for c in crash if not (isinstance(c, dict) and list(c.get("sig") or []) == ["abnormal_end"])]
-                off = g.get("off") or {}
-                weak = [v for v, o in off.items() if isinstance(o, dict) and o.get("state") == "suspect"
-                        and (list(o.get("sig") or []) == ["abnormal_end"]
-                             or str(o.get("why") or "").endswith("(abnormal_end)"))]
-                if len(keep) == len(crash) and not weak:
-                    continue
-                g["crash"] = keep
-                for v in weak:
-                    off.pop(v, None)
-                if weak:
-                    g["retest"] = [v for v in (g.get("retest") or []) if v not in weak]
-                fixed.append(f"{a}: −{len(crash) - len(keep)} падінь" + (f", знято {weak}" if weak else ""))
-            if fixed:
-                C.save_json(ER.lessons_file(), d)
+            with C.json_lock(ER.lessons_file()):
+                fixed = self._migrate_hang_lessons(ER, marked)
             decky.logger.info(f"уроки: обірвані сесії ігор з відеопам'яттю біля ліміту прибрано (0.95): {fixed or '—'}")
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"міграція уроків 0.95: {e!r}")
             return
         self.settings["hang_v095"] = True
         _save_json(SETTINGS_FILE, self.settings)
+
+    @staticmethod
+    def _migrate_hang_lessons(ER, marked):
+        d = ER._lessons()
+        fixed = []
+        for a, g in (d.get("games") or {}).items():
+            if str(a) not in marked or not isinstance(g, dict):
+                continue
+            crash = g.get("crash") or []
+            keep = [c for c in crash if not (isinstance(c, dict) and list(c.get("sig") or []) == ["abnormal_end"])]
+            off = g.get("off") or {}
+            weak = [v for v, o in off.items() if isinstance(o, dict) and o.get("state") == "suspect"
+                    and (list(o.get("sig") or []) == ["abnormal_end"]
+                         or str(o.get("why") or "").endswith("(abnormal_end)"))]
+            if len(keep) == len(crash) and not weak:
+                continue
+            g["crash"] = keep
+            for v in weak:
+                off.pop(v, None)
+            if weak:
+                g["retest"] = [v for v in (g.get("retest") or []) if v not in weak]
+            fixed.append(f"{a}: −{len(crash) - len(keep)} падінь" + (f", знято {weak}" if weak else ""))
+        if fixed:
+            C.save_json(ER.lessons_file(), d)
+        return fixed
 
     def _quiet_reset_tune(self):
         """Тихий режим змінено (у потоці io): позначки «не тягне на тихому живленні» (quiet_fail, quiet_hot)
@@ -2040,7 +2295,7 @@ class Plugin:
         levels = list(getattr(self.pw, "levels", []) or [])
         q = self._quiet()
         if q == "off" or not levels:
-            return list(range(len(levels)))
+            return self._stab_allowed(list(range(len(levels))), ceil)
         cap = self._quiet_cap_index(q)
         if q == "max_quiet":
             pi = self._quiet_pair_idx()
@@ -2052,11 +2307,23 @@ class Plugin:
         out = [i for i, lv in enumerate(levels)
                if (i <= cap and not lv.get("boost"))
                or (turbo and lv.get("boost") and order.get(lv.get("profile"), 99) <= cap_rank)]
-        out = out or [0]
+        out = self._stab_allowed(out or [0], ceil)
         qc = getattr(self, "quiet_ceil", None) if ceil else None
         if qc is not None:
             out = [i for i in out if i <= qc] or out[:1]
         return out
+
+    def _stab_allowed(self, out, ceil=True):
+        """1.0: «стабільний рівень» легкої гри — нижня межа сходинок: спуск живлення, пробний спуск 0.96 і тихий режим
+        (навіть max_quiet) не опускають нижче неї, доки позначка діє. Температурна стеля тихого режиму важливіша:
+        межу вище стелі не застосовуємо."""
+        fl = self._stab_floor()
+        if fl is None or not out:
+            return out
+        qc = getattr(self, "quiet_ceil", None) if ceil else None
+        if qc is not None and fl > qc:
+            return out
+        return sorted({i for i in out if i >= fl} | {fl})
 
     def _tdp_top(self):
         """Найпотужніша дозволена сходинка: повна потужність або стеля тихого режиму."""
@@ -2474,9 +2741,36 @@ class Plugin:
 
     # ---------------- статистика сесії, справжні вати
 
+    BAT_CACHE_S = 2.0
+
+    def _battery_now(self):
+        """1.0: (вати, Вт·год, розряджається?, відсотки) батареї — з кешу, який оновлює фоновий потік (sysfs батареї
+        може «висіти» на EC — не в циклі подій). Без циклу подій (тести) — читає одразу."""
+        c = getattr(self, "_bat_cache", None)
+        now = time.monotonic()
+        loop = getattr(self, "loop", None)
+        if loop is None:
+            pw = P.battery_power()
+            c = self._bat_cache = (now, pw[0], pw[1], pw[2], P.battery_percent())
+        elif (c is None or now - c[0] > self.BAT_CACHE_S) and not getattr(self, "_bat_busy", False):
+            self._bat_busy = True
+
+            def job():
+                try:
+                    pw = P.battery_power()
+                    self._bat_cache = (time.monotonic(), pw[0], pw[1], pw[2], P.battery_percent())
+                finally:
+                    self._bat_busy = False
+            try:
+                loop.run_in_executor(None, job)
+            except RuntimeError:
+                self._bat_busy = False
+        c = c or (0.0, None, None, False, None)
+        return c[1], c[2], c[3], c[4]
+
     def _sess_record(self, ws):
         # на зарядці power_now батареї — не споживання системи (зарядка / недобір від блока): ват не пишемо
-        w, dis = (None, False) if getattr(self, "ac", False) else P.battery_power()[::2]
+        w, dis = (None, False) if getattr(self, "ac", False) else self._battery_now()[::2]
         self.sess_win = (getattr(self, "sess_win", []) + [(ws["avg"], ws["p5"], w if dis else None)])[-720:]
 
     SPL_GPU_MIN = 90       # підпис сходинки «(N Вт)»: вати APU лише під повним навантаженням GPU
@@ -2507,7 +2801,7 @@ class Plugin:
             lv = g.setdefault("tdp_apu", {}).setdefault(self._tdp_apu_key(), {})
             lv[k] = round(lv[k] * 0.7 + apu * 0.3, 1) if lv.get(k) else round(apu, 1)
         if not getattr(self, "ac", False):
-            w, _wh, dis = P.battery_power()    # на зарядці батарея не показує споживання системи
+            w, _wh, dis, _pc = self._battery_now()    # на зарядці батарея не показує споживання системи
             if dis and w is not None:
                 g = self.games.setdefault(str(self.appid), {})
                 lv = g.setdefault("tdp_w", {}).setdefault(self.tdp_key, {})
@@ -2730,12 +3024,15 @@ class Plugin:
     GTT_OK = 0.80         # сесія з піком нижче — «пам'ять у нормі» (можна повертати текстури)
     GTT_MAX_DROP = 2
     _gtt_paths = None
+    _gtt_scan_t = 0.0
+    GTT_RESCAN_S = 60     # 1.0: amdgpu ще не готовий на старті — порожній пошук повторюємо, а не кешуємо назавжди
 
     @classmethod
     def _gtt(cls):
         """(зайнято, ліміт) GTT у байтах або None (немає amdgpu)."""
-        if cls._gtt_paths is None:
+        if cls._gtt_paths is None or (not cls._gtt_paths and time.monotonic() - cls._gtt_scan_t >= cls.GTT_RESCAN_S):
             import glob
+            cls._gtt_scan_t = time.monotonic()
             cls._gtt_paths = sorted(glob.glob("/sys/class/drm/card*/device/mem_info_gtt_total"))
         for p in cls._gtt_paths:
             try:
@@ -3105,7 +3402,7 @@ class Plugin:
                 "fps": round(sorted(rec)[len(rec) // 2], 1) if rec else None,
                 "frozen_s": round(float(getattr(self.reader, "frozen_s", 0.0) or 0.0), 1),
                 "hung": bool(self.hung), "gtt_peak": round(float(self.gtt_peak or 0.0), 3),
-                "profile": prof, "temp": tel.get("temp"), **self._gpu_clk_telemetry(now)}
+                "profile": prof, "temp": tel.get("temp"), **self._gpu_clk_telemetry(now), **self._clk_stats()}
         psi0, hung = getattr(self, "psi0", None), bool(self.hung)
         comm, wpid = self._game_comm(), self.pid
 
@@ -3128,11 +3425,31 @@ class Plugin:
                 hb["soc_w"] = EN.soc_power()
             except Exception:  # noqa: BLE001
                 hb["soc_w"] = None
+            hb.update(self._plugin_usage(time.monotonic()))     # 1.0: скільки ресурсів бере сам плагін у грі
             try:
                 C.save_json_durable(_heartbeat_file(), hb)
             except OSError as e:
                 decky.logger.warning(f"heartbeat: {e!r}")
         self._watch_submit(job)
+
+    def _plugin_usage(self, mono):
+        """Ресурси процесу плагіна (resource.getrusage): CPU с усього, частка CPU з попереднього пульсу (%), пік RSS (МБ)."""
+        try:
+            import resource
+            ru = resource.getrusage(resource.RUSAGE_SELF)
+        except (ImportError, OSError, ValueError):
+            return {}
+        cpu = ru.ru_utime + ru.ru_stime
+        prev, self._ru_prev = getattr(self, "_ru_prev", None), (mono, cpu)
+        pct = round((cpu - prev[1]) / (mono - prev[0]) * 100, 2) if prev and mono > prev[0] else None
+        out = {"plugin_cpu_s": round(cpu, 1), "plugin_cpu_pct": pct,
+               "plugin_rss_peak_mb": round(ru.ru_maxrss / 1024, 1)}       # ru_maxrss на Linux — КБ
+        try:
+            with open("/proc/self/statm") as f:
+                out["plugin_rss_mb"] = round(int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2 ** 20, 1)
+        except (OSError, ValueError, IndexError, AttributeError):
+            pass
+        return out
 
     def _gpu_clk_telemetry(self, now):
         """Частота GPU під навантаженням (≥ 85 %) за останні 10 с і її падіння від максимуму за 60 с (0.96, телеметрія:
@@ -3294,7 +3611,7 @@ class Plugin:
             out = (tdp._run("get-cpu-boost-state") or "").split()
             cur = out[-1] if out else None
             target = "disabled" if want == "off" else "enabled"
-            if cur and cur != target:
+            if cur and cur != target and not getattr(self, "stopping", False):
                 self._remember_orig("boost", cur)
                 if tdp._run("set-cpu-boost-state", target) is not None:
                     self._boost_io = (target, cur)
@@ -3453,6 +3770,8 @@ class Plugin:
                 self._remember_orig("power", snap)   # на диск ДО зміни (страховка після падіння)
             elif getattr(self, "_tdp_snap", None) is None:
                 return                              # знімка немає (не прочитано) — без відкату не міняємо
+            if getattr(self, "stopping", False) or getattr(self, "_tdp_gen", 0) != gen:
+                return                              # 1.0: плагін вивантажують / уже інша сесія керування
             if pw.apply(i):
                 decky.logger.info(f"живлення → {pw.label(i)} {why}")
         self._run_io(job)
@@ -3654,6 +3973,8 @@ class Plugin:
             return
         if getattr(self, "tuning", False):
             return                          # 0.95: іде підбір графіки — сходинка тимчасова, не властивість гри
+        if self._stab_held_here():
+            return                          # 1.0: сходинку тримає «стабільний рівень», а не потреба гри у FPS
         g = self.games.setdefault(str(self.appid), {})
         key = self.tdp_key or self._tdp_saved_key()
         eco = g.get("eco") or {}
@@ -3864,6 +4185,7 @@ class Plugin:
         if self.gpu_cur is not None:
             self._gpu_set(None, "(профіль живлення змінено вручну)")
         self.gpu_state = "off"
+        self.stab_gpu = None                     # 1.0: і фіксацію «стабільного рівня» — гравець керує сам
         decky.logger.info(f"профіль змінено вручну ({cur_prof}) — не керую живленням до кінця гри")
 
     def _hot_notify(self, t):
@@ -3971,6 +4293,8 @@ class Plugin:
                                  f"Пробний спуск вдався: гра тримає {self._fps_goal_text()} і на тихішому живленні. "
                                  "Запам'ятав для цієї гри")
                     return
+                if self._stab_held_here():
+                    return                      # 1.0: нижче не пускає «стабільний рівень» — це не «найтихіше»
                 self._notify(f"AutoFPS: {self._tdp_label()}",
                              f"Гра тримає {self._fps_goal_text()} навіть на найтихішому живленні")
                 return
@@ -4043,24 +4367,6 @@ class Plugin:
         if self.phase in ("locked", "manual"):
             self._tdp_begin()   # ручний рівень FPS перезастосується в _tick сам
 
-    def _reset_measurements(self, note):
-        """Заміри FPS були хибні — скидаємо підбір графіки й живлення."""
-        with _tune_lock():
-            tune = _load_json(TUNE_FILE, {})
-            for e in tune.values():
-                if isinstance(e, dict):
-                    for k in ("last", "history", "failed", "ok", "converged", "ineffective",
-                              "native_result", "lowres_done", "track", "unreachable"):
-                        e.pop(k, None)
-                    e["note"] = note
-            _save_json(TUNE_FILE, tune)
-        for g in self.games.values():
-            if isinstance(g, dict):
-                g.pop("tdp", None)
-        _save_json(GAMES_FILE, self.games)
-        self.tdp_key = None
-        decky.logger.info(f"заміри скинуто: {note}")
-
     # ---------------- частота GPU: найнижча фіксована, з якою FPS і кадри рівні
     #
     # Після підбору живлення: замір на авто-частоті (еталон рівності кадрів), потім фіксуємо
@@ -4116,6 +4422,8 @@ class Plugin:
                 self._remember_orig("gpu", snap)
             elif getattr(self, "_gpu_snap", None) is None:
                 return
+            if getattr(self, "stopping", False):
+                return                              # 1.0: плагін вивантажують — частоту вже повертають
             if mhz is None:
                 gc.set_auto()
                 decky.logger.info(f"GPU → авто {why}")
@@ -4216,6 +4524,8 @@ class Plugin:
         return True
 
     def _gpu_tick(self, now):
+        if getattr(self, "stab_gpu", None) is not None:
+            return                              # 1.0: частоту тримає «стабільний рівень» легкої гри (_stab_tick)
         if not self._gpu_wanted():
             if self.gpu_state != "off" or self.gpu_cur is not None:
                 if self.gpu_cur is not None:
@@ -4372,6 +4682,387 @@ class Plugin:
         self.gpu_bad = self.gpu_bad + 1 if not holds else 0
         if self.gpu_bad >= 2:
             self._gpu_rescue("процесор задихається" if starved else "кадри нерівні")
+
+    # ---------------- 1.0: легка гра йде ривками на найнижчих частотах — живлення трохи вище
+    # Скарга (War in the North, 20.12): гра тримає 40 FPS з MAKO ×2, GPU зайнятий на 1–8 % і весь час на апаратному
+    # мінімумі 800 МГц, пам'ять скаче 400↔800 МГц — і ривків ~16–28/хв; на «Продуктивному» ривків немає. Драйвер AMD
+    # з обмежувачем FPS при малому навантаженні дає нерівний кадр (gitlab drm/amd #1500, #954; SteamOS 3.3 — обхід
+    # сталою частотою). Це не «не вистачає потужності» і не «графіка важка»: живлення трохи вище, по кроку на ~2 хв —
+    # турбо CPU → профіль на сходинку вгору (не вище «Продуктивний») → фіксована помірна частота GPU. Графіку й ліміт
+    # FPS не чіпаємо. Рівень запам'ятовуємо для гри (позначка з терміном) і наступний запуск стартує одразу з нього.
+    STAB_GPU_MAX = 35        # медіана навантаження GPU чистої гри нижче — гра легка
+    STAB_HELD = 0.95         # гра тримає ціль: середнє (або медіана 10-с вікон) щонайменше стільки від ліміту
+    STAB_WARM_S = 120        # перші 2 хв гри не рахуються (шейдери, підвантаження рівня)
+    STAB_MIN_S = 60          # щонайменше 60 с чистої гри на поточному рівні — 2 відрізки по 30 с
+    STAB_EVAL_S = 30
+    STAB_STEP_S = 120        # по одному кроку на ~2 хв
+    STAB_WATTS_STEP = 3      # пристрої з TDP у ватах (Steam Deck): крок — щонайменше +3 Вт
+    # Фіксована частота GPU: 1200, а якщо й далі ривки — 1500 МГц. 1100 — проміжний рівень DPM цього GPU
+    # (pp_dpm_sclk 800/1100/2700), між яким і 800 драйвер сам і перемикається; 1200 — трохи вище за нього, щоб GPU не
+    # падав у найнижчі стани і перемикань «800 → вище» посеред кадру не було. 1500 — нижня межа робочого діапазону
+    # ручної частоти плагіна (0.37.0: 1500–2300) і далеко від 2500–2700, які на Legion Go S душать CPU (SteamOS #2995).
+    # Легкій грі (GPU 1–8 % на 800 МГц) вистачає будь-якої з них — суть у сталій частоті, а не в потужності.
+    STAB_GPU_MHZ = (1200, 1500)
+    STAB_RETEST_SESS = 10    # повторна перевірка рівня (сходинка нижче) — раз на 10 сесій…
+    STAB_RETEST_DAYS = 30    # …або 30 днів (після кожного підтвердження — рідше, до ×3)
+    STAB_PROBE_MIN_S = 600   # «нижче теж рівно» — лише після ≥ 10 хв чистої гри без ривків
+    STAB_TOAST = ("Гра легка, але на найнижчих частотах консолі йде ривками — тримаю живлення трохи вище: "
+                  "плавність важливіша за 1–2 Вт")
+    ADV_GPU_MIN_N = 12       # медіана навантаження GPU сесії (радник) — щонайменше з 2 хв чистої гри
+
+    def _stab_floor(self):
+        """Індекс сходинки «стабільного рівня» (нижня межа живлення) або None."""
+        k = getattr(self, "stab_pw", None)
+        pw = getattr(self, "pw", None)
+        if not k or pw is None or not getattr(pw, "available", False):
+            return None
+        try:
+            return pw.index_of(k)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _stab_held_here(self):
+        """Поточну сходинку тримає «стабільний рівень» (вона не нижча за межу)."""
+        fl, cur = self._stab_floor(), getattr(self, "tdp_cur", None)
+        return fl is not None and cur is not None and cur <= fl
+
+    @staticmethod
+    def _stab_stutter_stable(st):
+        """Ривки стабільні: за вікно — понад STUTTER_MAX_MIN/хв і ≥ STUTTER_MIN_EVENTS помічених подій (кадри ≥ 50 мс,
+        з MAKO — ≥ 60 мс; через підкачку не рахуються), і ривки є щонайменше у 2 відрізках по 30 с поспіль (не одна
+        важка сцена чи підвантаження)."""
+        if not st or float(st.get("stutters_min") or 0.0) <= C.STUTTER_MAX_MIN \
+                or int(st.get("events") or 0) < C.STUTTER_MIN_EVENTS:
+            return False
+        run = best = 0
+        for c in st.get("chunks") or []:
+            run = run + 1 if int(c.get("events") or 0) >= 1 else 0
+            best = max(best, run)
+        return best >= 2
+
+    def _stab_light(self, st, since, need_stutter=True, target=None):
+        """Легка гра, що тримає ціль, але йде ривками: GPU майже вільний (медіана чистих 10-с вікон < STAB_GPU_MAX),
+        середнє (або медіана вікон — довгі кадри тягнуть середнє вниз) ≥ STAB_HELD цілі, ривки стабільні
+        (need_stutter), не пам'ять / GTT, не завмирання. Повертає {gpu, fps, stut} або None."""
+        r = getattr(self, "reader", None)
+        if not st or getattr(self, "hung", False) or float(getattr(r, "frozen_s", 0.0) or 0.0) > 0:
+            return None
+        tgt = float(target or getattr(self, "base", 0) or 0)
+        if tgt <= 0 or float(st.get("secs") or 0.0) < self.STAB_MIN_S:
+            return None
+        w = [x for x in getattr(self, "sm_gpu", None) or [] if x[0] >= since]
+        gpus = [x[1] for x in w if x[1] is not None]
+        if len(gpus) < 3:
+            return None
+        if self._vrr():
+            return None                          # VRR без ліміту: «тримає ціль» не визначено
+        gpu = percentile(gpus, 0.5)
+        if gpu >= self.STAB_GPU_MAX:
+            return None                          # гра навантажує GPU — це вже не «найнижчі частоти»
+        meds = [x[2] for x in w if x[2]]
+        fps = max(float(st.get("avg") or 0.0), percentile(meds, 0.5) if meds else 0.0)
+        if fps < tgt * self.STAB_HELD:
+            return None                          # не тримає ціль — інша історія (рівень FPS, графіка)
+        if need_stutter and not self._stab_stutter_stable(st):
+            return None
+        if self._mem_excuse(st):
+            return None                          # ривки від пам'яті — живлення не допоможе
+        return {"gpu": gpu, "fps": fps, "stut": float(st.get("stutters_min") or 0.0)}
+
+    def _stab_hw(self, now):
+        """(частота GPU, частота пам'яті, частота CPU) — медіани за останню хвилину, для журналу."""
+        w = [x for x in getattr(self, "gpu_hw", None) or [] if now - x[0] <= 60]
+
+        def med(i):
+            v = [x[i] for x in w if len(x) > i and x[i]]
+            return round(percentile(v, 0.5)) if v else None
+        return med(1), med(4), med(2)
+
+    def _stab_next_power(self):
+        """Сходинка живлення на крок угору для стабільності або None. Порядок сходинок профілів Lenovo: профіль без
+        турбо → той самий з турбо → наступний профіль, тож +1 — це «турбо на поточному профілі», а потім «профіль ↑».
+        Стелю max_quiet обходить (плавність важливіша за 1–2 Вт), але не вище «Продуктивний», не при перегріві
+        і не вище температурної стелі тихого режиму (APU вже гарячіший за ціль — далі лише частота GPU)."""
+        pw = getattr(self, "pw", None)
+        i = getattr(self, "tdp_cur", None)
+        if pw is None or not getattr(pw, "available", False) or self.tdp_state == "off" or i is None \
+                or getattr(self, "hot", False) or getattr(self, "thermal_owned", False):
+            return None
+        q = self._quiet()
+        t = (getattr(self, "telemetry", None) or {}).get("temp")
+        if q != "off" and t is not None and t > self.QUIET_TEMP.get(q, 99):
+            return None
+        levels = list(pw.levels)
+        if not 0 <= i < len(levels) - 1:
+            return None
+        if "watts" in levels[i]:
+            up = [j for j in range(i + 1, len(levels))
+                  if levels[j]["watts"] >= levels[i]["watts"] + self.STAB_WATTS_STEP]
+            j = up[0] if up else len(levels) - 1
+        else:
+            j = i + 1
+            order = {p: k for k, p in enumerate(P.PROFILE_ORDER)}
+            if order.get(levels[j].get("profile"), 99) > order["performance"]:
+                return None
+        qc = getattr(self, "quiet_ceil", None)
+        if qc is not None and j > qc:
+            return None
+        return j
+
+    def _stab_next_gpu(self):
+        """Наступна фіксована частота GPU зі STAB_GPU_MHZ (вища за поточну) або None."""
+        gc = getattr(self, "gc", None)
+        if gc is None or not getattr(gc, "available", False) or self.stab_gpu_block \
+                or getattr(self, "power_user", False):
+            return None
+        cur = max(int(self.stab_gpu or 0), int(getattr(self, "gpu_cur", None) or 0))
+        for mhz in self.STAB_GPU_MHZ:
+            m = int(max(gc.min, min(gc.max, mhz)))
+            if m > cur:
+                return m
+        return None
+
+    def _stab_set_gpu(self, mhz, why):
+        self.stab_gpu, self.stab_gpu_t = int(mhz), time.time()
+        self.gpu_state, self.gpu_probe_from = "stab", None      # звичайний підбір частоти — не втручається
+        self._gpu_set(int(mhz), why)
+
+    def _stab_drop_gpu(self, why):
+        if self.stab_gpu is None:
+            return
+        self.stab_gpu, self.gpu_state = None, "off"
+        self._gpu_set(None, why)
+
+    def _stab_text(self, pw_key, gpu):
+        parts = []
+        try:
+            i = self.pw.index_of(pw_key) if pw_key else None
+        except Exception:  # noqa: BLE001
+            i = None
+        if i is not None:
+            parts.append(self.pw.label(i))
+        if gpu:
+            parts.append(f"GPU {gpu} МГц")
+        return ", ".join(parts) or "без підтримки"
+
+    def _stab_tick(self, now):
+        try:
+            self._stab_tick_body(now)
+        except Exception:  # noqa: BLE001
+            decky.logger.exception("стабільність легкої гри")
+
+    def _stab_tick_body(self, now):
+        if not getattr(self, "appid", None) or self.phase not in ("locked", "manual") \
+                or getattr(self, "power_user", False):
+            return
+        self._stab_gpu_tick(now)
+        if now - self.stab_eval_t < self.STAB_EVAL_S:
+            return
+        self.stab_eval_t = now
+        if getattr(self, "idle", False) or getattr(self, "limit_user", None) is not None \
+                or getattr(self, "hung", False):
+            return
+        if now - self.game_started < self.STAB_WARM_S or now - self.stab_t < self.STAB_STEP_S:
+            return
+        since = max(self.game_started + self.STAB_WARM_S, getattr(self, "sm_level_t", 0.0),
+                    getattr(self, "sm_power_t", 0.0), self.stab_t)
+        st = self._smooth(since, span=self.SM_SPAN_S, now=now)
+        info = self._stab_light(st, since)
+        if info:
+            self._stab_step(now, info)
+
+    def _stab_gpu_tick(self, now):
+        """Частота зі збереженого рівня — щойно гра на рівні; захист «CPU-голодування»: фіксована частота, а CPU
+        ≤ GPU_CPU_STARVED МГц при GPU < 85 % у чистій грі — фіксацію знято (і в цій грі більше не ставимо)."""
+        gc = getattr(self, "gc", None)
+        if self.stab_gpu is None:
+            want = self.stab_gpu_want
+            if want and not self.stab_gpu_block and gc is not None and getattr(gc, "available", False) \
+                    and (getattr(self, "gpu_cur", None) is None or self.gpu_cur < int(want)):
+                self._stab_set_gpu(int(want), "(стабільний рівень цієї гри — фіксована помірна частота)")
+            return
+        if now - self.stab_gpu_t < self.GPU_WIN_S or now - getattr(self, "stab_guard_t", 0.0) < 5:
+            return
+        self.stab_guard_t = now
+        _clk, cpu, load = self._gpu_hw(now)
+        if not (cpu and cpu <= self.GPU_CPU_STARVED and load is not None and load < 85):
+            return
+        if not self._perf_window(now)[0]:
+            return                               # меню, завантаження, пробудження — не вирок
+        self.stab_gpu_block, self.stab_gpu_want = True, None
+        self._stab_drop_gpu(f"(CPU {cpu:.0f} МГц при GPU {load:.0f} % — фіксована частота душить процесор)")
+        self._arb_note("стабільність: фіксацію частоти GPU знято — процесор задушено", echo=False)
+
+    def _stab_step(self, now, info):
+        """Один крок «стабільного рівня» (не частіше ніж раз на STAB_STEP_S): один рядок у журнал з даними."""
+        clk, mclk, cpu = self._stab_hw(now)
+        data = (f"GPU {info['gpu']:.0f} %, частота GPU {clk or '?'} МГц, пам'яті {mclk or '?'} МГц, "
+                f"CPU {cpu or '?'} МГц, ривків ~{info['stut']:.0f}/хв")
+        self.stab_t = now
+        act = self._stab_probe_back() if self.stab_probe else self._stab_raise()
+        if not act:
+            if not self.stab_top_noted:
+                self.stab_top_noted = True
+                decky.logger.info(f"стабільність: легка гра йде ривками ({data}) — вище в межах стабільного рівня "
+                                  "нікуди; графіку й ліміт FPS не чіпаю")
+            return
+        self.stab_steps += 1
+        decky.logger.info(f"стабільність: легка гра йде ривками на найнижчих частотах ({data}) — {act}")
+        self._arb_note(f"стабільність: {act} (легка гра, ривки на найнижчих частотах)", echo=False)
+        if not self.stab_toasted:
+            self.stab_toasted = True
+            self._notify("AutoFPS: плавність", self.STAB_TOAST)
+
+    def _stab_raise(self):
+        """Крок угору: сходинка живлення (турбо → профіль ↑), коли їх вичерпано — фіксована частота GPU."""
+        nxt = self._stab_next_power()
+        if self.stab_from is None and self.stab_pw is None and self.tdp_cur is not None \
+                and getattr(self.pw, "available", False) and (nxt is not None or self._stab_next_gpu() is not None):
+            self.stab_from = self.pw.key(self.tdp_cur)      # тут ривки побачили вперше
+        if nxt is not None:
+            if getattr(self, "tdp_probe", None):
+                self._probe_result(self.tdp_probe, False)    # пробний спуск 0.96 тут не втримав плавність
+                self.tdp_probe = None
+            self.stab_pw = self.pw.key(nxt)
+            if self.tdp_state == "descending":
+                self.tdp_state = "settled"
+            self.tdp_rescued = True              # сесія не «із запасом» — пробних спусків у ній уже немає
+            self.tdp_samples, self.tdp_bad = [], 0
+            self._tdp_set(nxt, "(легка гра: ривки на найнижчих частотах — живлення трохи вище)")
+            return f"живлення → {self.pw.label(nxt)}"
+        mhz = self._stab_next_gpu()
+        if mhz is not None:
+            self._stab_set_gpu(mhz, "(легка гра: ривки на найнижчих частотах — фіксована помірна частота)")
+            return f"частота GPU → {mhz} МГц (фіксована, після гри — авто)"
+        return None
+
+    def _stab_probe_back(self):
+        """Повторна перевірка (сходинка нижче за збережений рівень) — ривки повернулись: одразу назад."""
+        pr, self.stab_probe = self.stab_probe, None
+        self.stab_pw, self.stab_gpu_want = pr.get("pw"), (None if self.stab_gpu_block else pr.get("gpu"))
+        parts = []
+        fl = self._stab_floor()
+        if fl is not None and self.tdp_state != "off" and self.tdp_cur is not None and self.tdp_cur < fl:
+            if self.tdp_state == "descending":
+                self.tdp_state = "settled"
+            self.tdp_rescued = True
+            self._tdp_set(fl, "(перевірка нижчого рівня: ривки повернулись — назад)")
+            parts.append(f"живлення → {self.pw.label(fl)}")
+        if self.stab_gpu_want and self.stab_gpu is None and getattr(self.gc, "available", False):
+            self._stab_set_gpu(int(self.stab_gpu_want), "(перевірка нижчого рівня: ривки повернулись — назад)")
+            parts.append(f"частота GPU → {self.stab_gpu_want} МГц")
+        return "перевірка рівня нижче не вдалась, назад: " + (", ".join(parts) or "збережений рівень")
+
+    def _stab_lower(self, pw_key, gpu, frm):
+        """Рівень на сходинку нижче (для повторної перевірки): спершу без фіксованої частоти, потім живлення на
+        сходинку нижче; дійшли до сходинки, де ривки побачили вперше, — «без підтримки» (None, None)."""
+        try:
+            fi = self.pw.index_of(frm) if frm else None
+            idx = self.pw.index_of(pw_key) if pw_key else None
+        except Exception:  # noqa: BLE001
+            fi = idx = None
+        if gpu:
+            return (pw_key, None) if idx is not None and (fi is None or idx > fi) else (None, None)
+        if idx is None or idx - 1 < 0 or (fi is not None and idx - 1 <= fi):
+            return None, None
+        return self.pw.key(idx - 1), None
+
+    def _stab_load(self):
+        """Початок гри: «стабільний рівень» цієї гри (games.json → stable, позначка marks.stable) — живлення не нижче
+        нього з самого старту, частота GPU — щойно гра на рівні. Раз на STAB_RETEST_SESS сесій / STAB_RETEST_DAYS днів
+        (після підтверджень — рідше) — сходинка нижче: ривки повернуться — назад, і позначка міцнішає."""
+        self.stab_pw = self.stab_gpu_want = self.stab_probe = self.stab_from = None
+        self.stab_gpu_block = False
+        a = getattr(self, "appid", None)
+        g = (getattr(self, "games", None) or {}).get(str(a)) if a else None
+        r = g.get("stable") if isinstance(g, dict) else None
+        if not isinstance(r, dict) or r.get("dev") != (getattr(self, "device", None) or {}).get("id"):
+            return
+        self.stab_gpu_block = bool(r.get("gpu_block"))
+        pw_key, gpu = r.get("pw"), (None if self.stab_gpu_block else r.get("gpu"))
+        self.stab_from = r.get("from")
+        sess = self._sess_n()
+        fresh = not isinstance((g.get("marks") or {}).get("stable"), dict)
+        m = C.mark_get(g, "stable", sess=sess)
+        if fresh:
+            _save_json(GAMES_FILE, self.games)
+        elif C.mark_due(m, sess, time.time(), self.STAB_RETEST_SESS, self.STAB_RETEST_DAYS):
+            lo = self._stab_lower(pw_key, gpu, self.stab_from)
+            self.stab_probe = {"pw": pw_key, "gpu": gpu}
+            decky.logger.info(f"стабільність: рівень «{self._stab_text(pw_key, gpu)}» діє з "
+                              f"{time.strftime('%d.%m', time.localtime(m.get('t') or 0))} — перевіряю сходинку нижче "
+                              f"(«{self._stab_text(*lo)}»)")
+            pw_key, gpu = lo
+        else:
+            decky.logger.info(f"стабільність: стартую з рівня цієї гри — {self._stab_text(pw_key, gpu)}")
+        self.stab_pw, self.stab_gpu_want = pw_key, gpu
+
+    def _stab_session_end(self):
+        """Кінець гри: рівень, до якого дійшли (кроки в цій сесії), — у пам'ять гри; повторне підтвердження — позначка
+        міцнішає. Перевірка сходинки нижче без ривків (≥ STAB_PROBE_MIN_S чистої гри) — нижчий рівень (або без нього)."""
+        a = getattr(self, "appid", None)
+        if not a or not getattr(self, "device", None):
+            return
+        g = self.games.setdefault(str(a), {})
+        r = g.get("stable")
+        r = r if isinstance(r, dict) and r.get("dev") == self.device.get("id") else None
+        sess, now = self._sess_n(), int(time.time())
+        gpu = None if self.stab_gpu_block else (self.stab_gpu or self.stab_gpu_want)
+        if self.stab_steps:
+            rec = {"dev": self.device.get("id"), "pw": self.stab_pw, "gpu": gpu, "from": self.stab_from, "t": now}
+            if self.stab_gpu_block:
+                rec["gpu_block"] = True
+            g["stable"] = rec
+            if r is not None:
+                C.mark_hit(g, "stable", sess=sess)          # підтвердження — наступна перевірка рідше
+            else:
+                C.mark_clear(g, "stable")
+                C.mark_get(g, "stable", sess=sess)
+            decky.logger.info(f"стабільність: рівень для гри — {self._stab_text(self.stab_pw, gpu)} "
+                              "(наступний запуск — одразу з нього)")
+        elif self.stab_probe and r is not None and self._live_s() >= self.STAB_PROBE_MIN_S:
+            C.mark_clear(g, "stable")
+            if not self.stab_pw and not gpu:
+                g.pop("stable", None)
+                decky.logger.info("стабільність: перевірка — ривків немає й без підтримки, рівень для гри знято")
+            else:
+                r.update(pw=self.stab_pw, gpu=gpu, t=now)
+                if self.stab_gpu_block:
+                    r["gpu_block"] = True
+                C.mark_get(g, "stable", sess=sess)
+                decky.logger.info(f"стабільність: перевірка вдалась — рівень для гри {self._stab_text(self.stab_pw, gpu)}")
+        elif r is not None and self.stab_gpu_block and not r.get("gpu_block"):
+            r.update(gpu_block=True, gpu=None)
+        else:
+            return
+        _save_json(GAMES_FILE, self.games)
+
+    def _stab_summary(self):
+        """Для sessions.jsonl: що тримав «стабільний рівень» у цій сесії (None — нічого)."""
+        if not (getattr(self, "stab_pw", None) or getattr(self, "stab_gpu", None) or getattr(self, "stab_steps", 0)):
+            return None
+        return {"pw": self.stab_pw, "gpu": self.stab_gpu, "steps": self.stab_steps,
+                "probe": bool(self.stab_probe), "gpu_block": bool(self.stab_gpu_block) or None}
+
+    def _clk_stats(self):
+        """1.0, діагностика: медіана частоти відеопам'яті (gpu_mem_clock) і частка часу на мінімальній частоті GPU за
+        сесію (з журналу MangoHud)."""
+        r = getattr(self, "reader", None)
+        ch, mh = getattr(r, "clk_hist", None) or {}, getattr(r, "mclk_hist", None) or {}
+        out = {"gpu_mclk_med": None, "gpu_min_share": None}
+        if mh:
+            half, acc = sum(mh.values()) / 2.0, 0
+            for k in sorted(mh):
+                acc += mh[k]
+                if acc >= half:
+                    out["gpu_mclk_med"] = k
+                    break
+        gc = getattr(self, "gc", None)
+        lo = getattr(gc, "min", None) if gc is not None and getattr(gc, "available", False) else None
+        n = sum(ch.values())
+        if n and lo:
+            out["gpu_min_share"] = round(sum(c for k, c in ch.items() if k <= lo + 25) / n, 3)
+        return out
 
     # ---------------- графіку змінено в меню гри посеред сесії
 
@@ -4860,7 +5551,10 @@ class Plugin:
         return f"{appid or self.appid}:{self.device['id']}"
 
     def _tune_entry(self, appid=None):
-        return _load_json(TUNE_FILE, {}).get(self._tune_key(appid))
+        # 1.0: tune.json — з кешу за mtime (статус меню, tick); запис гри — копією (викликачі можуть змінювати)
+        tune = _load_json_cached(TUNE_FILE, {})
+        e = tune.get(self._tune_key(appid)) if isinstance(tune, dict) else None
+        return json.loads(json.dumps(e)) if isinstance(e, (dict, list)) else e
 
     def _tuning_active(self, entry):
         return bool(entry and self.settings["autotune"]
@@ -4948,15 +5642,24 @@ class Plugin:
         held = avg >= target * self.ROUGH_HELD
         if held and est is not None and float(est) >= target * self.ROUGH_EST:
             return "підвантаження (середнє тримає, запас є)"
-        r = getattr(self, "reader", None)
-        spk, spk_mem = int(getattr(r, "spikes", 0) or 0), int(getattr(r, "spikes_mem", 0) or 0)
-        ev, ev_mem = int(st.get("events") or 0), int(st.get("events_mem") or 0)
-        gtt = max(float(getattr(self, "gtt_peak", 0.0) or 0.0), float(getattr(self, "gtt_frac", 0.0) or 0.0))
-        if (spk >= 5 and spk_mem * 2 > spk) or (ev_mem >= 3 and ev_mem > ev) or gtt >= self.ROUGH_GTT:
-            return "пам'ять / підвантаження" + (f" (GTT {gtt:.0%})" if gtt >= self.ROUGH_GTT else "")
+        mem = self._mem_excuse(st)
+        if mem:
+            return mem
         if held and getattr(self, "sfg", 0) >= 2 and not self._fg_strict(target) \
                 and float(st.get("low1") or 0.0) >= target * self.ROUGH_MAKO_LOW:
             return "підвантаження (MAKO згладжує, 1% low у межах)"
+        if self._stab_light(st, getattr(self, "game_started", 0.0), need_stutter=False, target=target):
+            return "легка гра на найнижчих частотах (графіка ні до чого)"   # 1.0: живлення трохи вище — _stab_tick
+        return None
+
+    def _mem_excuse(self, st):
+        """Ривки від пам'яті: сплески підкачки серед ривків або відеопам'ять (GTT) майже повна. Причина або None."""
+        r = getattr(self, "reader", None)
+        spk, spk_mem = int(getattr(r, "spikes", 0) or 0), int(getattr(r, "spikes_mem", 0) or 0)
+        ev, ev_mem = int((st or {}).get("events") or 0), int((st or {}).get("events_mem") or 0)
+        gtt = max(float(getattr(self, "gtt_peak", 0.0) or 0.0), float(getattr(self, "gtt_frac", 0.0) or 0.0))
+        if (spk >= 5 and spk_mem * 2 > spk) or (ev_mem >= 3 and ev_mem > ev) or gtt >= self.ROUGH_GTT:
+            return "пам'ять / підвантаження" + (f" (GTT {gtt:.0%})" if gtt >= self.ROUGH_GTT else "")
         return None
 
     def _tune_cond(self, entry=None):
@@ -4996,12 +5699,12 @@ class Plugin:
         base = self.base if base is None else base
         mult = self.mult if mult is None else mult
         key = self._level_key()
-        old = self.games.get(key) or {}
+        old = self.games.get(key)
+        # 1.0: усі інші поля запису лишаються — лічильник сесій (sess_n), позначки з терміном (marks), порівняння
+        # турбо (boost), обмежувачі… До 1.0 запис перебудовувався за списком полів, і кожен збережений рівень
+        # стирав пам'ять навчання (пробні спуски живлення й частоти GPU не наставали ніколи)
         self.games[key] = {
-            **{k: old[k] for k in ("tdp", "tdp_w", "tdp_fps", "eco", "gpu", "gpu_fail", "gpu_starved",
-                                   "drop_pending", "fg_advice", "quiet", "quiet_turbo", "quiet_pair",
-                                   "quiet_res", "quiet_res_off", "tdp_apu", "drop_seq", "up_n",
-                                   "quiet_res_check", "mango_cap", "mako_cap_off") if k in old},
+            **(old if isinstance(old, dict) else {}),
             "base": base, "mult": mult,
             "native_p10": round(self.native_p10, 1),
             "device": self.device["id"], "updated": int(time.time()),
@@ -5106,15 +5809,17 @@ class Plugin:
     # нижчий ліміт лише на цю сесію, і щонайбільше ОДНА зміна «з наступного запуску» — графіка, 1440×900 або ліміт.
     ARB_LABEL = {"gfx": "графіка нижче", "res": "вихід 1440×900", "limit": "нижчий ліміт FPS"}
 
-    def _arb_note(self, text):
-        """Рядок у журнал рішень сесії (у кінці — одним рядком у журнал плагіна й у sessions.jsonl → decision)."""
+    def _arb_note(self, text, echo=True):
+        """Рядок у журнал рішень сесії (у кінці — одним рядком у журнал плагіна й у sessions.jsonl → decision).
+        echo=False — без окремого рядка в журналі плагіна (крок уже записано своїм рядком)."""
         log = getattr(self, "arb_log", None)
         if log is None:
             log = self.arb_log = []
         if not log or log[-1] != text:
             log.append(text)
             del log[:-12]
-        decky.logger.info(f"арбітр: {text}")
+        if echo:
+            decky.logger.info(f"арбітр: {text}")
 
     def _arb_claim(self, kind, why):
         """Зайняти єдину зміну «з наступного запуску» цієї сесії. False — уже зайнята іншою."""
@@ -5814,6 +6519,51 @@ class Plugin:
             if dt > self.SLOW_STEP_S:
                 decky.logger.warning(f"повільно: {name} {dt:.2f} с")
 
+    def _session_end(self, now, switch=False):
+        """1.0: єдиний кінець сесії гри — і після виходу з гри, і коли процес гри змінився (switch).
+        Кожен крок окремо: помилка одного не зупиняє решту; стан сесії скидається завжди."""
+        def step(name, fn, *a):
+            try:
+                fn(*a)
+            except Exception:  # noqa: BLE001
+                decky.logger.exception(f"кінець гри: {name}")
+
+        def save_short():
+            if self.tuning and self.tm_pending and self.tm_saved_n == 0:
+                # коротка сесія: замір ще не записаний — зберігаємо, що встигли
+                self._record_tune(self.tm_pending[0])
+                decky.logger.info(f"замір графіки при виході: {self.tm_pending[0]:.1f} FPS "
+                                  f"({self.tm_pending[1]} вікон)")
+
+        def mako_back():
+            if os.path.isfile(MAKO_CAP_FILE):
+                self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))
+        try:
+            if not switch:
+                step("перевірка версії", lambda: self.loop.run_in_executor(None, self._version_health))
+            for name, fn, args in (("OptiScaler", self._opti_selfcheck, (now,)),
+                                   ("звіт падіння", self._report_crash, ()),
+                                   ("замір графіки", save_short, ()),
+                                   ("рівень FPS", self._level_session_end, ()),
+                                   ("навчання", self._learn_session_end, ()),
+                                   ("пам'ять", self._memory_check, ()),
+                                   ("дія знижки текстур", self._mem_effect_end, ()),
+                                   ("стабільність", self._stab_session_end, ()),
+                                   ("арбітр", self._arb_session_end, ()),
+                                   ("падіння", self._crash_check, ()),
+                                   ("уроки", self._lessons_end, (switch,)),
+                                   ("радник", self._advisor_end, ()),
+                                   ("ризик HLX", self._hlx_risk_check, ()),
+                                   ("boost", self._boost_end, ()),
+                                   ("екран", self._restore_display, ()),
+                                   ("живлення", self._tdp_restore, ()),
+                                   ("частота GPU", self._gpu_restore, ()),
+                                   ("ліміт MAKO", mako_back, ())):
+                step(name, fn, *args)
+        finally:
+            self._reset_game_state()
+            self.reader.reset()
+
     def _tick(self):
         now = time.time()
         T = self._timed
@@ -5823,45 +6573,7 @@ class Plugin:
         if not cur:
             self._report_rollback()         # журнал пише звіт уже після виходу з гри
             if self.appid is not None:
-                def step(name, fn, *a):
-                    try:
-                        fn(*a)
-                    except Exception:  # noqa: BLE001
-                        decky.logger.exception(f"кінець гри: {name}")
-
-                def save_short():
-                    if self.tuning and self.tm_pending and self.tm_saved_n == 0:
-                        # коротка сесія: замір ще не записаний — зберігаємо, що встигли
-                        self._record_tune(self.tm_pending[0])
-                        decky.logger.info(f"замір графіки при виході: {self.tm_pending[0]:.1f} FPS "
-                                          f"({self.tm_pending[1]} вікон)")
-
-                def mako_back():
-                    if os.path.isfile(MAKO_CAP_FILE):
-                        self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))
-                try:
-                    step("перевірка версії", lambda: self.loop.run_in_executor(None, self._version_health))
-                    for name, fn, args in (("OptiScaler", self._opti_selfcheck, (now,)),
-                                           ("звіт падіння", self._report_crash, ()),
-                                           ("замір графіки", save_short, ()),
-                                           ("рівень FPS", self._level_session_end, ()),
-                                           ("навчання", self._learn_session_end, ()),
-                                           ("пам'ять", self._memory_check, ()),
-                                           ("дія знижки текстур", self._mem_effect_end, ()),
-                                           ("арбітр", self._arb_session_end, ()),
-                                           ("падіння", self._crash_check, ()),
-                                           ("уроки", self._lessons_end, ()),
-                                           ("радник", self._advisor_end, ()),
-                                           ("ризик HLX", self._hlx_risk_check, ()),
-                                           ("boost", self._boost_end, ()),
-                                           ("екран", self._restore_display, ()),
-                                           ("живлення", self._tdp_restore, ()),
-                                           ("частота GPU", self._gpu_restore, ()),
-                                           ("ліміт MAKO", mako_back, ())):
-                        step(name, fn, *args)
-                finally:
-                    self._reset_game_state()
-                    self.reader.reset()
+                self._session_end(now)
             T("живлення", self._power_tick, now)
             T("безпечний режим", self._safe_probe_tick, now)
             return
@@ -5886,17 +6598,18 @@ class Plugin:
 
         if str(cur.get("appid")) != str(self.appid) or cur.get("pid") != self.pid:
             if self.appid is not None:
-                # гра перезапустила себе / лаунчер змінив процес — повернути все від попередньої сесії
-                self._advisor_end()
-                self._boost_end()
-                self._restore_display()
-                self._tdp_restore()
-                self._gpu_restore()
+                # гра перезапустила себе / лаунчер змінив процес — повний кінець попередньої сесії (1.0: до цього
+                # лише повертали систему, а уроки, знижка текстур, лічильники рівня й навчання губились)
+                self._session_end(now, switch=True)
             self._reset_game_state()
             self.reader.reset()
             self.appid = str(cur.get("appid"))
             self.pid = cur.get("pid")
             self.game_started = float(cur.get("started", now))
+            # 1.0: плагін оновили / перезапустили посеред гри — сесію підхоплюємо (час старту з current.json), без
+            # повторних тостів «підключено» й попереджень обгортки
+            self.resumed = bool(now - float(getattr(self, "started_t", 0) or 0) < self.RESUME_SESSION_S
+                                and now - self.game_started > self.RESUME_SESSION_S)
             self.phase, self.phase_t = "warmup", now
             self.last_appid = self.appid
             self.cur_info = cur
@@ -5910,9 +6623,10 @@ class Plugin:
                 warn_now = str(warn.get("appid")) == self.appid and int(warn.get("t", 0)) >= int(self.game_started) - 5
             except (TypeError, ValueError):
                 warn_now = False
+            warn_now = warn_now and not self.resumed      # попередження вже показав попередній екземпляр
             try:
                 hg = H.load_game(self.appid)
-                if not hg.get("enabled") and int(hg.get("ac_off_t", 0)) >= int(self.game_started) - 120:
+                if not self.resumed and not hg.get("enabled") and int(hg.get("ac_off_t", 0)) >= int(self.game_started) - 120:
                     self._notify("AutoFPS: FSR 4 Lite вимкнено", f"{hg.get('name') or self.appid}: {hg.get('error')}")
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"hlx ac notice: {e!r}")
@@ -5943,6 +6657,10 @@ class Plugin:
                 self.settings["last_fg_mult"] = max(1, self.sfg)   # для цілі підбору графіки
                 _save_json(SETTINGS_FILE, self.settings)
             self._mark_app(self.appid, seen=int(now))
+            try:
+                self._stab_load()             # 1.0: «стабільний рівень» легкої гри — одразу з нього
+            except Exception:  # noqa: BLE001
+                decky.logger.exception("стабільність: рівень гри")
             te = self._tune_entry()
             self.tuning = self._tuning_active(te)
             self.game_bound = (te or {}).get("bound")       # тихий режим: турбо лише для упору в процесор
@@ -5968,18 +6686,30 @@ class Plugin:
                 else:
                     nxt = "заміряю FPS після розігріву (~20–40 с)"
                 if self.settings.get("start_on_button", True) and self._mode() == "auto" \
-                        and not self.settings.get("stable_mode"):
+                        and not self.settings.get("stable_mode") and not self._saved_usable():
                     nxt = "коли почнеш грати (не в меню), відкрий AutoFPS і натисни «▶ Почати підбір»"
                 if self.tuning:
                     nxt += ". Графіка міряється фоном, поки граєш (досить ~1 хв гри)"
                 extra = self._mode_report(cur) + self._start_notes(now)
                 body = "\n".join([self._graphics_report(), *extra, f"Далі: {nxt}"])
-                self._notify("AutoFPS підключено", body)
+                if self.resumed:
+                    decky.logger.info(f"плагін перезапущено посеред гри — сесію {self.appid} підхоплено "
+                                      f"(гра йде {int(now - self.game_started)} с)")
+                else:
+                    self._notify("AutoFPS підключено", body)
 
         T("роздільність гри", self._qres_tick, now)     # 0.95: чи 1440×900 справді діє (OptiScaler.log)
         if not self.settings["enabled"]:
             if self.phase != "disabled":
-                self._restore_display()  # прибрати наш ліміт FPS і FG
+                # прибрати наш ліміт FPS і FG; 1.0: і живлення, частоту GPU, турбо — як було до гри (інакше лишались
+                # наші, а захист від перегріву у вимкненому стані не працює)
+                self._restore_display()
+                self._boost_end()
+                self._tdp_restore()
+                self._gpu_restore()
+                self.tdp_state, self.tdp_cur, self.tdp_key = "off", None, None
+                self.gpu_state, self.gpu_cur, self.stab_gpu = "off", None, None
+                self.thermal_owned, self.thermal_from = False, None
                 self.phase = "disabled"
             # керування FPS вимкнено, але підбір графіки — окрема функція: міряємо далі
             # (без ліміту — це навіть чесніший замір)
@@ -5995,6 +6725,7 @@ class Plugin:
             self.phase, self.phase_t = "warmup", now
         try:
             if T("пауза", self._idle_tick, now):
+                T("перегрів", self._thermal_tick, now)     # 1.0: захист від перегріву діє і в паузі
                 return
         except Exception:  # noqa: BLE001
             decky.logger.exception("бездіяльність")
@@ -6004,10 +6735,13 @@ class Plugin:
         # Фіксований ліміт / VRR без підбору графіки — ліміт і живлення одразу, без кнопки.
         no_measure = self._mode() != "auto"
         gate = self.settings.get("start_on_button", True) and not self.user_started and not no_measure
-        if gate and self.settings.get("stable_mode"):
-            sv = self._saved_level()
-            gate = not (sv.get("device") == self.device["id"] and not self.tuning)   # рівень відомий — без заміру
+        if gate and (self._saved_usable() or (self.settings.get("stable_mode") and not self.tuning
+                                              and self._saved_level().get("device") == self.device["id"])):
+            # 1.0: рівень відомий — одразу, без заміру (і без «Стабільного FPS»); кнопка — лише для повторного заміру.
+            # До 1.0 гра без кнопки стояла в очікуванні вічно: ні рівня, ні живлення, ні захисту від перегріву
+            gate = False
         if gate:
+            T("перегрів", self._thermal_tick, now)
             for fps, gpu in self.reader.read(self.game_started):
                 self.frames_ok += fps >= 15
                 pass                      # вичитуємо лог, щоб не накопичувати кадри меню
@@ -6052,8 +6786,9 @@ class Plugin:
             self.gpu_samples.append((now, fps))
             if self.tuning:
                 self.tm_raw.append((now, fps, gpu))
-        for clk, cpu, load in self.reader.hw:
-            self.gpu_hw.append((now, clk, cpu, load))
+        for h in self.reader.hw:
+            clk, cpu, load = h[0], h[1], h[2]
+            self.gpu_hw.append((now, clk, cpu, load, h[3] if len(h) > 3 else None))
             if clk and load is not None and load >= 85:
                 self.gpu_clk_hist.append((now, clk))     # 0.96: телеметрія частоти GPU під навантаженням
         if len(self.gpu_clk_hist) > 600:                 # без пульсу сесії (до _main) — не росте безмежно
@@ -6073,6 +6808,7 @@ class Plugin:
         T("обмежувач", self._cap_check, now)
         T("плавність", self._smooth_tick, now)
         T("підбір живлення", self._tdp_tick, now)
+        T("стабільність легкої гри", self._stab_tick, now)
         T("частота GPU", self._gpu_tick, now)
         try:
             T("генерація кадрів", self._fg_advice_tick, now)
@@ -6155,6 +6891,12 @@ class Plugin:
             if now - self.phase_t >= float(self.settings["probe_s"]):
                 fps = [s[1] for s in self.samples]
                 if len(fps) < 10:
+                    self.probe_empty = getattr(self, "probe_empty", 0) + 1
+                    if not self.cur_info.get("mangohud", 1) or self.probe_empty >= self.PROBE_EMPTY_MAX:
+                        # 1.0: без журналу MangoHud (OpenGL, mangohud=0) замір повторювався б без кінця — ліміт 0,
+                        # живлення на максимумі всю сесію. Рівень з минулого разу або типовий рівень пристрою
+                        self._lock_without_data(now)
+                        return
                     self.message = ("Немає даних FPS. Перевірте параметр запуску "
                                     "та що MangoHud встановлений")
                     if not self.warned_no_data and self.cur_info.get("mangohud", 1):
@@ -6191,6 +6933,41 @@ class Plugin:
 
         if self.phase == "locked":
             T("стеження за FPS", self._monitor_locked, now)
+
+    PROBE_EMPTY_MAX = 2     # стільки замірів поспіль без даних FPS — далі рівень без заміру
+    RESUME_SESSION_S = 60   # плагін стартував < 60 с тому, а гра йде > 60 с — сесію підхоплено (оновлення посеред гри)
+
+    def _saved_usable(self):
+        """Збережений рівень цього пристрою застосовується після розігріву без заміру (як у гілці warmup)."""
+        if self.tuning:
+            return False
+        sv = self._saved_level() or {}
+        if sv.get("device") != self.device.get("id") or sv.get("base") is None:
+            return False
+        return self.sfg >= 2 or int(sv.get("mult", 1) or 1) == 1
+
+    def _lock_without_data(self, now):
+        """Заміряти FPS не вийде (немає журналу MangoHud): збережений рівень цього пристрою, а без нього — типовий
+        рівень пристрою (ціль графіки, напр. 40). Не зберігаємо — це не замір."""
+        saved = self._saved_level() or {}
+        tiers = list(self.device.get("tiers") or [30, 40, 60])
+        if self.device.get("tv") and not self.device.get("vrr"):
+            tiers = self._tv_bases() or tiers
+        if saved.get("device") == self.device["id"] and saved.get("base"):
+            want, why = int(saved["base"]), "рівень з минулого разу"
+        else:
+            want, why = int(self.device.get("quality_target") or 40), "типовий рівень пристрою"
+        base = max([t for t in tiers if t <= want] or [min(tiers)])
+        mult = self.sfg if self.sfg >= 2 else 1
+        if not self.warned_no_data:
+            self.warned_no_data = True
+            self._notify("AutoFPS: немає даних FPS",
+                         f"MangoHud не пише журнал — FPS не заміряти. Ставлю {base} FPS ({why}). "
+                         "Якщо це не так, надішли ~/.cache/autofps/wrapper.log")
+        decky.logger.info(f"немає даних FPS ({self.probe_empty} замірів, mangohud="
+                          f"{self.cur_info.get('mangohud', '?')}) — {base} FPS: {why}")
+        self.probe_from = None
+        self._lock(base, mult, now, "Без заміру", f"Немає даних FPS — {why}", save=False)
 
     def _gameplay_window(self, vals, gpu, now):
         """Чи 10-секундне вікно — справжня гра (а не завантаження / катсцена / меню)."""
@@ -6349,6 +7126,8 @@ class Plugin:
             if ok:
                 clean.extend(fr)
                 self.sm_gpu.append((now, gpu, med))
+                if gpu is not None:
+                    self.sess_gpu_all = (getattr(self, "sess_gpu_all", []) + [round(gpu, 1)])[-720:]
                 self.live_sm_s = getattr(self, "live_sm_s", 0.0) + self.SM_WIN_S   # чиста гра (0.95)
         self.sm_clean = clean
 
@@ -6394,6 +7173,10 @@ class Plugin:
             return False
         self.sm_bad = 0
         why = f"кадри нерівні ({C.smooth_text(st)})"
+        if self._stab_light(st, getattr(self, "game_started", 0.0), need_stutter=False):
+            # 1.0: легка гра (GPU майже вільний) тримає ліміт, а кадри нерівні — це найнижчі частоти, не «не тягне»:
+            # ліміт FPS не знижуємо, живлення трохи вище веде _stab_tick
+            return False
         decky.logger.info(f"плавність: {why} при ліміті {self.base}")
         if self._gpu_rescue(why) or self._tdp_rescue():
             return True
@@ -6447,9 +7230,17 @@ class Plugin:
             if not self._quiet_next_ok():
                 self.fg_rough_done = None            # 0.95: < 2 хв чистої гри / зміна вже є — пізніше
                 return
-            if self._quiet_set_res(True, f"{self.base} FPS з MAKO нерівні ({txt})"):
-                self.quiet_next = "res"
+            # 1.0: через арбітра — одна зміна «з наступного запуску» за сесію (інакше 1440×900 + ще одна)
+            if not self._arb_claim("res", f"{self.base} FPS з MAKO нерівні ({txt})"):
+                return
+            self.quiet_next = "res"
+            if not self._quiet_set_res(True, f"{self.base} FPS з MAKO нерівні ({txt})"):
+                self.quiet_next = None
+                self._arb_release("res")
             return
+        if can and (getattr(self, "quiet_next", None) is not None
+                    or not self._arb_claim("gfx", f"сходинка {lvl + 1} нерівна з MAKO ({txt})")):
+            can = False                              # 1.0: зміна з наступного запуску вже є — лише порада нижче
         if can:
             target = C.quality_target(self.settings, self.device, self._qgame())
 
@@ -6459,7 +7250,10 @@ class Plugin:
                 x["last"] = {"level": lvl, "p10": round(st["avg"], 1), "target": target, "t": int(time.time()),
                              "smooth": False, "low1": round(C.smooth_low(st, self._fg_strict()), 1),
                              "stut": round(st["stutters_min"], 1)}
-            if self._modify_tune(self.appid, fn):
+            if not self._modify_tune(self.appid, fn):
+                self._arb_release("gfx")
+            else:
+                self.quiet_next = "gfx"
                 decky.logger.info(f"плавність: сходинка {lvl + 1} нерівна з MAKO ({txt}) — підбір графіки знову")
                 self._fg_advise("rough_tune", "AutoFPS: кадри нерівні — знижу графіку",
                                 f"{self.base} FPS гри з генерацією ×{self.sfg} ідуть нерівно ({txt}). З наступного "
@@ -6516,6 +7310,8 @@ class Plugin:
             self.fg_bad = 0
         top = self.tdp_state in ("off", "max") or self.tdp_cur is None or self.tdp_cur >= self._tdp_top()
         if v == "bad" and self.fg_bad >= self.SM_BAD_WINDOWS and top and self.gpu_cur is None:
+            if self._stab_light(st, since, need_stutter=False):
+                return                             # 1.0: легка гра на найнижчих частотах — не графіка й не MAKO
             self._fg_rough(st)                     # (3) навіть ліміт не рівний на повній потужності
             return
         if not strict:
@@ -6577,9 +7373,10 @@ class Plugin:
             "tune": self._tune_status(),
             "events": list(reversed(getattr(self, "events", []))),
             "launch_option": LAUNCH_OPTION,
+            "uninstall_prepared": C.uninstall_prepared(),   # 1.0: банер «підготовлено до видалення» в меню
             "lsfg_launcher": fg_launchers()["mako"],
             "fg_launchers": fg_launchers(),
-            "power": {"ac": self.ac, "battery": P.battery_percent(),
+            "power": {"ac": self.ac, "battery": self._battery_now()[3],
                       "tdp_available": self.pw.available, "kind": self.pw.kind,
                       "level": self.pw.label(self.tdp_cur) if self.tdp_cur is not None else None,
                       "levels": len(self.pw.levels), "level_i": self.tdp_cur,
@@ -6622,7 +7419,7 @@ class Plugin:
 
     def _battery_info(self):
         """Вати системи (згладжено ~1 хв) і скільки ще протримається батарея при такому споживанні."""
-        w, wh, raw_dis = P.battery_power()
+        w, wh, raw_dis, _pc = self._battery_now()
         if w is None:
             return None
         ac = bool(getattr(self, "ac", False))
@@ -6671,7 +7468,7 @@ class Plugin:
         if self.device.get("tv"):
             return f"{int(self.settings.get('tv_max_height', 1080))}p"
         a = str(appid or self.appid or "")
-        res = _load_json(os.path.join(CFG_DIR, "resolution.json"), {}).get(a, "") if a else ""
+        res = (_load_json_cached(os.path.join(CFG_DIR, "resolution.json"), {}) or {}).get(a, "") if a else ""
         if "x" in str(res):
             return f"{str(res).split('x')[1]}p"
         h = (self.device.get("res") or [0, 0])[1]
@@ -6757,89 +7554,209 @@ class Plugin:
             return self._modify_tune(appid, fn)
         return await self._in_io(job)
 
-    def _revert_all_sync(self):
-        """«Повернути всі ігри як було (перед видаленням)»: прибрати з ігор усе, що AutoFPS у них
-        поклав (FSR 4 Lite, твіки Engine.ini / boot.config, пропуск заставок, «лише читання»),
-        а графіку — повернути з наступного запуску. ~/.config/autofps не видаляємо."""
+    PROC = "/proc"
+
+    def _busy_checker(self, running=""):
+        """busy(appid, тека гри="", префікс="") → чи запущена гра. Не лише за current.json: гра, запущена без
+        обгортки (прапорець uninstall_prepared — обгортка лише exec, або параметри запуску прибрано вручну), теж
+        запущена — за процесами (SteamAppId в оточенні, префікс Proton, exe / аргумент з теки гри)."""
+        import safe_io as S
+        snap = S.processes(self.PROC)
+        empty = not (snap["appids"] or snap["prefixes"] or snap["paths"])
+        games = {}
+        if not empty:
+            try:
+                games = self._installed_games(shortcuts=False)
+            except Exception:  # noqa: BLE001
+                games = {}
+        memo = {}
+
+        def busy(appid, install="", compat=""):
+            a = str(appid)
+            if running and a == str(running):
+                return True
+            if empty:
+                return False
+            key = (a, install, compat)
+            if key not in memo:
+                inst = install or (games.get(a) or {}).get("install") or ""
+                comps = [c for c in (compat,) if c]
+                if inst:
+                    comps.append(os.path.join(os.path.dirname(os.path.dirname(inst.rstrip("/"))), "compatdata", a))
+                comps.append(os.path.join(HOME, ".local", "share", "Steam", "steamapps", "compatdata", a))
+                memo[key] = S.game_busy(snap, a, inst) or any(S.game_busy(snap, compat=c) for c in comps)
+            return memo[key]
+        return busy
+
+    def _revert_core(self, running, full=False, busy=None):
+        """Спільне для «Повернути все» і «Підготувати до видалення» (1.0): прибрати з ігор і системи все, що туди
+        поклав AutoFPS, — ОДРАЗУ, а не з наступного запуску (після видалення плагіна наступного запуску вже не буде).
+        running — appid запущеної гри (її не чіпаємо); busy(appid, тека, префікс) — ще й ігри, запущені без
+        обгортки (за процесами). full — підготовка до видалення: що не вдалося одразу, — у «left» (а не «з
+        наступного запуску»). Повертає {"done": [...], "left": [...], "pending": [...], "hlx_tried": [appid]}."""
+        import autotune as AT
         import intro as IN
         import ue_tweaks as UE
         log = decky.logger.info
-        running = str(self.appid or (self._detect_game() or {}).get("appid") or "")
-        done, skipped, errors = [], [], []
+        done, left, pending, tried = [], [], [], []
+        is_busy = busy or self._busy_checker(running)
+        try:
+            names = {a: g.get("name", "") for a, g in self._installed_games().items()}
+        except Exception:  # noqa: BLE001
+            names = {}
+
+        def nm(a):
+            return names.get(str(a)) or H.load_game(str(a)).get("name") or f"гра {a}"
 
         def safe(what, fn):
             try:
-                if fn() is not False:
+                r = fn()
+                if r is not False:
                     done.append(what)
+                return r
             except Exception as e:  # noqa: BLE001
-                errors.append(f"{what}: {e}")
+                left.append(f"{what}: {e}")
                 decky.logger.warning(f"повернути все — {what}: {e!r}")
+                return None
 
-        # FSR 4 Lite (HLX): оригінальні файли гри назад
+        # 1. FSR 4 Lite / OptiScaler (HLX): оригінальні файли гри назад (dxgi.dll Proton вантажить і без override)
         for fn in sorted(glob.glob(os.path.join(os.path.dirname(H.game_file("0")), "*.json"))):
             appid = os.path.splitext(os.path.basename(fn))[0]
             g = _load_json(fn, {})
-            if not g.get("files"):
+            if not (g.get("files") or g.get("enabled")):
                 continue
-            if appid == running:
-                skipped.append(f"FSR 4 {g.get('name') or appid} (гра запущена)")
+            tried.append(appid)                   # remove_all цю гру вже не повторює (без подвійних рядків)
+            name = g.get("name") or nm(appid)
+            if is_busy(appid, g.get("install") or ""):
+                pending.append(f"FSR 4: {name} — гра запущена")
                 continue
             self._preset_hlx_off(appid)
-            safe(f"FSR 4 {g.get('name') or appid}", lambda a=appid: H.remove(a, log) and None)
-        # твіки Unreal (UE5 + «чиста картинка») — блоки з Engine.ini, «лише читання» знято
+            try:
+                g2 = H.remove(appid, log) or {}   # без файлів — лише вимкнути (не ставити при запуску)
+            except Exception as e:  # noqa: BLE001
+                if g.get("files"):
+                    left.append(f"FSR 4 {name}: {e}")
+                decky.logger.warning(f"повернути все — FSR 4 {appid}: {e!r}")
+                continue
+            if g2.get("left"):
+                left.append(f"FSR 4 {name}: не вдалося повернути {', '.join(g2['left'])[:160]} "
+                            "(бекап AutoFPS збережено)")
+            elif g.get("files"):
+                done.append(f"FSR 4 прибрано: {name}")
+
+        # 2. графіка ігор — оригінал одразу (незапущені ігри); «лише читання» знято
+        dev = dict(getattr(self, "device", None) or {}) or None
+        with _tune_lock():
+            snap = {k: json.loads(json.dumps(e)) for k, e in _load_json(TUNE_FILE, {}).items() if isinstance(e, dict)}
+        updated = {}
+        for k, e in snap.items():
+            appid = k.split(":")[0]
+            ch = False
+            running_now = is_busy(appid, str(e.get("install") or ""), AT._compat_of(appid, e))
+            if e.get("locked"):
+                C.unlock_files(e.pop("locked"))
+                e.pop("rule_lock", None)
+                done.append(f"запис дозволено: {nm(appid)}")
+                ch = True
+            if e.get("applied_values"):
+                ch = True
+                if running_now:
+                    e["restore_pending"] = True
+                    e["note"] = "Оригінал буде повернуто при наступному запуску"
+                    pending.append(f"графіка: {nm(appid)} — гра запущена")
+                else:
+                    try:
+                        ok, why = AT.restore_now(appid, e, dev, log)
+                    except Exception as ex:  # noqa: BLE001
+                        ok, why = False, str(ex)
+                        decky.logger.warning(f"повернути графіку {appid}: {ex!r}")
+                    if ok:
+                        done.append(f"графіка повернута: {nm(appid)}")
+                    else:
+                        e["restore_pending"] = True
+                        e["note"] = "Оригінал буде повернуто при наступному запуску"
+                        bak = str(e.get("config") or "") + AT.BAK
+                        tail = f" (копія оригіналу: {bak})" if full and os.path.isfile(bak) else ""
+                        (left if full else pending).append(f"графіка {nm(appid)}: {why}{tail}")
+            # блок примусової графіки в Engine.ini (force_ini) — і коли файл графіки не знайшовся
+            cfg = str(e.get("config") or "")
+            if not running_now and cfg.lower().endswith(".ini") and "/Saved/" in cfg:
+                eng = os.path.join(os.path.dirname(cfg), "Engine.ini")
+                if os.path.isfile(eng):
+                    try:
+                        if UE.remove_from(eng, AT.UnrealAdapter.FORCE_BEGIN, AT.UnrealAdapter.FORCE_END):
+                            done.append(f"примусову графіку прибрано: {nm(appid)}")
+                    except Exception as ex:  # noqa: BLE001
+                        left.append(f"Engine.ini {nm(appid)}: {ex}")
+            if ch:
+                updated[k] = e
+        if updated:
+            with _tune_lock():
+                tune = _load_json(TUNE_FILE, {})
+                tune.update(updated)
+                _save_json(TUNE_FILE, tune)
+
+        # 3. твіки Unreal (UE5 + «чиста картинка») — блоки з Engine.ini, «лише читання» знято
         st = _load_json(UE.STATE_FILE, {})
         for appid, e in st.items():
-            path = (e or {}).get("path") if isinstance(e, dict) else None
+            if not isinstance(e, dict) or appid.startswith("_"):
+                continue
+            path = e.get("path")
             if path and os.path.isfile(path):
+                if is_busy(appid, str(e.get("install") or ""), path.split("/pfx/")[0] if "/pfx/" in path else ""):
+                    pending.append(f"твік Unreal: {nm(appid)} — гра запущена")
+                    continue
+
                 def ue(p=path):
                     a = UE.remove_from(p)
                     b = UE.remove_from(p, UE.CLEAN_BEGIN, UE.CLEAN_END)
+                    was = UE._locked(p)
                     C.unlock_files([p])
-                    return None if (a or b) else False
-                safe(f"UE5 твік {appid}", ue)
-            if isinstance(e, dict):
-                e.update(applied=False, locked=False, restore_pending=True)
+                    return None if (a or b or was) else False
+                safe(f"твік Unreal прибрано: {nm(appid)}", ue)
+            e.update(applied=False, locked=False, restore_pending=True)
         if st:
             _save_json(UE.STATE_FILE, st)
-        # твік Unity (boot.config)
+
+        # 4. твік Unity (boot.config): значення назад і без «лише читання» (до 1.0 файл лишався 0444)
         ust = _load_json(UE.UNITY_STATE, {})
         for appid, e in ust.items():
-            for path, saved in ((e or {}).get("files") or {}).items():
-                safe(f"Unity {appid}", lambda p=path, sv=saved: None if UE.unity_restore(p, sv) else False)
-            if isinstance(e, dict):
-                e.update(files={}, applied=False, restore_pending=True)
+            if not isinstance(e, dict):
+                continue
+            if is_busy(appid, str(e.get("install") or "")):
+                pending.append(f"твік Unity: {nm(appid)} — гра запущена")
+                continue
+            for path, saved in (e.get("files") or {}).items():
+                safe(f"твік Unity прибрано: {nm(appid)}", lambda p=path, sv=saved: None if UE.unity_restore(p, sv)
+                     else False)
+            inst = e.get("install") or ""
+            for path in (UE.unity_boot_configs(inst) if inst and os.path.isdir(inst) else []):
+                if UE._locked(path):
+                    C.unlock_files([path])
+                    done.append(f"запис дозволено: boot.config {nm(appid)}")
+            e.update(files={}, applied=False, restore_pending=True)
         if ust:
             _save_json(UE.UNITY_STATE, ust)
-        # пропуск заставок
-        for appid in list(_load_json(IN.STATE_FILE, {})):
-            if appid == running:
-                skipped.append(f"заставки {appid} (гра запущена)")
+
+        # 5. пропуск заставок — файли відео / рядки ini назад
+        for appid, e in list((_load_json(IN.STATE_FILE, {}) or {}).items()):
+            if is_busy(appid, str((e if isinstance(e, dict) else {}).get("install") or "")):
+                pending.append(f"заставки: {nm(appid)} — гра запущена")
                 continue
-            safe(f"заставки {appid}", lambda a=appid: IN.remove(a, log))
-        # «лише читання» на файлах налаштувань + графіка гри — оригінал з наступного запуску
-        with _tune_lock():
-            tune = _load_json(TUNE_FILE, {})
-            for k, e in tune.items():
-                if not isinstance(e, dict):
-                    continue
-                if e.get("locked"):
-                    C.unlock_files(e.pop("locked"))
-                    done.append(f"запис дозволено {k.split(':')[0]}")
-                if e.get("applied_values") and not e.get("disabled"):
-                    e["restore_pending"] = True
-                    e["note"] = "Оригінал буде повернуто при наступному запуску"
-            _save_json(TUNE_FILE, tune)
-        # тихий режим: 1440×900 вимогливих ігор — у налаштуваннях самої гри назад на рідну (поки games.json ще
-        # має quiet_res), потім прибрати quiet_res; «Роздільність гри» Steam поверне інтерфейс (подія)
+            safe(f"заставки повернуто: {nm(appid)}", lambda a=appid: IN.remove(a, log))
+
+        # 6. тихий режим: 1440×900 у налаштуваннях самої гри — назад на рідну (поки games.json ще має quiet_res);
+        #    «Роздільність гри» Steam поверне інтерфейс (подія / res_appids)
         import res_fix as RFX
         games = _load_json(GAMES_FILE, {})
         quiet_apps = [a for a, g in games.items() if isinstance(g, dict) and g.get("quiet_res")]
-        for a in quiet_apps:
-            if a == running:
-                skipped.append(f"1440×900 {a} (гра запущена — повернеться після неї)")
+        marks = [a for a in (_load_json(RFX.QUIET_MARK, {}) or {}) if a not in quiet_apps]
+        for a in quiet_apps + marks:
+            if is_busy(a):
+                pending.append(f"1440×900: {nm(a)} — гра запущена, повернеться після неї")
             else:
-                safe(f"1440×900 {a}", lambda a=a: None if RFX.run(a, [], log=log, restore=True, final=True)
-                     else False)
+                safe(f"1440×900 у грі повернуто: {nm(a)}",
+                     lambda a=a: None if RFX.run(a, [], log=log, restore=True, final=True) else False)
         if quiet_apps:
             for a in quiet_apps:
                 games[a].pop("quiet_res", None)
@@ -6851,14 +7768,62 @@ class Plugin:
             self._on_loop(drop)
             self._emit("autofps_quiet_res")
             done.append(f"тихий режим: 1440×900 прибрано ({len(quiet_apps)})")
+
+        # 7. звук: підсилення динаміків і «динаміки не засинають» (файли PipeWire / WirePlumber поза нашою текою)
+        try:
+            import audio as AU
+            d, lf = AU.revert_all()
+            done += d
+            left += lf
+        except Exception as e:  # noqa: BLE001
+            left.append(f"звук: {e}")
+
+        # 8. резервні копії *.autofps.bak — ігор, графіку яких повернуто (решта лишаються як запасний оригінал)
+        try:
+            n = self._drop_backups()
+            if n:
+                done.append(f"резервні копії прибрано ({n})")
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"резервні копії: {e!r}")
+        return {"done": done, "left": left, "pending": pending, "hlx_tried": tried}
+
+    def _drop_backups(self):
+        """*.autofps.bak поруч із файлами ігор, графіка яких уже не наша (немає applied_values)."""
+        import autotune as AT
+        tune = _load_json(TUNE_FILE, {})
+        live = [e for e in tune.values() if isinstance(e, dict) and e.get("applied_values")]
+        ours = {str(e.get("config")) for e in live}
+        busy_dirs = {os.path.dirname(str(p)) for e in live
+                     for p in [e.get("config")] + list(e.get("overlay_original") or {})}
+        cands = set()
+        for e in tune.values():
+            if not isinstance(e, dict) or e.get("applied_values") or not e.get("config"):
+                continue
+            for p in [e["config"]] + list(e.get("overlay_original") or {}):
+                d = os.path.dirname(str(p))
+                if d and d not in busy_dirs:
+                    cands.update(glob.glob(os.path.join(glob.escape(d), "*" + AT.BAK)))
+        for b in _load_json(AT.backups_file(), []) or []:
+            if isinstance(b, str) and b.endswith(AT.BAK) and b[:-len(AT.BAK)] not in ours \
+                    and os.path.dirname(b) not in busy_dirs:
+                cands.add(b)
+        return AT.drop_backups(sorted(cands))
+
+    def _revert_all_sync(self):
+        """«Повернути всі ігри як було»: прибрати з ігор усе, що AutoFPS у них поклав (FSR 4 Lite, твіки Engine.ini /
+        boot.config, пропуск заставок, «лише читання», підсилення динаміків), а графіку незапущених ігор повернути
+        ОДРАЗУ (запущеної — після неї). ~/.config/autofps не видаляємо."""
+        running = str(self.appid or (self._detect_game() or {}).get("appid") or "")
+        r = self._revert_core(running)
+        done, errors, skipped = r["done"], r["left"], r["pending"]
         if os.path.isfile(MAKO_CAP_FILE):
             if running:
-                skipped.append("ліміт MAKO (гра запущена — повернеться після неї)")
+                skipped.append("ліміт MAKO — гра запущена, повернеться після неї")
             else:
                 self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))
                 done.append("ліміт MAKO повернуто")
         decky.logger.info(f"повернути все: {len(done)} змін, пропущено {skipped}, помилки {errors}")
-        return {"ok": not errors, "done": len(done), "skipped": skipped, "errors": errors[:5]}
+        return {"ok": not errors, "done": len(done), "done_list": done, "skipped": skipped, "errors": errors[:5]}
 
     async def revert_all(self):
         try:
@@ -6866,6 +7831,242 @@ class Plugin:
         except Exception as e:  # noqa: BLE001
             decky.logger.exception("повернути все")
             return {"ok": False, "done": 0, "skipped": [], "errors": [str(e)]}
+
+    # ---------------- підготовка до видалення (1.0)
+
+    DATA_DIR = os.path.join(HOME, ".local", "share", "autofps")
+
+    def _launch_appids(self):
+        """Ігри, у параметрах запуску яких може бути autofps-launch / mako-run від AutoFPS: усі ігри з наших
+        записів + ярлики й ігри Steam, де в параметрах запуску справді є autofps (localconfig.vdf / shortcuts.vdf).
+        Самі параметри читає й прибирає інтерфейс через SteamClient."""
+        import intro as IN
+        import ue_tweaks as UE
+        ids = set()
+        for k in _load_json(TUNE_FILE, {}) or {}:
+            ids.add(str(k).split(":")[0])
+        for k in _load_json(GAMES_FILE, {}) or {}:
+            ids.add(str(k).split("@")[0])
+        for fn in glob.glob(os.path.join(os.path.dirname(H.game_file("0")), "*.json")):
+            ids.add(os.path.splitext(os.path.basename(fn))[0])
+        for path in (IN.STATE_FILE, UE.STATE_FILE, UE.UNITY_STATE, os.path.join(CFG_DIR, "game_settings.json")):
+            ids.update(str(k) for k in (_load_json(path, {}) or {}))
+        try:
+            for a, s in SC.shortcuts().items():
+                if re.search(r"autofps|mako-run", s.get("opts", ""), re.I):
+                    ids.add(str(a))
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"ярлики: {e!r}")
+        try:
+            import cleanup as CL
+            for p in glob.glob(os.path.join(HOME, ".local", "share", "Steam", "userdata", "*", "config",
+                                            "localconfig.vdf")):
+                d = CL.parse_text_vdf(_read(p))
+                st = (((d.get("UserLocalConfigStore") or {}).get("Software") or {}).get("Valve") or {}).get("Steam") \
+                    or (((d.get("UserLocalConfigStore") or {}).get("Software") or {}).get("valve") or {}).get("steam") \
+                    or {}
+                apps = st.get("apps") or st.get("Apps") or {}
+                for a, v in (apps.items() if isinstance(apps, dict) else []):
+                    if isinstance(v, dict) and re.search(r"autofps", str(v.get("LaunchOptions", "")), re.I):
+                        ids.add(str(a))
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"параметри запуску Steam: {e!r}")
+        return sorted((a for a in ids if a.isdigit() and a != "0"), key=int)
+
+    def _res_appids(self):
+        """(res_appids, res_user): ігри, де «Роздільність гри» Steam поставив AutoFPS (тихий режим 1440×900 /
+        телевізор) — інтерфейс поверне «Default»; res_user — {appid: роздільність}, яку гравець сам вибрав у меню
+        AutoFPS (на ТВ ми її підміняли — повернути саме її, а не «Default»)."""
+        quiet = {str(a) for a in (_load_json(C.QUIET_STEAM_FILE, []) or [])}
+        touched = {str(a) for a in (_load_json(os.path.join(CFG_DIR, "dock_touched.json"), []) or [])}
+        res = _load_json(os.path.join(CFG_DIR, "resolution.json"), {}) or {}
+        user = {a: res[a] for a in touched if a in res}
+        ids = (quiet | touched) - set(user)
+        return sorted((a for a in ids if a.isdigit()), key=int), user
+
+    def _data_mb(self):
+        import cleanup as CL
+        try:
+            return round(CL.du(self.DATA_DIR, time.monotonic() + 10)[0] / 2 ** 20, 1)
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _mako_cap_back(self, done, left):
+        """Ліміт MAKO base_fps_cap у профілях, де його ставили ми: через інтерфейс (API плагіна MAKO), а якщо
+        плагіна MAKO вже немає — напряму в conf.toml. Повертає записи для інтерфейсу або None."""
+        data = _load_json(MAKO_CAP_FILE, None)
+        recs = (data or {}).get("recs") or {}
+        if not recs:
+            return None
+        if M.plugin_version():
+            self._emit("autofps_mako_cap_restore", data)   # інтерфейс поверне через MAKO і викличе mako_cap_cleared
+            done.append("ліміт MAKO: повернення надіслано в MAKO")
+            return data
+        try:
+            back, skip = M.restore_caps(recs)
+            if back:
+                done.append(f"ліміт MAKO повернуто в conf.toml: {', '.join(back)}")
+            if skip:
+                done.append(f"ліміт MAKO вже змінено вручну — не чіпаю: {', '.join(skip)}")
+            os.remove(MAKO_CAP_FILE)
+        except Exception as e:  # noqa: BLE001
+            left.append(f"ліміт MAKO: {e}")
+        return None
+
+    def _prepare_uninstall_sync(self):
+        running = str(self.appid or (self._detect_game() or {}).get("appid") or "")
+        if running:
+            return {"ok": False, "done": [], "left": ["Зараз запущена гра — закрий її й натисни ще раз: "
+                                                      "файли запущеної гри змінювати не можна"],
+                    "launch_appids": [], "res_appids": [], "res_user": {}, "data_mb": self._data_mb(),
+                    "running": True}
+        busy = self._busy_checker("")
+        r = self._revert_core("", full=True, busy=busy)
+        done, left = r["done"], r["left"] + r["pending"]
+        try:   # FSR 4 Lite і в іграх без запису AutoFPS (за позначкою в теці гри) — A1 remove_all
+            ra = H.remove_all(decky.logger.info, running="", scan_orphans=True, busy=busy,
+                              skip=r.get("hlx_tried") or ()) or {}
+            done += [x for x in ra.get("done") or [] if x not in done]
+            left += [x for x in ra.get("left") or [] if x not in left]
+        except Exception as e:  # noqa: BLE001
+            left.append(f"FSR 4 (пошук залишків): {e}")
+        # обгортка більше нічого не застосовує (лише запускає гру), доки гравець не зробить будь-яку дію в меню
+        C.mark_uninstall_prepared(True)
+        mako = self._mako_cap_back(done, left)
+        try:   # живлення / частота GPU / турбо CPU, які лишились після обриву (restore_on_start.json)
+            d = _load_json(self.RESTORE_FILE, {})
+            if any(d.get(k) for k in ("power", "gpu", "boost", "sched")):
+                self._restore_after_restart()
+                done.append("живлення й частоту GPU повернуто")
+        except Exception as e:  # noqa: BLE001
+            left.append(f"живлення: {e}")
+        launch = self._launch_appids()
+        res, user = self._res_appids()
+        out = {"ok": not left, "done": done, "left": left, "launch_appids": launch, "res_appids": res,
+               "res_user": user, "data_mb": self._data_mb(), "takeover_mb": self._takeover_mb(), "mako_cap": mako,
+               "mako_run": M.mako_run_present()}
+        decky.logger.info(f"підготовка до видалення: {len(done)} повернуто, не вдалося {left}, "
+                          f"параметри запуску {len(launch)}, роздільність {len(res)}")
+        return out
+
+    async def prepare_uninstall(self):
+        """«Підготувати до видалення» (1.0). Повертає {"ok", "done": [..], "left": [..], "launch_appids": [..],
+        "res_appids": [..], "res_user": {appid: res}, "data_mb", "mako_cap": записи|None, "mako_run": bool}.
+        Під час гри — {"ok": False, "running": True, "left": [пояснення]}."""
+        for fn in (self._restore_display, self._tdp_restore, self._gpu_restore):   # цикл подій: свої знімки
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"підготовка до видалення: {e!r}")
+        try:
+            return await self._blocking(self._prepare_uninstall_sync)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.exception("підготовка до видалення")
+            return {"ok": False, "done": [], "left": [str(e)], "launch_appids": [], "res_appids": [],
+                    "res_user": {}, "data_mb": 0.0}
+
+    @staticmethod
+    def _has_files(path):
+        """У теці є хоч один файл (на будь-якій глибині)."""
+        return any(files for _r, _d, files in os.walk(path))
+
+    def _hlx_originals_busy(self):
+        """Ігри, оригінальні файли яких досі лежать у кеші (hlx/backup/<appid>): FSR 4 ще стоїть (files), оригінал
+        повернути не вдалося (left — бекап лишено навмисно) або тека бекапу не порожня — і бекапи без запису.
+        Видалити кеш тоді — стерти ЄДИНІ копії файлів гри (гру Nexus / Game Pass Steam не відновить)."""
+        busy, seen = [], set()
+        for fn in sorted(glob.glob(os.path.join(os.path.dirname(H.game_file("0")), "*.json"))):
+            appid = os.path.splitext(os.path.basename(fn))[0]
+            seen.add(appid)
+            g = _load_json(fn, {})
+            if g.get("files") or g.get("left") or self._has_files(H._backup_dir(appid)):
+                busy.append(g.get("name") or f"гра {appid}")
+        for bdir in sorted(glob.glob(os.path.join(H.root(), "backup", "*"))):
+            appid = os.path.basename(bdir)
+            if appid not in seen and os.path.isdir(bdir) and self._has_files(bdir):
+                busy.append(f"гра {appid} (оригінали без запису)")
+        return busy
+
+    def _takeover_dir(self):
+        """Колишні файли HelixSR гравця, які AutoFPS переніс із тек ігор (takeover_helixsr) — не наш кеш."""
+        return os.path.join(self.DATA_DIR, "hlx", "helixsr-takeover")
+
+    def _takeover_mb(self):
+        import cleanup as CL
+        d = self._takeover_dir()
+        if not os.path.isdir(d):
+            return 0.0
+        try:
+            mb = round(CL.du(d, time.monotonic() + 10)[0] / 2 ** 20, 1)
+        except Exception:  # noqa: BLE001
+            mb = 0.0
+        return max(mb, 0.1) if self._has_files(d) else 0.0      # дрібні файли — не «0 МБ» (кнопка в меню)
+
+    def _delete_plugin_data_sync(self, with_takeover=False):
+        if str(self.appid or (self._detect_game() or {}).get("appid") or ""):
+            return {"ok": False, "freed_mb": 0.0, "error": "Зараз запущена гра — закрий її й натисни ще раз"}
+        # оригінали файлів ігор, замінених FSR 4 Lite, лежать у цій теці (hlx/backup) — спершу повернути їх
+        busy = self._hlx_originals_busy()
+        if busy:
+            return {"ok": False, "freed_mb": 0.0,
+                    "error": "Кеш не видаляю: у ньому єдині копії оригінальних файлів гри (FSR 4 Lite) — "
+                             + ", ".join(busy[:5]) + ". Спершу «Підготувати до видалення»; якщо файли не "
+                             "повернулись — встав карту пам'яті з грою або поверни їх вручну з "
+                             "~/.local/share/autofps/hlx/backup/<appid> у теку гри"}
+        before = self._data_mb()
+        keep = "" if with_takeover else self._takeover_dir()
+        kept = self._takeover_mb() if keep else 0.0
+        errs = []
+
+        def onerr(fn, p, exc):
+            errs.append(f"{os.path.basename(p)}: {exc[1] if isinstance(exc, tuple) else exc}")
+
+        def rm(path):
+            if os.path.isdir(path) and not os.path.islink(path):
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(path, onexc=onerr)
+                else:
+                    shutil.rmtree(path, onerror=onerr)
+            else:
+                try:
+                    os.remove(path)
+                except OSError as e:
+                    errs.append(f"{os.path.basename(path)}: {e}")
+
+        if os.path.isdir(self.DATA_DIR):
+            if keep and os.path.isdir(keep):
+                # колишні файли HelixSR гравця лишаємо (окреме підтвердження в інтерфейсі), решту — геть
+                hlx_dir = os.path.dirname(keep)
+                for name in os.listdir(self.DATA_DIR):
+                    p = os.path.join(self.DATA_DIR, name)
+                    if os.path.normpath(p) != os.path.normpath(hlx_dir):
+                        rm(p)
+                for name in os.listdir(hlx_dir):
+                    p = os.path.join(hlx_dir, name)
+                    if os.path.normpath(p) != os.path.normpath(keep):
+                        rm(p)
+            else:
+                rm(self.DATA_DIR)
+        left = self._data_mb() if os.path.isdir(self.DATA_DIR) else 0.0
+        decky.logger.info(f"кеш AutoFPS видалено: {before - left:.1f} МБ" + (f", помилки {errs[:3]}" if errs else "")
+                          + (f", колишні файли HelixSR лишено ({kept} МБ)" if kept else ""))
+        return {"ok": not errs, "freed_mb": round(max(0.0, before - left), 1), "error": errs[0] if errs else "",
+                "kept_takeover_mb": kept}
+
+    async def delete_plugin_data(self, with_takeover=False):
+        """Видалити ~/.local/share/autofps (кеш HLX тощо) — після підтвердження в інтерфейсі. Колишні файли HelixSR
+        гравця (hlx/helixsr-takeover) — лише з with_takeover=True (окреме підтвердження).
+        Повертає {"ok", "freed_mb", "error", "kept_takeover_mb"}."""
+        try:
+            return await self._blocking(self._delete_plugin_data_sync, bool(with_takeover))
+        except Exception as e:  # noqa: BLE001
+            decky.logger.exception("видалення кешу")
+            return {"ok": False, "freed_mb": 0.0, "error": str(e)}
+
+    async def mako_run_present(self):
+        """Чи є ~/.local/bin/mako-run (1.0). Немає (MAKO видалено), а в параметрах запуску гри «mako-run …» від
+        AutoFPS — гра не запуститься: інтерфейс прибирає mako-run з параметрів таких ігор."""
+        return M.mako_run_present()
 
     async def qam_seen(self, key=None):
         """Фронтенд: гравець натиснув кнопку Steam / «…» (меню Steam) — наступна зміна ліміту FPS
@@ -6925,12 +8126,29 @@ class Plugin:
     async def set_setting(self, key, value):
         if key not in DEFAULT_SETTINGS:
             return False
+        ok, value = setting_value(key, value)
+        if not ok:
+            # 1.0: невалідне значення (напр. mode "abc") давало ValueError у int(mode) на кожному тіку
+            decky.logger.warning(f"налаштування {key}: недопустиме значення {value!r} — не змінюю")
+            return False
+        self._uninstall_undo()
         if key == "quiet" and getattr(self, "quiet_hold", None) is None and getattr(self, "loop", None) is not None:
             self.quiet_hold = str(self.settings.get("quiet", "off"))   # 0.96.1: до кінця дебаунсу гра — на старому
         self.settings[key] = value
         _save_json(SETTINGS_FILE, self.settings)
         self._after_setting(key, value)
         return True
+
+    async def uninstall_reenable(self):
+        """1.0: кнопка «Увімкнути знову» на банері «AutoFPS підготовлено до видалення» — зняти прапорець."""
+        await self._in_io(self._uninstall_undo)
+        return {"ok": not C.uninstall_prepared()}
+
+    def _uninstall_undo(self):
+        """1.0: після «Підготувати до видалення» гравець передумав — будь-яка дія в меню (налаштування, підбір,
+        роздільність, тихий режим гри) знімає прапорець, і обгортка знову працює як звичайно."""
+        if C.uninstall_prepared() and C.mark_uninstall_prepared(False):
+            decky.logger.info("прапорець «підготовлено до видалення» знято — AutoFPS знову діє з наступного запуску гри")
 
     # ---------------- окремі налаштування гри (як «профіль гри» у швидкому меню SteamOS)
 
@@ -6982,6 +8200,7 @@ class Plugin:
         a = str(appid or "")
         if not a or a == "0":
             return False
+        self._uninstall_undo()
         g = self.games.setdefault(a, {})
         if on:
             g.pop("quiet", None)
@@ -7037,6 +8256,7 @@ class Plugin:
     async def set_game_resolution(self, appid, res):
         """Вибрана в AutoFPS роздільність гри (Steam ставить її сам; тут — для підбору графіки)."""
         a = str(appid)
+        self._uninstall_undo()
         path = os.path.join(CFG_DIR, "resolution.json")
         data = _load_json(path, {})
         if res and res not in ("Default", "Native"):
@@ -7053,11 +8273,10 @@ class Plugin:
                               "ladder_sig", "quiet_fail"):
                         tune[k].pop(f, None)
             _save_json(TUNE_FILE, tune)
-        old = self.games.pop(a, None) or {}
-        for k in (f"{a}@quiet", f"{a}@max_quiet"):
-            self.games.pop(k, None)                # рівень FPS тихого режиму (0.95) — теж заново
-        if old.get("quiet") == "off":
-            self.games[a] = {"quiet": "off"}       # вимкнений для гри тихий режим — не губимо
+        old = dict(self.games.get(a) or {})
+        # рівень FPS (і тихого режиму, 0.95) і все, що залежить від навантаження (живлення, частота GPU, 1440×900), —
+        # заново; лічильник сесій, позначки інших перевірок, турбо, обмежувачі, вимкнений тихий режим — лишаються
+        self._forget_level(a, self.RES_FIELDS)
         if old.get("quiet_res_off") or (old.get("quiet_res") and not (res and res not in ("Default", "Native"))):
             # гравець повернув рідну замість 1440×900 тихого режиму — більше не пропонуємо її цій грі
             self.games.setdefault(a, {})["quiet_res_off"] = True
@@ -7150,7 +8369,10 @@ class Plugin:
         """Для інтерфейсу: телевізор і роздільність Steam для ігор.
         На телевізорі — усі встановлені ігри рендерять не вище tv_max_height (за замовчуванням
         1080p; 4K-телевізор масштабує сам), ручні 16:10 → 16:9. Після відключення повертаються
-        лише ті ігри, які змінив AutoFPS (ручна роздільність або «Default»)."""
+        лише ті ігри, які змінив AutoFPS (ручна роздільність або «Default»). 1.0: у потоці (усі appmanifest)."""
+        return await self._blocking(self._display_state_sync)
+
+    def _display_state_sync(self):
         ext = C.external_display()
         res = _load_json(os.path.join(CFG_DIR, "resolution.json"), {})
         on = bool(self.settings.get("dock_auto", True))
@@ -7217,6 +8439,7 @@ class Plugin:
         """Кнопка «Почати підбір»: гравець уже в грі — короткий розігрів і замір."""
         if not self.appid:
             return False
+        self._uninstall_undo()
         self.user_started = True
         now = time.time()
         self.samples = []
@@ -7229,11 +8452,36 @@ class Plugin:
 
     async def reprobe(self):
         if self.appid:
-            for k in (self.appid, f"{self.appid}@quiet", f"{self.appid}@max_quiet"):
-                self.games.pop(k, None)          # 0.95: рівень тихого режиму — окремий ключ
+            self._uninstall_undo()
+            self._forget_level(self.appid, self.LEVEL_FIELDS)   # лише рівень FPS; пам'ять навчання лишається
             _save_json(GAMES_FILE, self.games)
             self._start_probe(time.time())
         return True
+
+    # Поля запису games.json про рівень FPS (повторний замір їх прибирає) …
+    LEVEL_FIELDS = ("base", "mult", "native_p10", "device", "updated", "drop_pending", "drop_seq", "up_n")
+    # … і ще те, що залежить від навантаження гри (нова роздільність — заново)
+    RES_FIELDS = LEVEL_FIELDS + ("tdp", "tdp_w", "tdp_fps", "tdp_apu", "eco", "gpu", "gpu_fail", "gpu_starved",
+                                 "quiet_pair", "quiet_res", "quiet_res_check", "fg_advice")
+
+    def _forget_level(self, appid, fields):
+        """Прибрати поля fields із записів гри (спільний, тихого режиму, телевізора); порожні записи — геть.
+        З RES_FIELDS — ще й позначки збережених живлення / частоти GPU (вони про ті самі значення)."""
+        a = str(appid)
+        for k in [k for k in list(self.games) if k == a or k.startswith(f"{a}@")]:
+            g = self.games.get(k)
+            if not isinstance(g, dict):
+                self.games.pop(k, None)
+                continue
+            for f in fields:
+                g.pop(f, None)
+            if "tdp" in fields and isinstance(g.get("marks"), dict):
+                for m in [m for m in g["marks"] if m.startswith(("tdp:", "gpu:", "gpu_fail", "gpu_starved"))]:
+                    g["marks"].pop(m, None)
+                if not g["marks"]:
+                    g.pop("marks", None)
+            if not g:
+                self.games.pop(k, None)
 
     def _mark_app(self, appid, enabled=None, seen=None):
         if not appid or str(appid) == "0":
@@ -7260,6 +8508,8 @@ class Plugin:
 
     async def set_game_enabled(self, appid, enabled):
         """Фронтенд повідомляє, що змінив параметри запуску гри."""
+        if enabled:
+            self._uninstall_undo()               # 1.0: явне увімкнення AutoFPS у грі — плагін знову діє
         self._mark_app(appid, enabled=enabled)
         if not enabled:
             self._unlock_game_files(appid)   # без AutoFPS гра знову сама зберігає налаштування
@@ -7351,16 +8601,18 @@ class Plugin:
         return games
 
     async def list_games(self):
-        """Встановлені ігри Steam (для кнопки «Увімкнути AutoFPS у грі»)."""
-        apps = _load_json(APPS_FILE, {})
-        out = []
-        for a, g in self._installed_games().items():
-            info = apps.get(a, {})
-            out.append({"appid": int(a), "name": g["name"],
-                        "enabled": bool(info.get("enabled")),
-                        "seen": int(info.get("seen", 0)),
-                        "shortcut": bool(g.get("shortcut")), "launcher": g.get("launcher", "")})
-        return sorted(out, key=lambda g: g["name"].lower())
+        """Встановлені ігри Steam (для кнопки «Увімкнути AutoFPS у грі»). 1.0: у потоці — читає всі appmanifest і ярлики."""
+        def job():
+            apps = _load_json(APPS_FILE, {})
+            out = []
+            for a, g in self._installed_games().items():
+                info = apps.get(a, {})
+                out.append({"appid": int(a), "name": g["name"],
+                            "enabled": bool(info.get("enabled")),
+                            "seen": int(info.get("seen", 0)),
+                            "shortcut": bool(g.get("shortcut")), "launcher": g.get("launcher", "")})
+            return sorted(out, key=lambda g: g["name"].lower())
+        return await self._blocking(job)
 
     async def _blocking(self, fn, *args):
         return await asyncio.get_event_loop().run_in_executor(None, fn, *args)
@@ -7482,7 +8734,8 @@ class Plugin:
 
     async def hlx_update(self):
         try:
-            ver = await self._blocking(H.download, decky.logger.info)
+            # кнопка «Оновити»: найновіший реліз HelixSR, навіть не перевірений AutoFPS (у меню — позначка)
+            ver = await self._blocking(lambda: H.download(decky.logger.info, allow_unverified=True))
             return {"ok": True, "version": ver}
         except Exception as e:  # noqa: BLE001
             decky.logger.error(f"hlx_update: {e!r}")
@@ -7550,22 +8803,33 @@ class Plugin:
     def _sessions_append(self, rec):
         """Рядок у sessions.jsonl (останні 300): повна сесія радника або обірвана (0.95, "end")."""
         path = self._sessions_path()
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            lines = []
-            if os.path.isfile(path):
-                with open(path, encoding="utf-8") as f:
-                    lines = f.read().splitlines()[-299:]
-            lines.append(json.dumps(rec, ensure_ascii=False))
-            with open(path, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines) + "\n")
-        except OSError as e:
-            decky.logger.warning(f"радник: sessions.jsonl: {e}")
+        # 1.0: під замком (кінець гри в циклі подій і обірвана сесія в потоці), без недописаних рядків (NUL після
+        # примусового перезавантаження), запис — через тимчасовий файл (обрізаний посередині файл губив усю історію)
+        with self._SESSIONS_LOCK:
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                lines = []
+                if os.path.isfile(path):
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        lines = [ln for ln in f.read().replace("\0", "").splitlines() if ln.strip().startswith("{")]
+                    lines = lines[-299:]
+                lines.append(json.dumps(rec, ensure_ascii=False))
+                tmp = f"{path}.{os.getpid()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            except OSError as e:
+                decky.logger.warning(f"радник: sessions.jsonl: {e}")
+
+    _SESSIONS_LOCK = __import__("threading").Lock()
 
     def _session_health(self):
         """0.95: у кожен запис сесії — пік відеопам'яті, простій через пам'ять (PSI full) і чи гра зависала."""
         psi0, psi1 = getattr(self, "psi0", None), self._psi_full_s()
         meds = getattr(self, "gpu_clk_meds", None) or []
+        ga = getattr(self, "sess_gpu_all", None) or []
         return {"gtt_peak": round(float(getattr(self, "gtt_peak", 0.0) or 0.0), 3),
                 "psi_stall_s": round(psi1 - psi0, 1) if psi0 is not None and psi1 is not None else None,
                 "hung": bool(getattr(self, "hang_seen", False)),
@@ -7573,6 +8837,9 @@ class Plugin:
                 # падіння за 60 с — можливий ранній сигнал витіснення відеопам'яті перед зависанням
                 "gpu_mhz": round(percentile(meds, 0.5)) if meds else None,
                 "gpu_drop60_max": round(float(getattr(self, "gpu_drop_max", 0.0) or 0.0)) if meds else None,
+                **self._clk_stats(),
+                "gpu_load_med": round(percentile(ga, 0.5), 1) if len(ga) >= self.ADV_GPU_MIN_N else None,
+                "stable": self._stab_summary(),
                 "decision": self._arb_text()}
 
     def _advisor_tick(self, now):
@@ -7588,7 +8855,7 @@ class Plugin:
             return
         if getattr(self, "sess", None) is None or self.sess.appid != str(self.appid):
             self.sess = ADV.SessAgg(self.appid, self.game_started)
-        w, _wh, raw_dis = P.battery_power()
+        w, _wh, raw_dis, _pc = self._battery_now()
         dis = raw_dis and not self.ac            # Long_Life: на зарядці — не споживання системи
         s = EN.snapshot(w, dis)
         prof = self.pw.key(self.tdp_cur) if self.tdp_cur is not None and self.pw.levels else "?"
@@ -7641,7 +8908,7 @@ class Plugin:
             if not ws:
                 return None
             w = sorted(ws)[len(ws) // 2]
-            _pw, wh, _dis = P.battery_power()
+            _pw, wh, _dis, _pc = self._battery_now()
             full = EN.battery_full_wh()
             return {"w": round(w, 1), "min_now": int(wh / w * 60) if wh else None,
                     "min_full": int(full / w * 60) if full else None, "n": len(ws)}
@@ -7851,38 +9118,114 @@ class Plugin:
 
     # ---------------- «Перевірити оновлення» (AutoFPS, MAKO, FSR 4 Lite) — на вимогу
 
-    AFPS_RELEASES = "https://api.github.com/repos/olliolliolli/deck-auto-fps/releases?per_page=8"
+    # 1.0: стабільні релізи — теги vX.Y.Z (не pre-release, workflow release.yml); тестові збірки з main —
+    # pre-release vX.Y.Z-bN (build.yml). За замовчуванням оновлювач бачить лише стабільні: /releases/latest
+    # (найновіший не-pre-release; у списку з сотнею тестових збірок стабільний випадав би за сторінку).
+    AFPS_RELEASES = "https://api.github.com/repos/olliolliolli/deck-auto-fps/releases?per_page=100"
+    AFPS_LATEST = "https://api.github.com/repos/olliolliolli/deck-auto-fps/releases/latest"
+    UPDATE_CHANNELS = ("stable", "test")
 
-    def _autofps_latest(self):
-        """Останній версійний реліз AutoFPS (теги v<версія>-b<збірка>) з AutoFPS.zip і sha256."""
+    def _was_test_install(self):
+        """Чи стояла тестова збірка: поточний пакет зібраний CI з номером (-bN) або раніше працювали версії до 1.0
+        (їх роздавали лише тестовими збірками vX.Y.Z-bN)."""
+        try:
+            if self._plugin_meta()[1] is not None:
+                return True
+            import versions
+            order = (_load_json(versions.FILE, {}) or {}).get("order") or []
+            return any(self._ver_tuple(str(v)) < (1, 0, 0) for v in order if self._ver_tuple(str(v)))
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _plugin_meta():
         meta = _load_json(os.path.join(_PLUGIN_DIR, "package.json"), {})
-        cur = meta.get("version", "?")
         try:
-            cur_b = int(meta["build"]) if meta.get("build") is not None else None   # CI пише номер збірки
+            build = int(meta["build"]) if meta.get("build") is not None else None   # CI пише номер збірки
         except (TypeError, ValueError):
-            cur_b = None
+            build = None
+        return str(meta.get("version", "?")), build
+
+    def _update_channel(self):
+        ch = str((getattr(self, "settings", None) or {}).get("update_channel") or "stable")
+        return ch if ch in self.UPDATE_CHANNELS else "stable"
+
+    @classmethod
+    def _rel_key(cls, ver, build):
+        """Порядок версій: стабільна vX.Y.Z новіша за будь-яку тестову vX.Y.Z-bN тієї ж версії
+        (тестові збірки йдуть до тегу; після тегу CI вимагає підняти версію). Без номера збірки
+        (стабільний реліз або зібрано вручну) — як стабільна."""
+        return (cls._ver_tuple(ver), 1, 0) if build is None else (cls._ver_tuple(ver), 0, int(build))
+
+    @classmethod
+    def _rel_newer(cls, ver, build, cur, cur_b):
+        """Реліз (ver, build) — оновлення для встановленого (cur, cur_b)? Стабільний X.Y.Z НЕ новіший за встановлену
+        тестову X.Y.Z-bN: тестові збірки версії X.Y.Z — це шлях до тегу vX.Y.Z (після тегу CI вимагає підняти
+        версію), тож після оновлення через v1.0.0-bN той самий код удруге як v1.0.0 не пропонуємо."""
+        if build is None and cur_b is not None and cls._ver_tuple(ver) == cls._ver_tuple(cur):
+            return False
+        return cls._rel_key(ver, build) > cls._rel_key(cur, cur_b)
+
+    def _autofps_latest(self, channel=None):
+        """Найновіший реліз AutoFPS з AutoFPS.zip і sha256 для каналу: stable — лише стабільні
+        (vX.Y.Z, не pre-release); test — ще й тестові збірки з main (vX.Y.Z-bN)."""
+        cur, cur_b = self._plugin_meta()
+        channel = channel if channel in self.UPDATE_CHANNELS else self._update_channel()
         out = {"current": cur, "current_build": cur_b, "latest": None, "latest_build": None,
-               "url": "", "sha256": "", "update": False, "error": ""}
+               "url": "", "sha256": "", "update": False, "error": "", "channel": channel,
+               "prerelease": False}
         try:
-            rels = json.loads(F.http_get(self.AFPS_RELEASES, timeout=20))
+            try:
+                rels = json.loads(F.http_get(self.AFPS_RELEASES if channel == "test" else self.AFPS_LATEST,
+                                             timeout=20))
+            except RuntimeError as e:
+                if channel == "test" or "404" not in str(e):
+                    raise
+                rels = []                         # /releases/latest: 404 — стабільних релізів ще немає
+            if isinstance(rels, dict) and rels.get("tag_name") is not None:
+                rels = [rels]                     # /releases/latest — один реліз
+            elif isinstance(rels, dict) and str(rels.get("message", "")).lower() == "not found":
+                rels = []                         # стабільних релізів ще немає
+            if not isinstance(rels, list):
+                raise ValueError("GitHub повернув не список релізів")
             best = None
             for rel in rels:
-                m = re.fullmatch(r"v(\d+\.\d+\.\d+)-b(\d+)", rel.get("tag_name", ""))
-                asset = next((a for a in rel.get("assets", []) if a.get("name") == "AutoFPS.zip"), None)
-                if not m or not asset or rel.get("draft"):     # CI публікує v*-b* як pre-release
+                if not isinstance(rel, dict) or rel.get("draft"):
                     continue
-                key = (self._ver_tuple(m.group(1)), int(m.group(2)))
+                tag = str(rel.get("tag_name") or "")
+                pre = bool(rel.get("prerelease"))
+                ms = re.fullmatch(r"v(\d+\.\d+\.\d+)", tag)
+                mt = re.fullmatch(r"v(\d+\.\d+\.\d+)-b(\d+)", tag)
+                if ms and not pre:
+                    ver, build = ms.group(1), None
+                elif mt and channel == "test":
+                    ver, build = mt.group(1), int(mt.group(2))
+                else:
+                    continue                      # «latest», чернетки, тестові на стабільному каналі
+                asset = next((a for a in rel.get("assets") or []
+                              if isinstance(a, dict) and a.get("name") == "AutoFPS.zip"), None)
+                if not asset or not asset.get("browser_download_url"):
+                    continue
+                key = self._rel_key(ver, build)
                 if best is None or key > best[0]:
-                    best = (key, m, asset)
+                    best = (key, ver, build, asset, pre)
             if best:
-                _key, m, asset = best
+                _key, ver, build, asset, pre = best
                 d = str(asset.get("digest") or "")
-                out.update(latest=m.group(1), latest_build=int(m.group(2)), url=asset["browser_download_url"],
+                out.update(latest=ver, latest_build=build, url=asset["browser_download_url"], prerelease=pre,
                            sha256=d.split(":", 1)[1] if d.startswith("sha256:") else "")
-            out["update"] = bool(out["latest"]) and self._newer(out["latest"], out["latest_build"], cur, cur_b)
+                out["update"] = self._rel_newer(ver, build, cur, cur_b)
         except Exception as e:  # noqa: BLE001
             out["error"] = str(e)[:200]
         return out
+
+    async def plugin_version(self):
+        """Версія для «Сервіс» (без мережі): версія, номер збірки CI, канал оновлень."""
+        try:
+            ver, build = await self._blocking(self._plugin_meta)
+        except Exception:  # noqa: BLE001
+            ver, build = "?", None
+        return {"version": ver, "build": build, "channel": self._update_channel()}
 
     @staticmethod
     def _ver_tuple(v):

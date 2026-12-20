@@ -39,8 +39,8 @@ def _inside(base, path):
 
 def _read_lines(path):
     try:
-        with open(path, encoding="utf-8-sig", errors="ignore") as f:
-            return f.readlines()
+        import safe_io                         # 1.0: байти не-UTF-8 не губляться, BOM / CRLF — при записі
+        return safe_io.read_lines(path)[0]
     except OSError:
         return []
 
@@ -88,11 +88,9 @@ def _remove_keys(lines, section, keys):
 
 
 def _write(path, lines):
+    import safe_io                             # 1.0: атомарно, з fsync, тим самим кодуванням і правами
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".autofps.tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.writelines(lines)
-    os.replace(tmp, path)
+    safe_io.write_lines(path, lines, respect_ro=False)
 
 
 def _ini_apply(path, section, keys, prev):

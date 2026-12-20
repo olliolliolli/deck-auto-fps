@@ -101,3 +101,5 @@ export const Router: { MainRunningApp?: { appid: number | string } } = {};
 
 export const findModuleExport = vi.fn((_filter: (e: any) => boolean) => undefined);
 export const useQuickAccessVisible = () => true;
+
+export const NavEntryPositionPreferences = { FIRST: 0, LAST: 1, MAINTAIN_X: 2, MAINTAIN_Y: 3, PREFERRED_CHILD: 4 };

@@ -10,12 +10,13 @@ from unittest import mock
 import logging
 import types
 
+import _home  # noqa: E402  1.0: тимчасова домашня тека — до імпорту модулів плагіна
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "defaults", "bin"))
 d = types.ModuleType("decky")
 d.logger = logging.getLogger("t")
-d.DECKY_USER_HOME = os.path.expanduser("~")
+d.DECKY_USER_HOME = _home.isolate()
 d.DECKY_PLUGIN_DIR = ROOT
 
 

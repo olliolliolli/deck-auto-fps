@@ -7,6 +7,8 @@ import tempfile
 import types
 import unittest
 
+import _home  # noqa: E402  1.0: тимчасова домашня тека — до імпорту модулів плагіна
+_home.isolate()
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "defaults", "bin"))
 import dock_audio as DA  # noqa: E402
