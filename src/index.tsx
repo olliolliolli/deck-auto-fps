@@ -32,11 +32,11 @@ import { C } from "./ui/theme";
 import { Ue5Section } from "./ui/Ue5Section";
 import { LessonsNote } from "./ui/LessonsNote";
 import { CleanupSection } from "./ui/CleanupSection";
-import { UninstallSection } from "./ui/UninstallSection";
+import { DOCK_PREV, UninstallSection } from "./ui/UninstallSection";
 import { ActionButton, AToggle, BigButton, Check, FButton, FooterNote, Label, MoreBlock, Note, Pills, Select } from "./ui/widgets";
 import { appliedQuietRes, planQuietRes, QUIET_PREV, settleQuietRes, type QuietOp } from "./quietRes";
 import { errText, must, safe, toastErr, useAct } from "./ui/act";
-import { life, mayWrite } from "./lifecycle";
+import { capRestored, life, mayWrite } from "./lifecycle";
 
 declare const SteamClient: any;
 
@@ -255,7 +255,19 @@ type HlxGame = {
   ratio?: number;
   verdict: { ok: boolean; detail: string } | null;
 };
-type HlxStatus = { installed: string | null; latest: string | null; update: boolean; verified?: boolean; check_error: string; game: HlxGame | null };
+type HlxStatus = {
+  installed: string | null;
+  latest: string | null;
+  update: boolean;
+  /** остання версія на GitHub перевірена AutoFPS */
+  verified?: boolean;
+  /** встановлена (завантажена) версія перевірена AutoFPS */
+  installed_verified?: boolean;
+  /** остання версія, яку AutoFPS перевірив */
+  verified_version?: string;
+  check_error: string;
+  game: HlxGame | null;
+};
 type MakoInfo = {
   installed: boolean;
   plugin: string | null;
@@ -305,7 +317,7 @@ const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audi
 const qamSeen = callable<[key?: number], boolean>("qam_seen");
 const onSuspendCall = callable<[], boolean>("on_suspend");
 const onResumeCall = callable<[], boolean>("on_resume");
-type RevertResp = { ok: boolean; done: number; skipped: string[]; errors: string[] };
+type RevertResp = { ok: boolean; done: number; skipped: string[]; errors: string[]; done_list?: string[] };
 const revertAll = callable<[], RevertResp>("revert_all");
 type UpdInfo = {
   autofps?: {
@@ -1219,7 +1231,9 @@ function FsrTab() {
     }
   }
 
-  const ver = st?.installed ? `HLX FSR 4 Lite ${st.installed}` : "HLX FSR 4 Lite ще не завантажено";
+  const ver = st?.installed
+    ? `HLX FSR 4 Lite ${st.installed}${st.installed_verified === false ? " · не перевірена AutoFPS" : ""}`
+    : "HLX FSR 4 Lite ще не завантажено";
   return (
     <>
       <PanelSection>
@@ -1309,11 +1323,22 @@ function FsrTab() {
           <div style={C.dim}>
             {st?.update && st.latest ? `Доступна ${st.latest}${st.verified ? "" : " (ще не перевірена AutoFPS)"}` : st?.latest ? "Актуальна версія" : st?.check_error ? `Перевірка: ${st.check_error}` : "FSR 4.1.2 Lite від HelixSR — для графіки AMD без апаратного FSR 4 (як у Legion Go S)"}
           </div>
+          {st?.installed && st.installed_verified === false && (
+            <div style={{ ...C.dim, color: C.warn }}>
+              ⚠ Ця версія не перевірена AutoFPS{st.verified_version ? ` (перевірена — ${st.verified_version})` : ""}: можливі падіння чи артефакти в окремих іграх
+            </div>
+          )}
         </div>
         {st?.update && (
           <PanelSectionRow>
             <ActionButton
               disabled={!!busy}
+              danger={!st.verified}
+              description={
+                st.verified
+                  ? undefined
+                  : `Версію ${st.latest} AutoFPS ще не перевірив${st.verified_version ? ` (перевірена — ${st.verified_version})` : ""}. Вона може працювати гірше або ламати окремі ігри — оновлюй, лише якщо готовий перевірити сам`
+              }
               onClick={() =>
                 run("Завантажую оновлення (~300 МБ)…", async () => {
                   const r = must(await hlxUpdate());
@@ -1321,7 +1346,7 @@ function FsrTab() {
                 })
               }
             >
-              {busy || `Оновити до ${st.latest}`}
+              {busy || `Оновити до ${st.latest}${st.verified ? "" : " (не перевірена AutoFPS)"}`}
             </ActionButton>
           </PanelSectionRow>
         )}
@@ -2106,14 +2131,16 @@ function SoundSection() {
 function RevertAllButton() {
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [res, setRes] = useState<RevertResp | null>(null);
   const t = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(t.current), []);
   return (
+    <>
     <PanelSectionRow>
       <ActionButton
         danger
         disabled={busy}
-        description="Прибирає з усіх ігор те, що туди додав AutoFPS: FSR 4 Lite, твіки Unreal і Unity, пропуск заставок, 1440×900 тихого режиму. Графіка кожної гри стане оригінальною з її наступного запуску. Запущену гру пропускає. Налаштування AutoFPS лишаються. Перед видаленням плагіна — краще «Підготувати до видалення» нижче"
+        description="Прибирає з усіх ігор те, що туди додав AutoFPS: FSR 4 Lite, твіки Unreal і Unity, пропуск заставок, 1440×900 тихого режиму. Графіка незапущених ігор стає оригінальною одразу, запущеної — після того, як її закриєш. Налаштування AutoFPS лишаються. Перед видаленням плагіна — краще «Підготувати до видалення» нижче"
         onClick={async () => {
           if (!armed) {
             setArmed(true);
@@ -2125,13 +2152,15 @@ function RevertAllButton() {
           setBusy(true);
           try {
             const r = await revertAll();
+            if (!r || typeof r !== "object") throw new Error("бекенд не відповів");
+            setRes(r);
             toaster.toast({
               title: "AutoFPS: ігри повернуто",
-              body: `Змін прибрано: ${r.done}.` + (r.skipped.length ? ` Пропущено: ${r.skipped.join(", ")}.` : "") +
-                (r.errors.length ? ` Помилки: ${r.errors.join("; ")}` : " Графіка — з наступного запуску кожної гри"),
+              body: `Змін прибрано: ${r.done ?? 0}.` + (r.skipped?.length ? ` Пропущено: ${r.skipped.length}.` : "") +
+                (r.errors?.length ? ` Помилок: ${r.errors.length} — подробиці у «Сервіс»` : ""),
             });
           } catch (e) {
-            toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e)}` });
+            toastErr(e);
           } finally {
             setBusy(false);
           }
@@ -2140,6 +2169,21 @@ function RevertAllButton() {
         {busy ? "Повертаю…" : armed ? "⚠ Точно? Натисни ще раз" : "Повернути всі ігри як було"}
       </ActionButton>
     </PanelSectionRow>
+    {res && (
+      <div style={{ ...C.card, marginBottom: "6px" }} data-testid="revert-summary">
+        {(res.done_list ?? []).map((d, i) => (
+          <div key={`d${i}`} style={{ ...C.dim, color: C.ok }}>✓ {d}</div>
+        ))}
+        {!res.done_list?.length && <div style={C.dim}>Змін прибрано: {res.done ?? 0}</div>}
+        {(res.skipped ?? []).map((d, i) => (
+          <div key={`s${i}`} style={C.dim}>• Пропущено: {d}</div>
+        ))}
+        {(res.errors ?? []).map((d, i) => (
+          <div key={`e${i}`} style={{ ...C.dim, color: C.warn }}>⚠ {d}</div>
+        ))}
+      </div>
+    )}
+    </>
   );
 }
 
@@ -2213,7 +2257,7 @@ function UpdatesSection({ st, update }: { st: Status; update: (k: keyof Settings
           {info.error && <Note>Не вдалося: {info.error}</Note>}
           {a && row("AutoFPS", withBuild(a.current, a.current_build), withBuild(a.latest, a.latest_build), a.update, a.error)}
           {m && row("MAKO", m.plugin, m.latest, !!m.update, m.check_error)}
-          {h && row("FSR 4 Lite + OptiScaler", h.installed ?? "не завантажено", h.latest, !!h.update, h.check_error)}
+          {h && row("FSR 4 Lite + OptiScaler", h.installed ? `${h.installed}${h.installed_verified === false ? " (не перевірена)" : ""}` : "не завантажено", h.latest, !!h.update, h.check_error)}
         </div>
       )}
       {a?.update && a.url && (
@@ -2238,6 +2282,12 @@ function UpdatesSection({ st, update }: { st: Status; update: (k: keyof Settings
         <PanelSectionRow>
           <ActionButton
             disabled={!!busy}
+            danger={h.verified === false}
+            description={
+              h.verified === false
+                ? `AutoFPS ще не перевірив цю версію${h.verified_version ? ` (перевірена — ${h.verified_version})` : ""}: можливі падіння чи артефакти — оновлюй, лише якщо готовий перевірити сам`
+                : undefined
+            }
             onClick={async () => {
               setBusy("Завантажую FSR 4 Lite (~300 МБ)…");
               try {
@@ -2795,21 +2845,25 @@ export default definePlugin(() => {
     });
   const onMakoCapRestore = (data: { recs?: Record<string, CapRec> } | null) =>
     serial(async () => {
-      const recs = Object.values(data?.recs ?? {});
-      if (!recs.length) return;
       let ok = true;
-      for (const rec of recs) {
-        try {
-          const cfg = await makoCall<{ config?: Record<string, unknown> }>("get_profile_config", rec.profile, rec.mode);
-          // гравець сам змінив ліміт у MAKO — не чіпаємо
-          if (Number(cfg?.config?.base_fps_cap ?? 0) === Number(rec.ours)) {
-            await makoCall("update_profile_config_fields", rec.profile, { base_fps_cap: Number(rec.orig) || 0 }, rec.mode);
+      try {
+        const recs = Object.values(data?.recs ?? {});
+        if (!recs.length) return;
+        for (const rec of recs) {
+          try {
+            const cfg = await makoCall<{ config?: Record<string, unknown> }>("get_profile_config", rec.profile, rec.mode);
+            // гравець сам змінив ліміт у MAKO — не чіпаємо
+            if (Number(cfg?.config?.base_fps_cap ?? 0) === Number(rec.ours)) {
+              await makoCall("update_profile_config_fields", rec.profile, { base_fps_cap: Number(rec.orig) || 0 }, rec.mode);
+            }
+          } catch {
+            ok = false;                        // MAKO недоступний — спробуємо при наступному старті
           }
-        } catch {
-          ok = false;                        // MAKO недоступний — спробуємо при наступному старті
         }
+        if (ok) await makoCapCleared().catch(() => false);
+      } finally {
+        capRestored(ok);                       // «Підготувати до видалення» чекає саме на це
       }
-      if (ok) await makoCapCleared();
     });
   addEventListener<[{ appid: string; cap: number; ac: boolean }]>("autofps_mako_cap", onMakoCap);
   addEventListener<[{ recs?: Record<string, CapRec> } | null]>("autofps_mako_cap_restore", onMakoCapRestore);
@@ -2895,7 +2949,7 @@ export default definePlugin(() => {
       /* старий Steam без цієї функції */
     }
   };
-  const DOCK_PREV = "autofps_dock_prev";   // {appid: [було до ТВ, поставив AutoFPS]}
+  // DOCK_PREV ({appid: [було до ТВ, поставив AutoFPS]}) — спільний з «Підготувати до видалення»
   const dockSync = async () => {
     if (!mayWrite()) return;
     let d: DisplayState;

@@ -24,9 +24,10 @@ export type CleanSnap = { items: CleanItem[]; error: string | null; pending: num
 type DeleteResp = { ok: boolean; freed: number; deleted: string[]; errors: string[]; data_appids: string[] };
 
 /** 1.0: залишки чужих програм (lsfg-vk, HelixSR, поставлені вручну) — від бекенда (A1). */
-export type ForeignItem = { id: string; name: string; path: string; mb: number };
-type ForeignResp = { ok: boolean; freed_mb?: number; errors?: string[] };
-const foreignLeftovers = callable<[], ForeignItem[]>("foreign_leftovers");
+export type ForeignItem = { id: string; title: string; mb: number; paths: string[]; note?: string };
+type ForeignList = { ok: boolean; items?: ForeignItem[]; error?: string };
+type ForeignResp = { ok: boolean; removed?: string[]; errors?: string[] };
+const foreignLeftovers = callable<[], ForeignList>("foreign_leftovers");
 const foreignCleanup = callable<[ids: string[]], ForeignResp>("foreign_cleanup");
 
 const cleanupScan = callable<[running?: number | null], CleanSnap>("cleanup_scan");
@@ -78,7 +79,7 @@ export function ForeignLeftovers({ reloadKey, blocked }: { reloadKey: number; bl
   const load = async () => {
     try {
       const r = await foreignLeftovers();
-      const list = Array.isArray(r) ? r.filter((i) => i && typeof i.id === "string") : [];
+      const list = (r?.ok !== false && Array.isArray(r?.items) ? r.items : []).filter((i) => i && typeof i.id === "string");
       setItems(list);
       setSel(new Set(list.map((i) => i.id)));
     } catch {
@@ -104,9 +105,10 @@ export function ForeignLeftovers({ reloadKey, blocked }: { reloadKey: number; bl
       const r = await foreignCleanup(chosen.map((i) => i.id));
       if (!r) throw new Error("бекенд не відповів");
       const errs = r.errors ?? [];
+      const removed = r.removed ?? [];
       toaster.toast({
         title: "AutoFPS: прибирання",
-        body: (r.ok || !errs.length ? `Звільнено ${fmtSize((Number(r.freed_mb) || 0) * 2 ** 20)}` : "Не прибрано") +
+        body: (removed.length ? `Прибрано: ${removed.length} ${removed.length === 1 ? "шлях" : removed.length <= 4 ? "шляхи" : "шляхів"}` : "Нічого не прибрано") +
           (errs.length ? `. Не вдалося: ${errs.join("; ").slice(0, 200)}` : ""),
       });
     } catch (e) {
@@ -119,11 +121,11 @@ export function ForeignLeftovers({ reloadKey, blocked }: { reloadKey: number; bl
   return (
     <div data-testid="cleanup-foreign">
       <Label>Залишки інших програм · {fmtSize(items.reduce((s, i) => s + (Number(i.mb) || 0), 0) * 2 ** 20)}</Label>
-      <Note>Файли програм, поставлених окремо від AutoFPS (lsfg-vk, HelixSR вручну тощо). Прибирає лише вибране і після підтвердження</Note>
+      <Note>Файли програм, поставлених окремо від AutoFPS (lsfg-vk, HelixSR вручну тощо). Прибирає лише вибране і після підтвердження. Під час гри HelixSR не прибирається</Note>
       {items.map((it) => (
         <div key={it.id}>
           <AToggle
-            label={`${it.name} · ${fmtSize((Number(it.mb) || 0) * 2 ** 20)}`}
+            label={`${it.title || it.id} · ${fmtSize((Number(it.mb) || 0) * 2 ** 20)}`}
             checked={sel.has(it.id)}
             disabled={busy}
             onChange={(v) => {
@@ -136,7 +138,11 @@ export function ForeignLeftovers({ reloadKey, blocked }: { reloadKey: number; bl
               });
             }}
           />
-          <div style={{ ...C.dim, padding: "0 2px 4px" }}>{it.path}</div>
+          <div style={{ ...C.dim, padding: "0 2px 4px" }}>
+            {it.note ? `${it.note}. ` : ""}
+            {(it.paths ?? []).slice(0, 3).join(", ")}
+            {(it.paths?.length ?? 0) > 3 ? ` і ще ${it.paths.length - 3}` : ""}
+          </div>
         </div>
       ))}
       <PanelSectionRow>

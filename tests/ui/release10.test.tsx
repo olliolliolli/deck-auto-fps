@@ -109,38 +109,50 @@ describe("меню: помилка get_status", () => {
 });
 
 describe("Підготувати до видалення", () => {
-  it("подвійне підтвердження → prepare_uninstall → Steam: параметри запуску й роздільність → підсумок → кеш", async () => {
-    const opts: Record<number, string> = { 10: "~/.local/bin/mako-run ~/.local/bin/autofps-launch %command% -dx12", 11: "%command%" };
-    const set = vi.fn();
+  it("подвійне підтвердження → prepare_uninstall → параметри запуску, роздільність (res_user, ТВ), ліміт MAKO → підсумок → кеш", async () => {
+    const opts: Record<number, string> = {
+      10: "~/.local/bin/mako-run ~/.local/bin/autofps-launch %command% -dx12",
+      11: "%command%",
+      12: "~/.local/bin/mako-run %command%",
+    };
+    const res: Record<number, string> = { 30: "1920x1080", 31: "1280x800" };
     steam({
+      GetResolutionOverrideForApp: vi.fn((id: number) => Promise.resolve(res[id] ?? "Default")),
       SetAppResolutionOverride: vi.fn((id: number) => (id === 21 ? Promise.reject(new Error("ні")) : undefined)),
-      SetAppLaunchOptions: set,
     });
-    localStorage.setItem("autofps_dock_prev", "{}");
+    // ТВ: 30 — досі 1080p від AutoFPS (повертаємо 1280x800, що було до ТВ); 31 — гравець змінив сам (не чіпаємо)
+    localStorage.setItem("autofps_dock_prev", JSON.stringify({ 30: ["1280x800", "1920x1080"], 31: ["Default", "1920x1080"] }));
     const lo = await import("../../src/launchOptions");
     const rd = vi.spyOn(lo, "readLaunchOptions").mockImplementation(async (id: number) => opts[id] ?? "");
     const wr = vi.spyOn(lo, "writeLaunchOptions").mockImplementation(async (id: number, v: string) => ((opts[id] = v), true));
-    onCall("prepare_uninstall", () => ({
-      ok: true, done: ["Графіку 3 ігор повернуто"], left: ["Гра X: файл зайнятий"],
-      launch_appids: [10, 11], res_appids: [20, 21], data_mb: 312.4,
-    }));
-    onCall("delete_plugin_data", () => ({ ok: true, freed_mb: 312.4 }));
+    const { capRestored } = await import("../../src/lifecycle");
+    onCall("prepare_uninstall", () => {
+      window.setTimeout(() => capRestored(true), 30);                      // обробник події MAKO закінчить пізніше
+      return {
+        ok: true, done: ["Графіку 3 ігор повернуто"], left: ["Гра X: файл зайнятий"],
+        launch_appids: ["10", "11", "12"], res_appids: ["20", "21", "22"], res_user: { "22": "1440x900" },
+        data_mb: 312.4, mako_cap: { recs: {} }, mako_run: false,
+      };
+    });
+    onCall("delete_plugin_data", () => ({ ok: true, freed_mb: 312.4, error: "" }));
     render(<UninstallSection gameRunning={false} />);
-    const btn = screen.getByRole("button", { name: "Підготувати до видалення" });
-    fireEvent.click(btn);
+    fireEvent.click(screen.getByRole("button", { name: "Підготувати до видалення" }));
     expect(callsOf("prepare_uninstall")).toHaveLength(0);                    // перше натискання — лише підтвердження
     fireEvent.click(screen.getByRole("button", { name: /Точно\?/ }));
     const sum = await screen.findByTestId("uninstall-summary");
-    expect(callsOf("prepare_uninstall")).toHaveLength(1);
-    expect(opts[10]).toBe("~/.local/bin/mako-run %command% -dx12");          // лише autofps-launch; MAKO лишився
-    expect(wr).toHaveBeenCalledTimes(1);                                       // 11 без обгортки — не чіпали
+    expect(opts[10]).toBe("%command% -dx12");                                  // MAKO видалено — mako-run теж
+    expect(opts[12]).toBe("%command%");
+    expect(wr).toHaveBeenCalledTimes(2);                                       // 11 — нічого прибирати
     const SC = (globalThis as any).SteamClient.Apps;
-    expect(SC.SetAppResolutionOverride.mock.calls).toEqual([[20, "Default"], [21, "Default"]]);
-    expect(sum.textContent).toMatch(/Графіку 3 ігор повернуто/);
-    expect(sum.textContent).toMatch(/параметрів запуску: 1 гра/);
-    expect(sum.textContent).toMatch(/Роздільність Steam повернуто .*: 1 гра/);
-    expect(sum.textContent).toMatch(/Гра X: файл зайнятий/);
-    expect(sum.textContent).toMatch(/роздільність Steam не повернуто/);
+    expect(SC.SetAppResolutionOverride.mock.calls).toEqual([[20, "Default"], [21, "Default"], [22, "1440x900"], [30, "1280x800"]]);
+    const t = sum.textContent ?? "";
+    expect(t).toMatch(/Графіку 3 ігор повернуто/);
+    expect(t).toMatch(/AutoFPS прибрано з параметрів запуску: 1 гра/);
+    expect(t).toMatch(/mako-run прибрано .*: 2 гри/);
+    expect(t).toMatch(/Роздільність ігор у Steam повернуто: 3 гри/);
+    expect(t).toMatch(/Ліміт справжніх кадрів у MAKO повернуто/);
+    expect(t).toMatch(/Гра X: файл зайнятий/);
+    expect(t).toMatch(/роздільність Steam не повернуто/);
     expect(localStorage.getItem("autofps_dock_prev")).toBeNull();
     expect(life.prepared).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: /Видалити кеш \(312 МБ\)/ }));
@@ -154,17 +166,40 @@ describe("Підготувати до видалення", () => {
     life.prepared = false;
   });
 
-  it("під час гри кнопка недоступна; відмова бекенда — підсумок з причиною, Steam не чіпаємо", async () => {
+  it("mako-run лишається, якщо MAKO встановлено; кеш не видалено (FSR 4 ще в грі) — причина під кнопкою", async () => {
+    const opts: Record<number, string> = { 10: "~/.local/bin/mako-run ~/.local/bin/autofps-launch %command%" };
+    steam();
+    const lo = await import("../../src/launchOptions");
+    const rd = vi.spyOn(lo, "readLaunchOptions").mockImplementation(async (id: number) => opts[id] ?? "");
+    const wr = vi.spyOn(lo, "writeLaunchOptions").mockImplementation(async (id: number, v: string) => ((opts[id] = v), true));
+    onCall("prepare_uninstall", () => ({ ok: true, done: [], left: [], launch_appids: ["10"], res_appids: [], res_user: {}, data_mb: 50, mako_cap: null, mako_run: true }));
+    onCall("delete_plugin_data", () => ({ ok: false, freed_mb: 0, error: "FSR 4 ще стоїть у грі Cyberpunk 2077" }));
+    render(<UninstallSection gameRunning={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Підготувати до видалення" }));
+    fireEvent.click(screen.getByRole("button", { name: /Точно\?/ }));
+    await screen.findByTestId("uninstall-summary");
+    expect(opts[10]).toBe("~/.local/bin/mako-run %command%");
+    fireEvent.click(screen.getByRole("button", { name: /Видалити кеш \(50 МБ\)/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Точно\?/ }));
+    expect(await screen.findByText(/Не видалено: FSR 4 ще стоїть у грі/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Видалити кеш/ })).toBeTruthy();   // можна спробувати ще раз
+    rd.mockRestore();
+    wr.mockRestore();
+    life.prepared = false;
+  });
+
+  it("під час гри кнопка недоступна; бекенд: running — нічого не змінено, Steam не чіпаємо", async () => {
     steam();
     const { rerender } = render(<UninstallSection gameRunning />);
     expect((screen.getByRole("button", { name: "Підготувати до видалення" }) as HTMLButtonElement).disabled).toBe(true);
-    onCall("prepare_uninstall", () => ({ ok: false, done: [], left: ["Спершу закрий гру"], launch_appids: [], res_appids: [], data_mb: 0 }));
+    onCall("prepare_uninstall", () => ({ ok: false, running: true, left: ["Зараз запущена гра — закрий її"] }));
     rerender(<UninstallSection gameRunning={false} />);
     fireEvent.click(screen.getByRole("button", { name: "Підготувати до видалення" }));
     fireEvent.click(screen.getByRole("button", { name: /Точно\?/ }));
-    expect((await screen.findByTestId("uninstall-summary")).textContent).toMatch(/Спершу закрий гру/);
+    expect((await screen.findByTestId("uninstall-summary")).textContent).toMatch(/Зараз запущена гра/);
     expect((globalThis as any).SteamClient.Apps.SetAppResolutionOverride).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /Видалити кеш/ })).toBeNull();
+    expect(screen.queryByText(/Тепер видали AutoFPS/)).toBeNull();
     expect(life.prepared).toBe(false);
   });
 
@@ -184,32 +219,41 @@ describe("Підготувати до видалення", () => {
     const r = await steamCleanup({ ok: true, launch_appids: ["x", 0], res_appids: [-1] });
     expect(r).toEqual({ done: [], left: [] });
   });
+
+  it("waitCapRestore: подія до відповіді виклику теж рахується; без події — null за тайм-аутом", async () => {
+    const { capRestoreCount, capRestored, waitCapRestore } = await import("../../src/lifecycle");
+    const n = capRestoreCount();
+    capRestored(false);
+    expect(await waitCapRestore(n, 10)).toBe(false);
+    expect(await waitCapRestore(capRestoreCount(), 10)).toBeNull();
+  });
 });
 
 describe("Залишки інших програм", () => {
-  it("порожній список / бекенд без функції — розділу немає", async () => {
-    onCall("foreign_leftovers", () => []);
+  it("порожній список / ok:false — розділу немає", async () => {
+    onCall("foreign_leftovers", () => ({ ok: true, items: [] }));
     const { container } = render(<ForeignLeftovers reloadKey={0} blocked={false} />);
     await waitFor(() => expect(callsOf("foreign_leftovers")).toHaveLength(1));
     expect(container.textContent).toBe("");
   });
 
   it("список → вибір → друге натискання → foreign_cleanup(ids) → тост і перечитування", async () => {
-    let list = [
-      { id: "lsfg", name: "lsfg-vk", path: "~/.local/share/vulkan/implicit_layer.d/VkLayer_LS_frame_generation.json", mb: 12 },
-      { id: "helix", name: "HelixSR (вручну)", path: "~/HelixSR", mb: 300 },
+    let items = [
+      { id: "lsfg", title: "lsfg-vk", mb: 12, paths: ["~/.local/share/vulkan/implicit_layer.d/VkLayer_LS_frame_generation.json", "~/lsfg"], note: "Decky LSFG-VK видалено" },
+      { id: "helixsr", title: "HelixSR (вручну)", mb: 300, paths: ["~/HelixSR"], note: "" },
     ];
-    onCall("foreign_leftovers", () => list);
-    onCall("foreign_cleanup", () => ((list = []), { ok: true, freed_mb: 12, errors: [] }));
+    onCall("foreign_leftovers", () => ({ ok: true, items }));
+    onCall("foreign_cleanup", () => ((items = []), { ok: true, removed: ["~/lsfg", "~/.local/share/vulkan/x.json"], errors: [] }));
     render(<ForeignLeftovers reloadKey={0} blocked={false} />);
     expect(await screen.findByText(/Залишки інших програм/)).toBeTruthy();
+    expect(screen.getByText(/Decky LSFG-VK видалено\. ~\/.local/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /HelixSR \(вручну\)/ }));   // зняти вибір
     fireEvent.click(screen.getByRole("button", { name: /Прибрати вибране \(12 МБ\)/ }));
     expect(callsOf("foreign_cleanup")).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: /Точно прибрати 1\?/ }));
     await waitFor(() => expect(callsOf("foreign_cleanup")).toEqual([[["lsfg"]]]));
     await waitFor(() => expect(screen.queryByText(/Залишки інших програм/)).toBeNull());
-    expect(toaster.toast).toHaveBeenCalledWith(expect.objectContaining({ body: "Звільнено 12 МБ" }));
+    expect(toaster.toast).toHaveBeenCalledWith(expect.objectContaining({ body: "Прибрано: 2 шляхи" }));
   });
 });
 
@@ -248,5 +292,39 @@ describe("збірка", () => {
     const { readFileSync } = await import("node:fs");
     const src = readFileSync(`${process.cwd()}/src/index.tsx`, "utf8");
     expect(src.match(/^export (?!default\b).*/gm) ?? []).toEqual([]);
+  });
+});
+
+describe("Сервіс і FSR 4 (формати A1/A2)", () => {
+  it("«Повернути всі ігри як було» — done_list у підсумку", async () => {
+    steam();
+    onCall("get_status", () => status());
+    onCall("revert_all", () => ({ ok: true, done: 2, skipped: ["Elden Ring (запущена — після неї)"], errors: [], done_list: ["Cyberpunk 2077: графіка", "Hades II: FSR 4 Lite"] }));
+    const plugin = await content();
+    render(plugin.content);
+    fireEvent.click(await screen.findByRole("button", { name: "Сервіс" }));
+    fireEvent.click(screen.getByRole("button", { name: "Повернути всі ігри як було" }));
+    expect(callsOf("revert_all")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: /Точно\? Натисни ще раз$/ }));
+    const sum = await screen.findByTestId("revert-summary");
+    expect(sum.textContent).toMatch(/Cyberpunk 2077: графіка/);
+    expect(sum.textContent).toMatch(/Hades II: FSR 4 Lite/);
+    expect(sum.textContent).toMatch(/Пропущено: Elden Ring/);
+    expect(screen.getByTestId("plugin-version")).toBeTruthy();
+    plugin.onDismount();
+  });
+
+  it("FSR 4: встановлена версія не перевірена AutoFPS — позначка; оновлення до неперевіреної — з чесним описом", async () => {
+    steam();
+    onCall("get_status", () => status());
+    onCall("hlx_status", () => ({ installed: "4.1.2", installed_verified: false, verified_version: "4.1.1", latest: "4.1.3", update: true, verified: false, check_error: "", game: null }));
+    const plugin = await content();
+    render(plugin.content);
+    fireEvent.click(await screen.findByRole("button", { name: "FSR 4" }));
+    expect(await screen.findByText(/HLX FSR 4 Lite 4\.1\.2 · не перевірена AutoFPS/)).toBeTruthy();
+    expect(screen.getByText(/Ця версія не перевірена AutoFPS \(перевірена — 4\.1\.1\)/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Оновити до 4.1.3 (не перевірена AutoFPS)" })).toBeTruthy();
+    expect(screen.getByText(/Версію 4\.1\.3 AutoFPS ще не перевірив/)).toBeTruthy();
+    plugin.onDismount();
   });
 });
