@@ -202,6 +202,31 @@ def unlock_files(paths):
             pass
 
 
+def uninstall_flag():
+    """1.0: прапорець «плагін підготовлено до видалення» — обгортка тоді лише запускає гру, нічого не змінюючи."""
+    return os.path.join(CFG_DIR, "uninstall_prepared")
+
+
+def mark_uninstall_prepared(on):
+    """on=True — поставити прапорець (prepare_uninstall), False — зняти (гравець передумав: будь-яка зміна в меню)."""
+    path = uninstall_flag()
+    if on:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        import time as _t
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"{int(_t.time())}\n")
+        return True
+    try:
+        os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
+def uninstall_prepared():
+    return os.path.isfile(uninstall_flag())
+
+
 def set_home(home):
     """Бекенд Decky знає домашню теку користувача явно — перевизначаємо шляхи."""
     global HOME, CFG_DIR, CACHE_DIR, LOG_DIR, CURRENT_FILE, SETTINGS_FILE
@@ -219,13 +244,16 @@ def set_home(home):
 
 
 def game_profile(appid):
-    """Окремі налаштування гри {ключ: значення} або None (гра йде за загальними)."""
-    if not appid:
-        return None
-    d = load_json(GAME_SETTINGS_FILE, {}).get(str(appid))
-    if not isinstance(d, dict) or not d.get("enabled"):
-        return None
-    return {k: v for k, v in d.items() if k in PER_GAME_KEYS}
+    """Окремі налаштування гри — більше не діють (1.0). Редактора game_settings.json немає з 0.87: застарілий файл
+    читала лише обгортка, і ліміт / твіки гри розходились із тим, що показує меню. Файл не видаляємо (дані гравця),
+    але й не застосовуємо; гра йде за загальними налаштуваннями (і тим, що задано для гри в меню: тихий режим тощо)."""
+    return None
+
+
+def stale_game_profiles():
+    """Ігри з увімкненими застарілими окремими налаштуваннями (для одного рядка в журналі плагіна)."""
+    d = load_json(GAME_SETTINGS_FILE, {})
+    return sorted(a for a, v in d.items() if isinstance(v, dict) and v.get("enabled"))
 
 
 def settings_for(appid, base=None):
@@ -243,15 +271,67 @@ def read_text(path):
         return ""
 
 
+def bad_log(msg):
+    """Журнал пошкоджених файлів; плагін підміняє на decky.logger.warning."""
+    try:
+        import sys
+        sys.stderr.write(msg + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_BAD_SEEN = {}        # шлях → (mtime, розмір) пошкодженого файлу, який уже скопійовано в .bad
+
+
+def quarantine(path, why=""):
+    """1.0: пошкоджений файл (не JSON / не той тип) — копія <файл>.bad і рядок у журнал, один раз на версію файлу.
+    До 1.0 такий файл мовчки ставав {} і наступний запис затирав дані гравця без сліду."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    sig = (st.st_mtime_ns, st.st_size)
+    if _BAD_SEEN.get(path) == sig:
+        return False
+    _BAD_SEEN[path] = sig
+    copied = False
+    if st.st_size > 0:
+        try:
+            import shutil
+            shutil.copyfile(path, path + ".bad")
+            copied = True
+        except OSError:
+            pass
+    bad_log(f"{os.path.basename(path)}: файл пошкоджений ({why or 'не JSON'})"
+            + (f" — копія {path}.bad" if copied else ""))
+    return copied
+
+
 def load_json(path, default):
+    """JSON із файлу. Немає файлу — default. Пошкоджений або не того типу, що default (dict / list), — копія .bad
+    (quarantine) і default: дані гравця лишаються в копії, навіть якщо далі файл перезапишуть."""
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
+            data = json.load(f)
+    except OSError:
         return default
+    except ValueError as e:
+        quarantine(path, f"не JSON: {str(e)[:60]}")
+        return default
+    if isinstance(default, (dict, list)) and not isinstance(data, type(default)):
+        quarantine(path, f"очікувався {'обʼєкт' if isinstance(default, dict) else 'список'}, а там "
+                         f"{type(data).__name__}")
+        return default
+    return data
+
+
+# 1.0: пам'ять навчання — запис з fsync (переживе примусове перезавантаження після зависання гри)
+DURABLE_FILES = ("tune.json", "games.json", "lessons.json")
 
 
 def save_json(path, data):
+    if os.path.basename(path) in DURABLE_FILES:
+        return save_json_durable(path, data, indent=2)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     import threading
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -260,7 +340,7 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
-def save_json_durable(path, data):
+def save_json_durable(path, data, indent=None):
     """Як save_json, але з fsync файлу й теки (0.95): запис переживе примусове перезавантаження одразу
     після нього — гра на відеопам'яті зависає намертво за секунди, кінця гри може не бути."""
     folder = os.path.dirname(path)
@@ -268,7 +348,7 @@ def save_json_durable(path, data):
     import threading
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+        json.dump(data, f, ensure_ascii=False, indent=indent)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
@@ -335,23 +415,43 @@ def tune_lock(path=None, timeout=None):
     """Замок на load-modify-save tune.json (і для потоків, і між процесами). Спершу flock (обмежене
     очікування), потім RLock: RLock ніколи не тримають, поки чекають flock, — інший потік (і цикл подій)
     чекає на нього лише коротку секцію «прочитав → змінив → записав»."""
+    with _file_lock(path or TUNE_FILE, _TUNE_RLOCK, _tune_local, timeout):
+        yield
+
+
+_JSON_LOCKS = {}                       # шлях → (RLock, threading.local) для json_lock
+_JSON_LOCKS_GUARD = _threading.Lock()
+
+
+def json_lock(path, timeout=None):
+    """1.0: такий самий замок, як tune_lock, для іншого файлу (lessons.json: цикл подій, потоки плагіна, обгортка)."""
+    with _JSON_LOCKS_GUARD:
+        pair = _JSON_LOCKS.get(path)
+        if pair is None:
+            pair = _JSON_LOCKS[path] = (_threading.RLock(), _threading.local())
+    return _file_lock(path, pair[0], pair[1], timeout)
+
+
+@contextlib.contextmanager
+def _file_lock(path, rlock, local, timeout=None):
     if timeout is None:
         timeout = 0.3 if _threading.current_thread() is _threading.main_thread() else 3.0
-    depth = getattr(_tune_local, "depth", 0)
-    fd = _flock((path or TUNE_FILE) + ".lock", timeout) if depth == 0 else None
+    name = os.path.basename(path)
+    depth = getattr(local, "depth", 0)
+    fd = _flock(path + ".lock", timeout) if depth == 0 else None
     if depth == 0 and fd is None and _HAVE_FCNTL:
-        lock_log("tune.json: не дочекався замка між процесами — пишу без нього")
+        lock_log(f"{name}: не дочекався замка між процесами — пишу без нього")
     # без безмежного очікування: потік, що застряг у ядрі (D) посеред запису, не має повісити цикл подій
-    got = _TUNE_RLOCK.acquire(timeout=5.0 if _threading.current_thread() is _threading.main_thread() else 30.0)
+    got = rlock.acquire(timeout=5.0 if _threading.current_thread() is _threading.main_thread() else 30.0)
     if not got:
-        lock_log("tune.json: замок зайнятий надто довго — пишу без нього")
-    _tune_local.depth = depth + 1
+        lock_log(f"{name}: замок зайнятий надто довго — пишу без нього")
+    local.depth = depth + 1
     try:
         yield
     finally:
-        _tune_local.depth = depth
+        local.depth = depth
         if got:
-            _TUNE_RLOCK.release()
+            rlock.release()
         if fd is not None:
             try:
                 import fcntl
@@ -644,6 +744,59 @@ def panel_vrr_range():
     return None
 
 
+def _edid_refresh(d):
+    """Частота основного режиму з EDID (перший детальний опис таймінгу): піксельна частота / (рядок × кадр)."""
+    if len(d) < 72:
+        return None
+    b = d[54:72]
+    clock = (b[0] | b[1] << 8) * 10000
+    if not clock:
+        return None
+    ha, hb = b[2] | (b[4] & 0xF0) << 4, b[3] | (b[4] & 0x0F) << 8
+    va, vb = b[5] | (b[7] & 0xF0) << 4, b[6] | (b[7] & 0x0F) << 8
+    total = (ha + hb) * (va + vb)
+    if not total:
+        return None
+    hz = int(round(clock / total))
+    return hz if 30 <= hz <= 500 else None
+
+
+def panel_mode(drm=None):
+    """1.0: вбудований екран (eDP): (ширина, висота, Гц) першого (рідного) режиму, Гц з EDID; None — немає eDP.
+    Невідомий пристрій до 1.0 отримував 1280×800 — ROG Ally / Legion Go (16:9, 16:10 2560×1600) рендерили б не те."""
+    import glob as _g
+    drm = drm or DRM
+    for d in sorted(_g.glob(os.path.join(drm, "card*-eDP-*"))):
+        try:
+            with open(os.path.join(d, "modes"), encoding="utf-8") as f:
+                first = f.readline().strip()
+        except OSError:
+            continue
+        m = re.match(r"^(\d+)x(\d+)", first)
+        if not m:
+            continue
+        hz = None
+        try:
+            with open(os.path.join(d, "edid"), "rb") as f:
+                hz = _edid_refresh(f.read())
+        except OSError:
+            pass
+        return int(m.group(1)), int(m.group(2)), hz
+    return None
+
+
+def _generic_device(name, drm=None):
+    mode = panel_mode(drm)
+    w, h = (mode[0], mode[1]) if mode else (1280, 800)
+    hz = (mode[2] if mode else None) or 60
+    # як до 1.0: 30 / 40 / 60; вищі рівні — лише ті, що ділять частоту панелі (без VRR інакше нерівно)
+    tiers = sorted({t for t in (30, 40, 60) if t <= hz} | {t for t in (45, 90, 120) if t <= hz and hz % t == 0})
+    return {"id": "generic", "label": f"Невідомий пристрій ({name or '?'})",
+            "min_hz": hz, "max_hz": hz, "refresh_control": False,
+            "tiers": tiers, "res": [w, h],
+            "quality_target": 40, "start_level": 5}
+
+
 def detect_device():
     name = read_text("/sys/class/dmi/id/product_name")
     family = read_text("/sys/class/dmi/id/product_family")
@@ -672,10 +825,7 @@ def detect_device():
                 # SteamOS 3.9.5 обмежує процесор до 1397 МГц (ValveSoftware/SteamOS#2995)
                 "gpu_manual_range": (1500, 2300),
                 "quality_target": 40, "start_level": 4}   # 60 базових FPS у важких іграх недосяжні
-    return {"id": "generic", "label": f"Невідомий пристрій ({name or '?'})",
-            "min_hz": 60, "max_hz": 60, "refresh_control": False,
-            "tiers": [30, 40, 60], "res": [1280, 800],
-            "quality_target": 40, "start_level": 5}
+    return _generic_device(name)
 
 
 def fg_multiplier_now(settings):

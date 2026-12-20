@@ -2575,7 +2575,7 @@ def run(appid, args, device=None, log=print):
         entry["eng_gain"] = eg
     else:
         entry.pop("eng_gain", None)
-    allow_low = bool(settings.get("lowres_for_quality", True))
+    allow_low = bool(settings.get("lowres_for_quality", False))   # як у DEFAULT_SETTINGS main.py
     if not allow_low and entry.get("track") == "lowres":
         for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "track",
                   "native_result", "lowres_done"):

@@ -417,7 +417,7 @@ class Wrapper(unittest.TestCase):
 
     @unittest.skipUnless(BASH_OK, "потрібен bash")
     def test_mako_off_from_rules(self):
-        script = ('log() { echo "LOG $*"; }\ntimeout() { shift; "$@"; }\n'
+        script = ('log() { echo "LOG $*"; }\ntimeout() { shift; "$@"; }\nbudget() { echo "$1"; }\n'
                   'python3() { printf "MAKO=off гра закривалась з MAKO\\nARG=--launcher-skip\\nNOTE=n1\\n"; }\n'
                   'DIR=.\nMODE=full\nAPPID=379720\nLOG=/dev/null\ntouch ./engine_rules.py\n' + _rules_block() +
                   'echo "E=${ENABLE_MAKO:-} D=${DISABLE_MAKO:-} L=${VK_INSTANCE_LAYERS-UNSET} A=${ER_ARGS[*]} W=${_MAKO_LESSON:-0}"\n')
@@ -631,7 +631,8 @@ async def _done(v):
 # ------------------------------------------------------------------ Unity, видалені ігри, прибрані модулі
 
 class Misc(Tmp):
-    def test_run_unity_uses_game_settings(self):
+    def test_run_unity_ignores_stale_game_settings(self):
+        # 1.0: застарілий game_settings.json (редактора немає з 0.87) більше не діє — гра йде за загальними
         inst = os.path.join(self.tmp, "u")
         boot = self.write(os.path.join(inst, "G_Data", "boot.config"), "gfx-enable-gfx-jobs=0\n")
         self.write(os.path.join(inst, "UnityPlayer.dll"), "x")
@@ -640,7 +641,9 @@ class Misc(Tmp):
                 mock.patch.object(C, "PER_GAME_KEYS", set(C.PER_GAME_KEYS) | {"unity_tweak"}):
             UE.run_unity("apply", "42", [], log=lambda *a: None)
             with open(boot, encoding="utf-8") as f:
-                self.assertIn("gfx-enable-gfx-jobs=0", f.read())       # вимкнено для гри — не чіпаємо
+                self.assertIn("gfx-enable-gfx-jobs=1", f.read())       # окреме «вимкнено» з файлу не діє
+            os.chmod(boot, 0o644)
+            self.write(boot, "gfx-enable-gfx-jobs=0\n")
             UE.run_unity("apply", "43", [], log=lambda *a: None)
             with open(boot, encoding="utf-8") as f:
                 self.assertIn("gfx-enable-gfx-jobs=1", f.read())

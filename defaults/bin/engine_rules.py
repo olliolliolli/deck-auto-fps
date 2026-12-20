@@ -454,6 +454,12 @@ def allowed(appid, var, ctx=None, rules=None):
 
 
 def record_session(appid, ctx, active, signals, build=""):
+    """Після гри — див. _record_session. 1.0: під замком lessons.json (цикл подій, потоки плагіна й обгортка)."""
+    with C.json_lock(lessons_file()):
+        return _record_session(appid, ctx, active, signals, build)
+
+
+def _record_session(appid, ctx, active, signals, build=""):
     """Після гри. active — {var: значення} втручань цієї сесії; signals — сигнали падіння
     ("uecc", "coredump", "fast_exit" — сильні; "abnormal_end", "rc", "hang", "fast_exit0" — слабкі).
     Повертає текст тосту або ""."""
@@ -619,6 +625,11 @@ def _class_add(d, ctx, var, appid, strong):
 
 def user_allow(appid, var, on=True):
     """Кнопка «Увімкнути для цієї гри» — гравець бере ризик на себе."""
+    with C.json_lock(lessons_file()):
+        _user_allow(appid, var, on)
+
+
+def _user_allow(appid, var, on=True):
     d = _lessons()
     g = d["games"].setdefault(str(appid), {})
     ua = set(g.get("user_allow") or [])
