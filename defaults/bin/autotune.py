@@ -1973,7 +1973,8 @@ def decide(entry, target, n, floor=0, quiet=False):
     sus_update(entry, hist)
     qf = set(int(x) for x in entry.get("quiet_fail", [])) if quiet else set()
     failed, ok = failed | qf, ok - qf     # не в entry["failed"]: без тихого режиму позначки не діють
-    low = f", але кадри нерівні (1% low {float(last['low1']):.0f})"         if lvl in rough and last and last.get("low1") is not None else ""
+    # 0.96.1: «нерівні» — лише коли саме плавність вирішила (середнє тягне); не тягне за FPS — про FPS і пишемо
+    low = f", але кадри нерівні (1% low {float(last['low1']):.0f})"         if lvl in rough and r >= 0.95 and last and last.get("low1") is not None else ""
 
     want = predict_level(hist, target, n, lvl, entry.get("eng_gain"))
     lo = min(n - 1, max(failed) + 1) if failed else 0   # вище за якістю — вже не тягнули (не за драбину)

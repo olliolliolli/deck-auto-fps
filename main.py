@@ -2325,7 +2325,8 @@ class Plugin:
         # плавність — лише на поточній сходинці живлення (після _quiet_power_up — заново)
         since = max(getattr(self, "game_started", 0.0), getattr(self, "sm_power_t", 0.0))
         st = self._smooth(since, span=self.SM_KEEP_S)
-        rough = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S) == "bad" \
+        rough = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S,
+                                 mako=self._mako2()) == "bad" \
             and not self._rough_excuse(st, target, value)        # 0.96.1: ривки від пам'яті — не «графіка нижче»
         tg = getattr(self, "tm_gpu", [])
         gpu = percentile(tg, 0.5) if len(tg) >= 3 else None
@@ -4894,10 +4895,12 @@ class Plugin:
             # 0.90: сходинка проходить, лише якщо й кадри рівні — 1% low і ривки за всю чисту гру сесії
             # (графіка за сесію не змінюється; ривки через підкачку не враховуються)
             st = self._smooth(getattr(self, "game_started", 0.0), span=self.SM_KEEP_S)
-            v = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S)
+            v = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S,
+                                 mako=self._mako2())
             if v is not None:
                 excuse = self._rough_excuse(st, target, p10) if v == "bad" else None
-                entry["last"].update(low1=round(st["low1"], 1), stut=round(st["stutters_min"], 1),
+                entry["last"].update(low1=round(C.smooth_low(st, self._fg_strict(target)), 1),
+                                     stut=round(st["stutters_min"], 1),
                                      smooth=v != "bad" or bool(excuse))
                 if excuse:
                     entry["last"]["rough_excused"] = excuse
@@ -4911,7 +4914,7 @@ class Plugin:
                                           f"({C.smooth_text(st)}, оцінка {p10:.0f}) при цілі {target}")
                     else:
                         decky.logger.info("замір графіки: " + ("середнє тримає, але кадри нерівні" if held
-                                                               else "середнє нижче цілі, кадри нерівні") +
+                                                               else "середнє нижче цілі") +
                                           f" ({C.smooth_text(st)}) при цілі {target}")
         mark = getattr(self, "quiet_tune_mark", None)
         if mark == "hot" and int(entry.get("quiet_hot") or 0) >= self.QUIET_HOT_MAX:
@@ -6354,7 +6357,11 @@ class Plugin:
         now = time.time() if now is None else now
         span = span or self.SM_SPAN_S
         fr = [x[1:4] for x in getattr(self, "sm_clean", []) if x[0] >= since and now - x[0] <= span]
-        return C.smooth_stats(fr, getattr(self, "base", 0))
+        return C.smooth_stats(fr, getattr(self, "base", 0), mako=self._mako2())
+
+    def _mako2(self):
+        """0.96.1: генерація кадрів ×2+ у цій сесії — м'якший поріг посекундного 1% low і ривок лише від 60 мс."""
+        return int(getattr(self, "sfg", 0) or 0) >= 2
 
     def _fg_strict(self, base=None):
         """MAKO генерує кадри, а база нижча за 40 (без VRR): базу тримаємо ідеально рівно — повне
@@ -6369,7 +6376,7 @@ class Plugin:
         st = self._smooth(since)
         if self._vrr():
             return C.smooth_verdict(st, self.base, use_low=False, min_secs=self.SM_MIN_S)
-        return C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_MIN_S)
+        return C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_MIN_S, mako=self._mako2())
 
     def _smooth_monitor(self, now, minute):
         """Моніторинг «Авто»: середнє тримає, а кадри нерівні кілька вікон поспіль — спершу повертаємо
@@ -6378,7 +6385,7 @@ class Plugin:
             return False
         self.sm_mon_t = now
         st = self._smooth(max(getattr(self, "sm_level_t", 0.0), now - self.SM_EVAL_SPAN), now=now)
-        v = C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_EVAL_MIN)
+        v = C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_EVAL_MIN, mako=self._mako2())
         if v == "bad":
             self.sm_bad = getattr(self, "sm_bad", 0) + 1
         elif v == "good":
@@ -6450,7 +6457,8 @@ class Plugin:
                 x["rough"] = sorted(set(int(v) for v in x.get("rough", [])) | {lvl})
                 x.pop("converged", None)
                 x["last"] = {"level": lvl, "p10": round(st["avg"], 1), "target": target, "t": int(time.time()),
-                             "smooth": False, "low1": round(st["low1"], 1), "stut": round(st["stutters_min"], 1)}
+                             "smooth": False, "low1": round(C.smooth_low(st, self._fg_strict()), 1),
+                             "stut": round(st["stutters_min"], 1)}
             if self._modify_tune(self.appid, fn):
                 decky.logger.info(f"плавність: сходинка {lvl + 1} нерівна з MAKO ({txt}) — підбір графіки знову")
                 self._fg_advise("rough_tune", "AutoFPS: кадри нерівні — знижу графіку",
@@ -6501,7 +6509,7 @@ class Plugin:
                                 f"від {C.FG_MIN_BASE} рівних. Знизь графіку або вимкни генерацію у вкладці MAKO")
             return
         strict = self._fg_strict()
-        v = C.smooth_verdict(st, base, strict=strict, min_secs=self.SM_EVAL_MIN)
+        v = C.smooth_verdict(st, base, strict=strict, min_secs=self.SM_EVAL_MIN, mako=self._mako2())
         if v == "bad":
             self.fg_bad = getattr(self, "fg_bad", 0) + 1
         elif v == "good":
@@ -6608,7 +6616,7 @@ class Plugin:
         if st["secs"] < self.SM_MIN_S:
             return None
         v = C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_MIN_S,
-                             use_low=not self._vrr())
+                             use_low=not self._vrr(), mako=self._mako2())
         return {"avg": round(st["avg"], 1), "low1": round(st["low1"], 1),
                 "stutters_min": round(st["stutters_min"], 1), "verdict": v, "secs": int(st["secs"])}
 

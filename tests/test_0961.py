@@ -266,7 +266,7 @@ class E_RoughExcuse(Base):
         self.put(RC, {"level": 5, "applied_level": 5, "steps": 8, "target": 40})
         p = self.rc()
         p.tuning = True
-        p._smooth = lambda since=0.0, span=None, now=None: self.st(39, 31)
+        p._smooth = lambda since=0.0, span=None, now=None: self.st(39, 28)       # 28 < 0,75·40 — «нерівно»
         p._record_tune(49.0)
         last = self.entry(RC)["last"]
         self.assertIs(last["smooth"], True)
@@ -304,6 +304,56 @@ class E_RoughExcuse(Base):
              "runs": AT.SUS_RUNS, "history": [{"level": 2, "p10": 45.0}]}
         lvl, _n = AT.decide(e, 40, 8, floor=2)                          # гравець сам на сходинці 3 — вище ні
         self.assertEqual(lvl, 2)
+
+
+# ------------------------------------------------------------------ E2. метрика плавності (відгук: «пише про нерівні, коли йде плавно»)
+
+class E2_SmoothMetric(unittest.TestCase):
+    def test_mako_limiter_jitter_is_smooth(self):
+        # R&C 20.12 (40 + MAKO): обмежувач дає кадри 20 / 30 мс по черзі, зрідка 35 мс — одиночні кадри, не ривки
+        fr = [(35.0 if i % 37 == 0 else 30.0 if i % 2 else 20.0) for i in range(2400)]
+        st = C.smooth_stats(fr, 40, mako=True)
+        self.assertLess(st["low1_raw"], 34)                              # раніше: «1% low 28» — «нерівні»
+        self.assertGreater(st["low1"], 34)
+        self.assertEqual(C.smooth_verdict(st, 40, mako=True, min_secs=60), "good")
+
+    def test_one_heavy_stretch_is_mid(self):
+        fr = [25.0] * 960
+        fr[300:330] = [36.0] * 30                                        # 7,5 с підвантаження в одному відрізку
+        st = C.smooth_stats(fr, 40, mako=True)
+        self.assertLess(st["low1"], 30)
+        self.assertEqual(C.smooth_verdict(st, 40, mako=True, min_secs=60), "mid")
+
+    def test_sustained_drop_still_bad(self):
+        fr = [36.0 if (i // 4) % 5 == 0 else 25.0 for i in range(960)]  # щоп'ять секунд — секунда по 28 FPS
+        st = C.smooth_stats(fr, 40, mako=True)
+        self.assertEqual(C.smooth_verdict(st, 40, mako=True, min_secs=60), "bad")
+
+    def test_hitch_floor(self):
+        fr = [25.0] * 480
+        for k in (40, 160, 300, 420):
+            fr[k] = 55.0                                                 # > 50 мс, але < 60 мс
+        self.assertEqual(C.smooth_stats(fr, 40)["events"], 4)
+        self.assertEqual(C.smooth_stats(fr, 40, mako=True)["events"], 0)  # з генерацією ×2 — від 60 мс
+        fr2 = [25.0] * 480
+        fr2[100] = 45.0                                                  # 45 мс при цілі 40 — не видимий ривок
+        self.assertEqual(C.smooth_stats(fr2, 40)["events"], 0)
+
+    def test_strict_keeps_raw_frames(self):
+        fr = [40.0 if i % 10 == 0 else 33.0 for i in range(480)]
+        st = C.smooth_stats(fr, 30, mako=True)
+        self.assertEqual(C.smooth_verdict(st, 30, strict=True, mako=True), "bad")   # 0.90: Stellar Blade
+        self.assertEqual(C.smooth_low(st, strict=True), st["low1_raw"])
+
+    def test_note_no_rough_text_when_fps_fails(self):
+        e = {"level": 0, "steps": 8, "rough": [0], "history": [],
+             "last": {"level": 0, "p10": 33.0, "low1": 22.0, "smooth": False}}
+        _lvl, note = AT.decide(e, 40, 8)
+        self.assertNotIn("нерівні", note)                                # не тягне за FPS — про FPS
+        e = {"level": 0, "steps": 8, "history": [],
+             "last": {"level": 0, "p10": 40.0, "low1": 28.0, "smooth": False}}
+        _lvl, note = AT.decide(e, 40, 8)
+        self.assertIn("кадри нерівні", note)
 
 
 # ------------------------------------------------------------------ F. PoE2: прогноз vs 1440×900
