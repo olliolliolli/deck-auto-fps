@@ -42,6 +42,37 @@ def quiet_for(settings, game=None):
     return q
 
 
+# 0.99.5: ліміт FPS окремої гри — у її записі games.json: limit_bat (від батареї), limit_ac (від зарядки).
+# Ключа немає — «як для всіх ігор»: settings.json bat_mode / ac_mode (same → mode). game_settings.json не повертаємо
+LIMIT_KEYS = {False: "limit_bat", True: "limit_ac"}
+
+
+def limit_valid(m):
+    """Допустимий ліміт FPS: auto | vrr | число 15…240 (рядком)."""
+    m = str(m if m is not None else "")
+    return m in ("auto", "vrr") or (m.isdigit() and 15 <= int(m) <= 240)
+
+
+def limit_all(settings, ac=False):
+    """Ліміт FPS для всіх ігор (загальний) від батареї / зарядки."""
+    s = settings or {}
+    m = str(s.get("mode", "auto"))
+    if s.get("power_profiles", True):
+        pm = str(s.get("ac_mode" if ac else "bat_mode", "same"))
+        if pm != "same":
+            m = pm
+    return m
+
+
+def limit_mode(settings, game=None, ac=False):
+    """(ліміт, звідки) для гри: своє значення гри — «game», інакше загальне — «all».
+    Без поправок «Стабільно й економно» (VRR → Авто) і телевізора — їх додає той, хто ставить ліміт."""
+    own = game.get(LIMIT_KEYS[bool(ac)]) if isinstance(game, dict) else None
+    if own is not None and limit_valid(own):
+        return str(own), "game"
+    return limit_all(settings, ac), "all"
+
+
 def quiet_res_for(appid, settings=None, games=None, manual=None, external=None, applied=None):
     """«1440x900», якщо гра вимоглива в тихому режимі (games.json → quiet_res), тихий режим для неї
     увімкнено, гравець не вибрав власну роздільність (resolution.json, «рідна» — quiet_res_off), Steam
@@ -152,10 +183,7 @@ def start_cap(appid, ext_fg):
         ac = P.on_ac()
     except Exception:  # noqa: BLE001
         ac = False
-    mode = str(s.get("mode", ""))
-    if s.get("power_profiles", True):
-        m2 = str(s.get("ac_mode" if ac else "bat_mode", "same"))
-        mode = mode if m2 == "same" else m2
+    mode, _src = limit_mode(s, saved, ac)            # 0.99.5: своє значення гри важливіше за загальне
     if s.get("stable_mode") and mode == "vrr":
         mode = "auto"
     mult = 1
@@ -842,14 +870,21 @@ def fg_multiplier_now(settings):
     return mako.multiplier(ac, os.environ.get("SteamAppId") or os.environ.get("AUTOFPS_APPID"))
 
 
-def quality_target_why(settings, device):
-    """Пояснення цілі графіки для меню: звідки взялось число."""
+def _bat_cap(settings, game=None):
+    """Ліміт від батареї для цілі графіки: своє значення гри (limit_bat), інакше bat_mode → mode."""
+    own = game.get(LIMIT_KEYS[False]) if isinstance(game, dict) else None
+    if own is not None and limit_valid(own):
+        return str(own)
+    cap = str(settings.get("bat_mode", "same"))
+    return str(settings.get("mode", "auto")) if cap == "same" else cap
+
+
+def quality_target_why(settings, device, game=None):
+    """Пояснення цілі графіки для меню: звідки взялось число. game — запис games.json (свій ліміт гри)."""
     t = str(settings.get("quality_target", "auto"))
     if t != "auto":
         return f"Задано вручну: {t} FPS"
-    cap = str(settings.get("bat_mode", "same"))
-    if cap == "same":
-        cap = str(settings.get("mode", "auto"))
+    cap = _bat_cap(settings, game)
     if cap.isdigit():
         txt = f"Ліміт {cap} FPS — це справжні кадри гри (генерація кадрів не враховується)"
         if int(cap) < 30:
@@ -861,13 +896,12 @@ def quality_target_why(settings, device):
 def quality_target(settings, device, game=None):
     """Під скільки справжніх FPS гри підбирати графіку.
     auto — з ліміту від батареї: ліміт = справжні кадри гри (генерація не враховується, не менше 30);
-    для VRR/«Авто» — типове значення пристрою. game — запис games.json (тихий режим вимкнено для гри)."""
+    для VRR/«Авто» — типове значення пристрою. game — запис games.json (тихий режим вимкнено для гри,
+    свій ліміт гри limit_bat — 0.99.5)."""
     t = str(settings.get("quality_target", "auto"))
     if t != "auto":
         return int(t)
-    cap = str(settings.get("bat_mode", "same"))
-    if cap == "same":
-        cap = str(settings.get("mode", "auto"))
+    cap = _bat_cap(settings, game)
     if cap.isdigit():
         return max(30, int(cap))          # ліміт — справжні кадри гри, генерацію не враховуємо
     base = device["quality_target"]

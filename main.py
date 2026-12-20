@@ -1947,12 +1947,9 @@ class Plugin:
     # ---------------- живлення: профілі батарея/зарядка, автопідбір TDP
 
     def _mode(self):
-        """Рівень FPS з урахуванням джерела живлення (і телевізора без VRR)."""
-        m = str(self.settings["mode"])
-        if self.settings.get("power_profiles", True):
-            pm = str(self.settings.get("ac_mode" if self.ac else "bat_mode", "same"))
-            if pm != "same":
-                m = pm
+        """Рівень FPS з урахуванням джерела живлення (і телевізора без VRR).
+        0.99.5: свій ліміт гри (games.json limit_bat / limit_ac) важливіший за загальний."""
+        m, _src = C.limit_mode(self.settings, self._qgame(), bool(getattr(self, "ac", False)))
         if self.settings.get("stable_mode") and m == "vrr":
             m = "auto"                         # рівний ліміт, який гра тримає, — на ньому й економимо
         if self.device.get("tv"):
@@ -6897,14 +6894,38 @@ class Plugin:
             decky.logger.exception("get_status")
             return {"error": str(e)[:200]}
 
+    def _limit_status(self, prof_app):
+        """0.99.5: ліміт FPS вибраної гри для меню — що діє, своє значення гри чи «як для всіх ігор»."""
+        g = self.games.get(str(prof_app)) if prof_app else None
+        g = g if isinstance(g, dict) else None
+        ac = bool(getattr(self, "ac", False))
+        out = {}
+        for k, a in (("bat", False), ("ac", True)):
+            m, src = C.limit_mode(self.settings, g, a)
+            out[k] = m
+            out[f"{k}_src"] = src
+            out[f"all_{k}"] = C.limit_all(self.settings, a)
+        out["now"], out["src"] = out["ac" if ac else "bat"], out["ac_src" if ac else "bat_src"]
+        return out
+
     async def _get_status(self, appid=None):
+        """Стан для меню. appid — гра, вибрана в меню: tune, ліміт, тихий режим гри, уроки, прогноз — для неї.
+        Живі поля (phase, base, fps_now, power, energy, smooth, limit_*) — запущеної гри (appid / running_appid);
+        selected_running — чи вибрана гра і є запущена."""
         last = [s[1] for s in self.samples[-20:]]
         prof_app = self._profile_app(appid)
+        sel_run = bool(self.appid) and str(self.appid) == str(prof_app or "")
         eff = dict(self.settings)
+        pg = self.games.get(str(prof_app)) if prof_app else None
+        pg = pg if isinstance(pg, dict) else None
         return {
             "device": self.device,
             "settings": eff,
             "appid": self.appid,
+            "running_appid": str(self.appid) if self.appid else None,
+            "selected_appid": prof_app,
+            "selected_running": sel_run,
+            "limit": self._limit_status(prof_app),
             "phase": self.phase,
             "base": self.base,
             "mult": self.mult,
@@ -6919,7 +6940,7 @@ class Plugin:
             "ue5_crashed": self._ue5_crashed(appid),
             "lessons": self._lessons_status(appid),
             "ue5_crashed_appid": self._profile_app(appid) if self._ue5_crashed(appid) else None,
-            "tune": self._tune_status(),
+            "tune": self._tune_status(prof_app),
             "events": list(reversed(getattr(self, "events", []))),
             "launch_option": LAUNCH_OPTION,
             "uninstall_prepared": C.uninstall_prepared(),   # 1.0: банер «підготовлено до видалення» в меню
@@ -6938,20 +6959,22 @@ class Plugin:
             "battery": self._battery_info(),
             "forecast": self._forecast(prof_app) if prof_app and prof_app != str(self.appid or "") else None,
             "energy": self._energy_now(),
-            "render": self._render_size(appid),
+            "render": self._render_size(prof_app),
             "game_update": getattr(self, "game_update", None),
-            "graphics_target": C.quality_target(eff, self.device, self.games.get(str(prof_app)) if prof_app else None),
-            "graphics_target_why": C.quality_target_why(eff, self.device),
+            "graphics_target": C.quality_target(eff, self.device, pg),
+            "graphics_target_why": C.quality_target_why(eff, self.device, pg),
             "smooth": self._smooth_status(),
             "fg_advice": getattr(self, "fg_advice_text", "") or "",
+            # тихий режим: загальний і для вибраної гри; що діє зараз (active, стеля, 1440×900) — лише коли
+            # вибрана гра і є запущена (0.99.5: інакше меню показувало стан запущеної гри під вибраною)
             "quiet": {"mode": C.quiet_for(eff), "appid": prof_app,
-                      "game_off": bool(prof_app and (self.games.get(str(prof_app)) or {}).get("quiet") == "off"),
-                      "active": self._quiet() if self.appid else None,
-                      "temp_target": self.QUIET_TEMP.get(self._quiet()) if self.appid else None,
-                      "ceil": self.pw.label(self._tdp_top()) if self.appid and self._quiet_capped() else None,
-                      "res": "×".join(map(str, C.QUIET_RES)) if self.appid and getattr(self, "quiet_res_on", False)
+                      "game_off": bool(pg and pg.get("quiet") == "off"),
+                      "active": self._quiet() if sel_run else None,
+                      "temp_target": self.QUIET_TEMP.get(self._quiet()) if sel_run else None,
+                      "ceil": self.pw.label(self._tdp_top()) if sel_run and self._quiet_capped() else None,
+                      "res": "×".join(map(str, C.QUIET_RES)) if sel_run and getattr(self, "quiet_res_on", False)
                       else None,
-                      "res_note": self._qres_note()},
+                      "res_note": self._qres_note() if sel_run else None},
         }
 
     def _smooth_status(self):
@@ -7030,8 +7053,9 @@ class Plugin:
             a = (_load_json(CURRENT_FILE, None) or _load_json(LAST_GAME_FILE, None) or {}).get("appid")
         return str(a) if a else None
 
-    def _tune_status(self):
-        appid = self._last_app()
+    def _tune_status(self, appid=None):
+        """Підбір графіки гри appid (вибраної в меню), без неї — останньої."""
+        appid = str(appid) if appid else self._last_app()
         if not appid:
             return None
         e = self._tune_entry(appid)
@@ -7713,8 +7737,9 @@ class Plugin:
         return cache.get(str(appid), "")
 
     def _profile_app(self, appid=None):
-        """Чиї налаштування показує меню: запущена гра, інакше вибрана в меню, інакше остання."""
-        a = self.appid or (str(appid) if appid else None) or self._last_app()
+        """Чиї налаштування показує меню: гра, вибрана в меню (0.99.5 — навіть коли запущена інша),
+        інакше запущена, інакше остання."""
+        a = (str(appid) if appid and str(appid) != "0" else None) or self.appid or self._last_app()
         return str(a) if a and str(a) != "0" else None
 
     def _after_setting(self, key, value):
@@ -7760,6 +7785,54 @@ class Plugin:
         decky.logger.info(f"тихий режим для {a}: {'як загальний' if on else 'вимкнено'}")
         self._quiet_changed(reset_tune=False, game=a)          # 0.96.1: дебаунс, як і загальний перемикач
         return True
+
+    async def set_game_limit(self, appid, ac, mode=None):
+        """0.99.5: ліміт FPS окремої гри (games.json limit_bat / limit_ac). mode None / "" / "same" — «як для всіх
+        ігор» (ключ прибирається); інакше auto | vrr | 15…240. ac — від зарядки (True) чи від батареї."""
+        a = str(appid or "")
+        if not a or a == "0":
+            return False
+        own = None if mode in (None, "", "same") else str(mode)
+        if own is not None and not C.limit_valid(own):
+            decky.logger.warning(f"ліміт гри {a}: недопустиме значення {mode!r} — не змінюю")
+            return False
+        self._uninstall_undo()
+        key = C.LIMIT_KEYS[bool(ac)]
+        if own is None:
+            g = self.games.get(a)
+            if isinstance(g, dict):
+                g.pop(key, None)
+                if not g:
+                    self.games.pop(a, None)
+        else:
+            self.games.setdefault(a, {})[key] = own
+        snap = json.loads(json.dumps(self.games))
+        self._run_io(lambda: _save_json(GAMES_FILE, snap))     # запис — у потоці io, не в циклі подій
+        decky.logger.info(f"ліміт FPS гри {a} ({'зарядка' if ac else 'батарея'}): {own or 'як для всіх ігор'}")
+        if self.appid and str(self.appid) == a and bool(ac) == bool(getattr(self, "ac", False)):
+            self.limit_user = None                             # як зміна загального ліміту: веде AutoFPS
+        return True
+
+    async def mako_cap_clone(self, src, dst):
+        """0.99.5: гравець зробив окремий профіль MAKO для гри (копія src) посеред гри — у копію перейшов і ліміт
+        справжніх кадрів, який AutoFPS тимчасово поставив у src. Записуємо копії той самий оригінал, щоб після гри
+        повернулось значення гравця, а не наш ліміт."""
+        try:
+            data = _load_json(MAKO_CAP_FILE, None) or {}
+            recs = data.get("recs") or {}
+            add = {}
+            for r in recs.values():
+                if isinstance(r, dict) and r.get("profile") == src and src != dst:
+                    k = f"{dst}|{r.get('mode')}"
+                    if k not in recs:
+                        add[k] = dict(r, profile=dst)
+            if add:
+                recs.update(add)
+                _save_json(MAKO_CAP_FILE, {"recs": recs})
+            return True
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"mako_cap_clone: {e!r}")
+            return False
 
     QUIET_DEBOUNCE_S = 5.0
 

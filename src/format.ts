@@ -30,15 +30,30 @@ export const withBuild = (v: string | null | undefined, b?: number | null) => (v
 
 // ------------------------------------------------------------------ картка профілю
 
+/** 0.99.5: вибрана в меню гра зараз запущена (живі поля стану — про неї). Старий бекенд без selected_* —
+ *  як раніше: запущена гра і є вибрана. */
+export function selRunning(st: Status): boolean {
+  if (!st.appid) return false;
+  if (st.selected_running !== undefined) return !!st.selected_running;
+  return st.selected_appid == null || String(st.selected_appid) === String(st.appid);
+}
+
+/** «Авто» / «VRR» / «40 FPS» — значення ліміту для людини. */
+export function fpsLabel(m: string): string {
+  return m === "auto" ? "Авто" : m === "vrr" ? "VRR" : `${m} FPS`;
+}
+
 /** Що показує синя картка профілю (ProfileCard). */
 export function profileSummary(st: Status) {
-  const running = !!st.appid;
-  const auto = ["auto", "vrr"].includes(st.power?.mode ?? st.settings.mode);
+  const running = selRunning(st);
+  // ліміт вибраної гри (своє значення гри або «як для всіх»), коли вона не запущена; запущена — живий рівень
+  const mode = running ? st.power?.mode ?? st.settings.mode : st.limit?.now ?? st.power?.mode ?? st.settings.mode;
+  const auto = ["auto", "vrr"].includes(mode);
   const fps = st.power?.mode === "vrr" ? `VRR до ${st.device.max_hz}` : st.base ? `${st.base} FPS` : "—";
   const watts = st.battery?.discharging ? st.battery.watts : st.power?.telemetry?.watts;
   const sub = [
-    running ? fps : `ліміт: ${auto ? "авто" : `${st.power?.mode} FPS`}`,
-    st.mult > 1 ? `FG ×${st.mult}` : "",
+    running ? fps : `ліміт: ${mode === "vrr" ? "VRR" : auto ? "авто" : `${mode} FPS`}`,
+    running && st.mult > 1 ? `FG ×${st.mult}` : "",
     watts ? `${Math.round(watts)} Вт` : "",
     st.render ?? "",
     st.battery?.discharging && st.battery.minutes ? `батарея ≈${hm(st.battery.minutes)}` : "",

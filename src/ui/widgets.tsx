@@ -264,12 +264,14 @@ export function PickModal<T extends string | number>({ title, options, value, on
 }
 
 /** Кнопка вибору: повна назва ліворуч, ▾ праворуч; список — у PickModal. */
-export function Select<T extends string | number>({ options, value, onPick, placeholder, title }: {
+export function Select<T extends string | number>({ options, value, onPick, placeholder, title, prefix }: {
   options: PickOpt<T>[];
   value: T | null;
   onPick: (v: T) => void;
   placeholder: string;
   title: string;
+  /** підпис перед вибраним значенням (напр. «Гра: ») */
+  prefix?: string;
 }) {
   const cur = options.find((o) => o.data === value);
   return (
@@ -290,7 +292,10 @@ export function Select<T extends string | number>({ options, value, onPick, plac
         textAlign: "left",
       }}
     >
-      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{cur?.label ?? placeholder}</span>
+      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {prefix ?? ""}
+        {cur?.label ?? placeholder}
+      </span>
       <span style={{ color: C.accent, flexShrink: 0 }}>▾</span>
     </FButton>
   );

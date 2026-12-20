@@ -23,13 +23,14 @@ import {
   setMakoDisabled,
   writeLaunchOptions,
 } from "./launchOptions";
-import { fpsSpan, fpsToMode, fpsToPos, gamePickerOptions, hasMako, hhmm, smoothText, withBuild } from "./format";
+import { fpsLabel, fpsSpan, fpsToMode, fpsToPos, gamePickerOptions, hasMako, hhmm, smoothText, withBuild } from "./format";
 import { registerSleep } from "./sleep";
+import { followRunning, nothingSelected, selectedGame, selectGame, selListeners, useSelected } from "./selection";
 import { gameImage, gameNames, gameTitle, runningAppId } from "./steamApps";
 import type { Energy, Game, Settings, Status } from "./types";
 import { ProfileCard } from "./ui/ProfileCard";
 import { C } from "./ui/theme";
-import { Ue5Section } from "./ui/Ue5Section";
+import { Ue5CrashNote, Ue5Section } from "./ui/Ue5Section";
 import { LessonsNote } from "./ui/LessonsNote";
 import { CleanupSection } from "./ui/CleanupSection";
 import { DOCK_PREV, UninstallSection } from "./ui/UninstallSection";
@@ -91,6 +92,7 @@ async function applyMakoPreset(appid: number): Promise<void> {
           return;
         }
         mine = r.profile_name;
+        await makoCapClone("mako", mine).catch(() => false);   // наш тимчасовий ліміт у копії — теж повернеться
       }
       const cfg = await makoCall<{ separate_power_modes?: boolean }>("get_profile_config", mine, "");
       const modes: [string, Record<string, unknown>][] = cfg?.separate_power_modes
@@ -147,7 +149,7 @@ function NexusSection() {
     }
   };
   return (
-    <PanelSection title="Xbox / Game Pass">
+    <PanelSection title={`Xbox / Game Pass · ${ALL}`}>
       <div style={C.card}>
         <div style={{ fontSize: "13px", fontWeight: 600 }}>
           {nx?.installed ? `Nexus Launcher${nx.version ? " " + nx.version : ""}` : "Nexus Launcher не встановлено"}
@@ -295,6 +297,9 @@ const listGames = callable<[], Game[]>("list_games");
 const setGameEnabled = callable<[appid: number, enabled: boolean], boolean>("set_game_enabled");
 const setGameResolution = callable<[appid: number, res: string], boolean>("set_game_resolution");
 const setGameQuiet = callable<[appid: string, on: boolean], boolean>("set_game_quiet");
+/** 0.99.5: ліміт FPS окремої гри; mode null — «як для всіх ігор» */
+const setGameLimit = callable<[appid: string, ac: boolean, mode: string | null], boolean>("set_game_limit");
+const makoCapClone = callable<[src: string, dst: string], boolean>("mako_cap_clone");
 const quietResState = callable<[], { want: Record<string, string>; tv: boolean; res: string }>("quiet_res_state");
 const quietResApplied = callable<[apps: string[]], boolean>("quiet_res_applied");
 const restoreOriginal = callable<[appid?: string], boolean>("restore_original");
@@ -464,7 +469,8 @@ function EnergySection({ st }: { st: Status }) {
       alive = false;
     };
   }, [appid, !!st.appid]);
-  const live = st.energy;
+  // живі дані — лише коли вибрана гра і є запущена; інакше — остання гра вибраної
+  const live = appid !== null && st.appid != null && String(st.appid) === String(appid) ? st.energy : null;
   const e: (Energy & { fps?: number }) | null | undefined = live?.soc != null ? live : adv?.last;
   if (!e || e.soc == null) {
     return (
@@ -654,25 +660,18 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
 
 // ------------------------------------------------------------------ вибрана гра (спільна для вкладок)
 
-let lastSelected: number | null = null;
-const selListeners = new Set<(id: number | null) => void>();
-function selectGame(id: number | null) {
-  lastSelected = id;
-  selListeners.forEach((f) => f(id));
-}
-function useSelected(): number | null {
-  const [id, setId] = useState<number | null>(lastSelected ?? runningAppId());
-  useEffect(() => {
-    selListeners.add(setId);
-    return () => {
-      selListeners.delete(setId);
-    };
-  }, []);
-  return id;
+// 0.99.5: одне джерело правди — гра з вкладки «Гра» (src/selection.ts). Усі вкладки й get_status діють на неї.
+
+/** Компактний рядок «Гра: <назва>» нагорі вкладок FSR 4 / MAKO / Графіка: той самий вибір, що й на «Гра». */
+function GameLine() {
+  return <GamePicker line />;
 }
 
+/** Підпис глобального розділу. */
+const ALL = "для всіх ігор";
+
 // memo: статус оновлюється кожні 1,5 с — випадний список від цього не перемальовується
-const GamePicker = memo(function GamePicker() {
+const GamePicker = memo(function GamePicker({ line = false }: { line?: boolean }) {
   const [games, setGames] = useState<Game[]>([]);
   const [state, setState] = useState<"load" | "ok" | "fail">("load");
   const appid = useSelected();
@@ -685,7 +684,7 @@ const GamePicker = memo(function GamePicker() {
         setGames(ok);
         setState("ok");
         ok.forEach((g) => (gameNames[g.appid] = g.name));
-        if (lastSelected === null) selectGame(running ?? ok[0]?.appid ?? null);
+        if (nothingSelected()) selectGame(running ?? ok[0]?.appid ?? null);
       })
       .catch(() => setState("fail"));
   };
@@ -694,7 +693,14 @@ const GamePicker = memo(function GamePicker() {
   const placeholder = games.length ? "Вибери гру" : state === "load" ? "Завантаження…" : state === "fail" ? "Не вдалося завантажити ігри" : "Немає ігор";
   return (
     <div style={{ margin: "6px 0" }}>
-      <Select title="Вибери гру" options={opts} value={appid} placeholder={placeholder} onPick={(v) => selectGame(Number(v))} />
+      <Select
+        title="Вибери гру"
+        prefix={line ? "Гра: " : undefined}
+        options={opts}
+        value={appid}
+        placeholder={line && appid !== null ? gameTitle(appid) : placeholder}
+        onPick={(v) => selectGame(Number(v))}
+      />
       {!games.length && state !== "load" && (
         <>
           <Note>{state === "fail" ? "Бекенд не віддав список ігор" : "Steam-ігор не знайдено: встанови гру й натисни «Повторити»"}</Note>
@@ -828,10 +834,13 @@ const AUDIO_OPTS = [
 
 type Upd = (k: keyof Settings, v: unknown) => Promise<boolean>;
 
-function GameTab({ st, update }: { st: Status; update: Upd }) {
-  const sel = useSelected();
-  const running = st.appid ? Number(st.appid) : null;
-  const appid = running ?? sel;
+function GameTab({ st }: { st: Status }) {
+  // 0.99.5: усе на цій вкладці — для вибраної гри (і коли запущена інша); running — вибрана гра запущена
+  const appid = useSelected();
+  const runningId = st.appid ? Number(st.appid) : null;
+  const running = appid !== null && runningId === appid ? runningId : null;
+  // стан від бекенда — саме для вибраної гри (після перемикання гри перший опит ще може бути про попередню)
+  const stFor = appid !== null && (st.selected_appid == null || String(st.selected_appid) === String(appid));
   const [opts, reloadOpts] = useLaunchOptions(appid);
   const [busy, setBusy] = useState(false);
   const [showSlider, setShowSlider] = useState(false);
@@ -845,8 +854,34 @@ function GameTab({ st, update }: { st: Status; update: Upd }) {
   const s = st.settings;
   const ac = !!st.power?.ac;
   const key: keyof Settings = ac ? "ac_mode" : "bat_mode";
-  const mode = !s[key] || s[key] === "same" ? s.mode : (s[key] as string);
-  const t = st.tune;
+  // ліміт FPS: своє значення гри або «як для всіх ігор» (загальний — у вкладці «Режим»)
+  const allMode = st.limit ? (ac ? st.limit.all_ac : st.limit.all_bat) : !s[key] || s[key] === "same" ? s.mode : (s[key] as string);
+  const stOwn = stFor && st.limit?.src === "game" ? st.limit.now : null;
+  const [limPend, setLimPend] = useState<{ a: number; ac: boolean; m: string | null } | null>(null);
+  useEffect(() => setLimPend(null), [appid, ac]);
+  useEffect(() => {
+    if (limPend && stFor && stOwn === limPend.m) setLimPend(null);   // бекенд уже повернув нове значення
+  }, [stOwn, stFor]);
+  const own = limPend && limPend.a === appid && limPend.ac === ac ? limPend.m : stOwn;
+  const mode = own ?? allMode;
+  const setLimit = async (m: string | null) => {
+    if (appid === null) return;
+    setLimPend({ a: appid, ac, m });
+    const ok = await setGameLimit(String(appid), ac, m).catch(() => false);
+    if (!ok) {
+      setLimPend(null);
+      toaster.toast({ title: "AutoFPS", body: "Ліміт гри не збережено — бекенд його не прийняв" });
+    }
+  };
+  // тихий режим для гри (games.json quiet=off): «як для всіх» або «вимкнено для цієї гри»
+  const [quietPend, setQuietPend] = useState<{ a: number; off: boolean } | null>(null);
+  useEffect(() => setQuietPend(null), [appid]);
+  const stQuietOff = stFor ? !!st.quiet?.game_off : null;
+  useEffect(() => {
+    if (quietPend && stQuietOff === quietPend.off) setQuietPend(null);
+  }, [stQuietOff]);
+  const quietOff = quietPend && quietPend.a === appid ? quietPend.off : !!stQuietOff;
+  const t = stFor && (!st.tune || st.tune.appid === String(appid)) ? st.tune : null;
   const enabled = opts === null ? null : hasWrapper(opts) && !isOldWrapper(opts);
   const dlo = !!opts && /\.dlo\/run/.test(opts);
   const fpsPills = [
@@ -1000,24 +1035,90 @@ function GameTab({ st, update }: { st: Status; update: Upd }) {
         ? "Готово: AutoFPS спрацює, щойно запустиш гру"
         : "";
 
+  const QUIET_NAME: Record<string, string> = { off: "вимкнено", quiet: "Тихо", max_quiet: "Максимально тихо" };
+  const quietAll = st.quiet?.mode ?? s.quiet ?? "max_quiet";
   return (
     <PanelSection>
-      <Label>Поточна гра</Label>
+      <Label>Гра · налаштування нижче для неї</Label>
+      <GamePicker />
       <GameCard appid={appid} running={!!running} enabled={enabled} />
-      {!running && <GamePicker />}
-      <ProfileCard st={st} />
+      {runningId !== null && runningId !== appid && (
+        <div style={{ ...C.card, marginTop: "8px", borderLeft: `3px solid ${C.warn}` }} data-testid="other-running">
+          <div style={C.dim}>
+            Зараз запущена {gameTitle(runningId)} — налаштування нижче для {appid !== null ? gameTitle(appid) : "вибраної гри"}
+          </div>
+          <FButton
+            onClick={() => selectGame(runningId)}
+            style={{ width: "100%", marginTop: "6px", padding: "6px 0", borderRadius: "10px", fontSize: "12px", background: C.pill }}
+          >
+            Показати запущену гру
+          </FButton>
+        </div>
+      )}
+      {appid !== null && stFor && <ProfileCard st={st} />}
 
-      <Label>Ліміт FPS {ac ? "· від зарядки" : "· від батареї"}</Label>
-      {s.stable_mode && mode === "vrr" && <Note>Увімкнено «Стабільно й економно»: замість VRR діє рівний ліміт «Авто» і найнижче живлення, що його тримає</Note>}
-      <Pills
-        options={[...fpsPills, { id: "custom", label: fpsPills.some((p) => p.id === mode) ? "…" : mode }]}
-        value={fpsPills.some((p) => p.id === mode) ? mode : "custom"}
-        onPick={(m) => (m === "custom" ? setShowSlider(!showSlider) : update(key, m))}
-      />
-      {(showSlider || !fpsPills.some((p) => p.id === mode)) && (
-        <PanelSectionRow>
-          <FpsSlider label="Точний ліміт" value={mode} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(key, m)} />
-        </PanelSectionRow>
+      {appid !== null && (
+        <>
+          <Label>Ліміт FPS для цієї гри · {ac ? "від зарядки" : "від батареї"}</Label>
+          <Pills
+            small
+            options={[
+              { id: "all", label: `Як для всіх ігор (${fpsLabel(allMode)})` },
+              { id: "own", label: own ? `Своє: ${fpsLabel(own)}` : "Своє для цієї гри" },
+            ]}
+            value={own ? "own" : "all"}
+            onPick={(v) => (v === "all" ? own && setLimit(null) : !own && setLimit(allMode))}
+          />
+          {own && (
+            <>
+              <Pills
+                options={[...fpsPills, { id: "custom", label: fpsPills.some((p) => p.id === own) ? "…" : own }]}
+                value={fpsPills.some((p) => p.id === own) ? own : "custom"}
+                onPick={(m) => (m === "custom" ? setShowSlider(!showSlider) : setLimit(m))}
+              />
+              {(showSlider || !fpsPills.some((p) => p.id === own)) && (
+                <PanelSectionRow>
+                  <FpsSlider label="Точний ліміт" value={own} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => setLimit(m)} />
+                </PanelSectionRow>
+              )}
+            </>
+          )}
+          <Note>
+            {own
+              ? `Діє ${fpsLabel(own)} — своє значення для цієї гри (${ac ? "від зарядки" : "від батареї"})`
+              : `Діє ${fpsLabel(allMode)} — як для всіх ігор. Загальний ліміт — у вкладці «Режим»`}
+          </Note>
+          {s.stable_mode && mode === "vrr" && <Note>Увімкнено «Стабільно й економно»: замість VRR діє рівний ліміт «Авто» і найнижче живлення, що його тримає</Note>}
+
+          {st.quiet && stFor && (
+            <>
+              <Label>Тихий режим для цієї гри</Label>
+              <Pills
+                small
+                options={[
+                  { id: "all", label: `Як для всіх ігор (${QUIET_NAME[quietAll] ?? quietAll})` },
+                  { id: "off", label: "Вимкнено для цієї гри" },
+                ]}
+                value={quietOff ? "off" : "all"}
+                onPick={async (v) => {
+                  const off = v === "off";
+                  if (off === quietOff) return;
+                  setQuietPend({ a: appid, off });
+                  const ok = await setGameQuiet(String(appid), !off).catch(() => false);
+                  if (!ok) setQuietPend(null);
+                  toaster.toast({ title: "AutoFPS", body: ok ? (off ? "Тихий режим для цієї гри вимкнено" : "Тихий режим для цієї гри — як для всіх ігор") : "Не вдалося змінити" });
+                }}
+              />
+              <Note>
+                {quietOff
+                  ? "Для цієї гри тихий режим вимкнено: живлення й графіка — як без нього, роздільність — рідна (з наступного запуску)"
+                  : quietAll === "off"
+                    ? "Тихий режим вимкнено для всіх ігор (вкладка «Режим»)"
+                    : `Діє тихий режим «${QUIET_NAME[quietAll]}» з вкладки «Режим»${running && st.quiet.res_note ? ` · ${st.quiet.res_note}` : running && st.quiet.res ? ` · гра йде в ${st.quiet.res}` : ""}${running && st.quiet.ceil ? ` · стеля: ${st.quiet.ceil}` : ""}`}
+              </Note>
+            </>
+          )}
+        </>
       )}
 
       {comboShown && (
@@ -1078,22 +1179,10 @@ function GameTab({ st, update }: { st: Status; update: Upd }) {
               <Note>Тріщить звук (напр. під час стрільби)? Більший буфер прибирає тріск, але звук трохи запізнюється. З наступного запуску гри{audio.known ? ". Для цієї гри буфер увімкнено заздалегідь" : ""}</Note>
             </>
           )}
-          {st.quiet && st.quiet.mode !== "off" && st.quiet.appid === String(appid) && (
-            <AToggle
-              label="Тихий режим у цій грі"
-              description={
-                st.quiet.game_off
-                  ? "Для цієї гри тихий режим вимкнено: живлення й графіка — як без нього, роздільність — рідна (з наступного запуску)"
-                  : `Діє тихий режим із вкладки «Режим»${st.quiet.res_note ? ` · ${st.quiet.res_note}` : st.quiet.res ? ` · гра йде в ${st.quiet.res}` : ""}${st.quiet.ceil ? ` · стеля: ${st.quiet.ceil}` : ""}`
-              }
-              checked={!st.quiet.game_off}
-              onChange={async (v) => {
-                const ok = await setGameQuiet(String(appid), v).catch(() => false);
-                toaster.toast({ title: "AutoFPS", body: ok ? (v ? "Тихий режим для гри увімкнено" : "Тихий режим для гри вимкнено") : "Не вдалося змінити" });
-              }}
-            />
-          )}
-          <Note>Чиста картинка, UE5 твік і пропуск заставок — у вкладці «Графіка» (для всіх ігор)</Note>
+          <Note>
+            Для всіх ігор: живлення, тихий режим і загальний ліміт — у вкладці «Режим»; Чиста картинка, UE5 твік і пропуск заставок — у
+            «Графіка» (там же — що з них вимкнено саме для цієї гри)
+          </Note>
           {enabled && (
             <FButton
               onClick={() => toggleAutofps(false)}
@@ -1237,8 +1326,8 @@ function FsrTab() {
     : "HLX FSR 4 Lite ще не завантажено";
   return (
     <>
-      <PanelSection>
-        <GamePicker />
+      <PanelSection title="FSR 4 для цієї гри">
+        <GameLine />
         <div style={C.card}>
           <div style={{ fontSize: "13px", fontWeight: 600 }}>{appid === null ? "Вибери гру" : title}</div>
           {appid !== null && <div style={{ ...C.dim, whiteSpace: "pre-line" }}>{desc || (loadErr && !g ? loadErr : "")}</div>}
@@ -1318,7 +1407,7 @@ function FsrTab() {
           </PanelSectionRow>
         )}
       </PanelSection>
-      <PanelSection title="Версія">
+      <PanelSection title={`Версія FSR 4 Lite · ${ALL}`}>
         <div style={C.card}>
           <div style={{ fontSize: "13px" }}>{ver}</div>
           <div style={C.dim}>
@@ -1746,19 +1835,27 @@ function MakoTab({ st }: { st: Status }) {
   const [busy, setBusy] = useState("");
   const [opts, reloadOpts] = useLaunchOptions(appid);
   const [editMode, setEditMode] = useState("");          // "" — поточне живлення; shared / handheld / docked
+  // 0.99.5: профіль MAKO вибраної гри — власний (лише ця гра) чи спільний Default (усі ігри без власного)
+  const [own, setOwn] = useState<boolean | null>(null);
+  const [editShared, setEditShared] = useState(false);   // гравець явно вибрав «змінити Default для всіх ігор»
+  useEffect(() => {
+    setEditShared(false);
+    setOwn(null);
+  }, [appid]);
 
   const cfgSeq = useRef(0);
   const loadCfg = async () => {
     const n = ++cfgSeq.current;
     try {
       const pr = await makoCall<{ current_profile: string; profile_details: { profile_name: string; display_name: string; steam_app_id: string | number | null }[] }>("get_profiles");
-      const own = pr.profile_details?.find((p) => appid !== null && String(p.steam_app_id) === String(appid));
-      const name = own?.profile_name ?? pr.profile_details?.find((p) => p.profile_name === "mako")?.profile_name ?? pr.current_profile;
+      const mine = pr.profile_details?.find((p) => appid !== null && String(p.steam_app_id) === String(appid));
+      const name = mine?.profile_name ?? pr.profile_details?.find((p) => p.profile_name === "mako")?.profile_name ?? pr.current_profile;
       const cfgResp = await makoCall<MakoProfileResp>("get_profile_config", name, editMode);
       const inst = await makoCall<MakoInstall>("check_mako_installed");
       if (n !== cfgSeq.current) return;          // уже вибрано іншу гру
       setProfile(name);
-      setProfLabel(own ? `${own.display_name} (профіль гри)` : "Default");
+      setOwn(!!mine);
+      setProfLabel(mine ? `«${mine.display_name}» · лише ця гра` : `Default · ${ALL}`);
       setResp(cfgResp);
       setInst(inst);
       setErr("");
@@ -1766,6 +1863,29 @@ function MakoTab({ st }: { st: Status }) {
       if (n !== cfgSeq.current) return;
       setErr("MAKO не відповідає — плагін вимкнено або не встановлено");
       setResp(null);
+    }
+  };
+  // MAKO створює профіль гри (capture_game_profile), лише коли бачить її процес — тобто під час гри
+  const canCapture = appid !== null && (runningAppId() === appid || (st.appid != null && Number(st.appid) === appid));
+  const capture = async () => {
+    if (appid === null || busy || !canCapture) return;
+    setBusy("Створюю профіль гри…");
+    try {
+      const src = profile;
+      const r = await makoCall<{ success: boolean; profile_name?: string; message?: string; error?: string }>("capture_game_profile", String(appid), gameTitle(appid), src);
+      if (!r?.success || !r.profile_name) throw new Error(r?.error || "MAKO не створив профіль");
+      await makoCapClone(src, r.profile_name).catch(() => false);   // тимчасовий ліміт AutoFPS у копії теж повернеться
+      toaster.toast({
+        title: "MAKO",
+        body: /created/i.test(r.message ?? "")
+          ? `Профіль «${r.profile_name}» — лише для ${gameTitle(appid)} (копія Default). Далі налаштування MAKO змінюють лише цю гру`
+          : `MAKO прив'язав до гри наявний профіль «${r.profile_name}»`,
+      });
+    } catch (e) {
+      toastErr(e, "MAKO");
+    } finally {
+      setBusy("");
+      loadCfg();
     }
   };
   const loadInfo = (force = false) =>
@@ -1862,7 +1982,7 @@ function MakoTab({ st }: { st: Status }) {
   const rendererOld = inst?.engine_update_required;
   return (
     <>
-      <PanelSection>
+      <PanelSection title={`Плагін MAKO · ${ALL}`}>
         <div style={C.card}>
           <div style={{ fontSize: "13px", fontWeight: 600 }}>
             {notInstalled ? "MAKO не встановлено" : !info && infoErr ? "MAKO: стан не перевірено" : `MAKO ${info?.plugin ?? "…"}${info?.update ? ` · доступна ${info.latest}` : ""}`}
@@ -1921,8 +2041,8 @@ function MakoTab({ st }: { st: Status }) {
         )}
       </PanelSection>
 
-      <PanelSection title="У грі">
-        <GamePicker />
+      <PanelSection title="MAKO для цієї гри">
+        <GameLine />
         {appid !== null && opts !== null && (
           <PanelSectionRow>
             <AToggle
@@ -1935,9 +2055,39 @@ function MakoTab({ st }: { st: Status }) {
           </PanelSectionRow>
         )}
         {appid !== null && opts !== null && <MakoRunWarning appid={appid} opts={opts} reload={reloadOpts} />}
+        {appid !== null && cfg && own !== null && (
+          <div style={{ ...C.card, marginTop: "8px", borderLeft: `3px solid ${own ? C.ok : C.warn}` }} data-testid="mako-profile">
+            <div style={{ fontSize: "13px", fontWeight: 700 }}>
+              {own ? `Профіль MAKO ${profLabel.split(" · ")[0]} — лише для цієї гри` : "Профіль MAKO Default — спільний для всіх ігор"}
+            </div>
+            <div style={C.dim}>
+              {own
+                ? "Налаштування MAKO нижче змінюють лише цю гру"
+                : editShared
+                  ? "Зміни нижче — у профілі Default: діють на всі ігри без власного профілю"
+                  : "У цієї гри немає власного профілю. Зроби окремий — тоді налаштування MAKO змінюватимуть лише її"}
+            </div>
+            {!own && (
+              <>
+                <ActionButton disabled={!!busy || !canCapture} onClick={capture}>
+                  {busy || "Окремий профіль для цієї гри"}
+                </ActionButton>
+                {!canCapture && <Note>MAKO створює профіль гри, лише коли бачить її процес: запусти гру й натисни тут</Note>}
+                {!editShared && (
+                  <FButton
+                    onClick={() => setEditShared(true)}
+                    style={{ width: "100%", marginTop: "6px", padding: "6px 0", borderRadius: "10px", fontSize: "12px", background: C.pill }}
+                  >
+                    Змінити Default (для всіх ігор)
+                  </FButton>
+                )}
+              </>
+            )}
+          </div>
+        )}
       </PanelSection>
 
-      {cfg && (
+      {cfg && (appid === null || own || editShared) && (
         <MakoSettings
           cfg={cfg} resp={resp!} profile={profile} profLabel={profLabel} editMode={editMode} setEditMode={setEditMode}
           set={set} slide={slide} reload={loadCfg} noDeck={st.settings.no_deck_mode ?? true} capByAutofps={st.limit_via === "mako"}
@@ -2013,7 +2163,7 @@ function HealthPanel({ appid }: { appid: string | null }) {
   }, [appid]);
   const bad = (items ?? []).filter((i) => i.level !== "ok");
   return (
-    <PanelSection title="Самоперевірка">
+    <PanelSection title={appid ? `Самоперевірка · ${gameTitle(Number(appid))}` : "Самоперевірка"}>
       {err && <Note><span style={{ color: C.warn }}>Самоперевірка не вдалася: {err}</span></Note>}
       {items && !err && bad.length === 0 && <Note>✓ Усе гаразд ({items.length} перевірок)</Note>}
       {bad.map((it) => (
@@ -2054,7 +2204,7 @@ function SoundSection() {
       .catch(() => setAwake(null));
   }, []);
   return (
-    <PanelSection title="Звук">
+    <PanelSection title={`Звук · ${ALL}`}>
       {boost !== null && (
         <>
           <Label>Гучніші динаміки</Label>
@@ -2229,7 +2379,7 @@ function UpdatesSection({ st, update }: { st: Status; update: (k: keyof Settings
     </div>
   );
   return (
-    <PanelSection title="Оновлення">
+    <PanelSection title={`Оновлення · ${ALL}`}>
       <div style={C.card} data-testid="plugin-version">
         <div style={{ fontSize: "13px", fontWeight: 700 }}>
           AutoFPS {ver ? withBuild(ver.version, ver.build) : "…"}
@@ -2319,11 +2469,22 @@ function ModeTab({ st, update }: { st: Status; update: Upd }) {
   const ac = !!st.power?.ac;
   const other: keyof Settings = ac ? "bat_mode" : "ac_mode";
   const cur = !s[other] || s[other] === "same" ? s.mode : (s[other] as string);
+  // 0.99.5: загальний ліміт FPS (для ігор без свого ліміту) — тут; свій ліміт гри — на вкладці «Гра»
+  const key: keyof Settings = ac ? "ac_mode" : "bat_mode";
+  const mode = !s[key] || s[key] === "same" ? s.mode : (s[key] as string);
+  const [showSlider, setShowSlider] = useState(false);
+  const fpsPills = [
+    { id: "auto", label: "Авто" },
+    { id: "30", label: "30" },
+    { id: "40", label: "40" },
+    { id: "60", label: "60" },
+    ...(st.device.vrr ? [{ id: "vrr", label: "VRR" }] : []),
+  ];
   const stable = !!s.stable_mode;
   const power = stable ? "stable" : (s.auto_tdp ?? "off") !== "off" ? "battery" : "full";
   return (
     <>
-      <PanelSection title="Головне">
+      <PanelSection title={`Головне · ${ALL}`}>
         <Label>Керування</Label>
         <AToggle
           label="AutoFPS керує FPS"
@@ -2382,10 +2543,24 @@ function ModeTab({ st, update }: { st: Status; update: Upd }) {
               ? "Живлення не вище профілю «Продуктивний» без турбо (турбо — лише якщо гра впирається в процесор), графіка — під цю стелю, APU до 80 °C"
               : "Без тихого режиму: живлення — аж до повної потужності, графіку підбираю під неї"}
           {s.quiet !== "off" && !st.power?.tdp_available ? ". Керування живленням недоступне — діє лише графіка" : ""}
+          . Вимкнути для окремої гри — вкладка «Гра»
         </Note>
+        <Label>Ліміт FPS · {ac ? "від зарядки" : "від батареї"}</Label>
+        {stable && mode === "vrr" && <Note>Увімкнено «Стабільно й економно»: замість VRR діє рівний ліміт «Авто» і найнижче живлення, що його тримає</Note>}
+        <Pills
+          options={[...fpsPills, { id: "custom", label: fpsPills.some((p) => p.id === mode) ? "…" : mode }]}
+          value={fpsPills.some((p) => p.id === mode) ? mode : "custom"}
+          onPick={(m) => (m === "custom" ? setShowSlider(!showSlider) : update(key, m))}
+        />
+        {(showSlider || !fpsPills.some((p) => p.id === mode)) && (
+          <PanelSectionRow>
+            <FpsSlider label="Точний ліміт" value={mode} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(key, m)} />
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <FpsSlider label={ac ? "Ліміт від батареї" : "Ліміт від зарядки"} value={cur} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(other, m)} />
         </PanelSectionRow>
+        <Note>Для ігор без свого ліміту. Свій ліміт окремої гри — вкладка «Гра»</Note>
         <MoreBlock id="main">
           <AToggle
             label="Турбо CPU: авто (експеримент)"
@@ -2412,7 +2587,7 @@ function ModeTab({ st, update }: { st: Status; update: Upd }) {
         </MoreBlock>
       </PanelSection>
       <EnergySection st={st} />
-      <PanelSection title="Телевізор">
+      <PanelSection title={`Телевізор · ${ALL}`}>
         <AToggle
           label="Авто для телевізора"
           description="Підключив телевізор — ігри йдуть у 16:9 без смуг, звук іде на телевізор. Відключив — усе назад. Запущену гру треба перезапустити"
@@ -2437,18 +2612,20 @@ function ModeTab({ st, update }: { st: Status; update: Upd }) {
 /** Графіка: загальні налаштування графіки ігор і вибрана гра. */
 function GfxTab({ st, update }: { st: Status; update: Upd }) {
   const s = st.settings;
-  const sel = useSelected();     // гра, вибрана вище (GamePicker) — на неї й діють кнопки
+  const sel = useSelected();     // гра з вкладки «Гра» — на неї й діють кнопки розділу «Для цієї гри»
+  // уроки падінь і UE5-позначка — саме вибраної гри (перший опит після перемикання може бути про попередню)
+  const stFor = sel !== null && (st.selected_appid == null || String(st.selected_appid) === String(sel));
+  const offForGame = stFor && ((st.lessons?.items?.length ?? 0) > 0 || (!!st.ue5_crashed && st.settings.ue5_tweak !== false));
   return (
     <>
-      <PanelSection title="Графіка ігор">
+      <PanelSection title={`Графіка ігор · ${ALL}`}>
         <AToggle
           label="Чиста картинка"
           description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпає. Якщо гра з нею впаде, AutoFPS вимкне її для цієї гри. З наступного запуску гри"
           checked={!!s.clean_picture}
           onChange={(v) => update("clean_picture", v)}
         />
-        <Ue5Section st={st} update={update} />
-        <LessonsNote st={st} />
+        <Ue5Section st={st} update={update} crash={false} />
         <AToggle
           label="Пропуск заставок"
           description="Без логотипів видавця й рушія на старті: для відомих ігор — перевірений спосіб, для інших на Unreal — загальний. Ігри з античитом не чіпає. Вимкнеш — файли повернуться як було. З наступного запуску гри"
@@ -2456,8 +2633,11 @@ function GfxTab({ st, update }: { st: Status; update: Upd }) {
           onChange={(v) => update("skip_intros", v)}
         />
       </PanelSection>
-      <PanelSection title="Вибрана гра">
-        <GamePicker />
+      <PanelSection title="Для цієї гри">
+        <GameLine />
+        {stFor && <LessonsNote st={st} />}
+        {stFor && <Ue5CrashNote st={st} />}
+        {sel !== null && stFor && !offForGame && <Note>Для цієї гри діють загальні налаштування графіки вище — нічого не вимкнено окремо</Note>}
         <GameResolution nativeH={st.device.res?.[1] ?? 0} />
         <PanelSectionRow>
           <ActionButton
@@ -2494,10 +2674,11 @@ function GfxTab({ st, update }: { st: Status; update: Upd }) {
 
 /** Сервіс: оновлення, самоперевірка, прибирання, Xbox, діагностика, журнал дій. */
 function ServiceTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<boolean> }) {
+  const sel = useSelected();                            // 0.99.5: самоперевірка — для гри з вкладки «Гра»
   return (
     <>
       <UpdatesSection st={st} update={update} />
-      <HealthPanel appid={st.appid ?? st.tune?.appid ?? null} />
+      <HealthPanel appid={sel !== null ? String(sel) : st.appid ?? st.tune?.appid ?? null} />
       <CleanupSection gameRunning={!!st.appid} />
       <NexusSection />
       <PanelSection>
@@ -2699,12 +2880,23 @@ function Content() {
     let alive = true;
     let inflight = false;
     let lastOk = Date.now();                             // від відкриття меню / останньої вдалої відповіді
+    let again = false;
     const poll = async () => {
-      if (inflight) return;                              // попередній запит ще висить — не множимо
+      if (inflight) {
+        again = true;                                    // вибрали іншу гру посеред запиту — ще раз одразу після
+        return;                                          // попередній запит ще висить — не множимо
+      }
       inflight = true;
+      again = false;
       try {
-        const s = await withTimeout(getStatus(runningAppId() ?? lastSelected), BACKEND_TIMEOUT);
+        followRunning();                                 // запустилась нова гра — вибір один раз переходить на неї
+        const want = selectedGame();                     // 0.99.5: стан — для гри з вкладки «Гра», не для запущеної
+        const s = await withTimeout(getStatus(want), BACKEND_TIMEOUT);
         if (!alive) return;
+        if (want !== selectedGame()) {
+          again = true;                                  // відповідь про попередню гру — не показуємо
+          return;
+        }
         const bad = statusError(s);
         if (bad) {
           setErr(bad);                                   // попередній стан лишається — меню не падає
@@ -2723,13 +2915,17 @@ function Content() {
       } finally {
         inflight = false;
         if (alive && Date.now() - lastOk >= BACKEND_TIMEOUT) setDown(true);
+        if (alive && again) window.setTimeout(poll, 0);
       }
     };
     poll();
     const id = setInterval(poll, 1500);
+    const onSel = () => void poll();                      // інша гра — стан для неї одразу, без чекання 1,5 с
+    selListeners.add(onSel);
     return () => {
       alive = false;
       clearInterval(id);
+      selListeners.delete(onSel);
     };
   }, [visible, retry]);
 
@@ -2780,7 +2976,7 @@ function Content() {
       <PanelSection>
         <TabBar tab={tab} setTab={setTab} />
       </PanelSection>
-      {tab === "game" && <GameTab st={st} update={update} />}
+      {tab === "game" && <GameTab st={st} />}
       {tab === "fsr" && <FsrTab />}
       {tab === "mako" && <MakoTab st={st} />}
       {tab === "mode" && <ModeTab st={st} update={update} />}
@@ -2894,6 +3090,7 @@ export default definePlugin(() => {
   const watch = window.setInterval(async () => {
     if (!life.alive) return;
     const running = runningAppId();
+    followRunning(running);                                  // меню закрите — вибір гри однаково йде за новим запуском
     if (running !== lastRunning) {
       lastRunning = running;
       applySystemRes(); // Steam міг скинути обмеження при запуску гри
