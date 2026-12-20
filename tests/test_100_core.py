@@ -77,7 +77,7 @@ class Base(unittest.TestCase):
     def plugin(self):
         p = main.Plugin()
         p.settings = dict(main.DEFAULT_SETTINGS, quiet="off", quality_target="40", start_on_button=True,
-                          stable_mode=False, mode="auto", bat_mode="same", ac_mode="same", idle_fps=False)
+                          stable_mode=False, mode="auto", bat_mode="same", ac_mode="same")
         p.events, p.loop, p.io = [], None, None
         p.device = {"id": "legion_go_s", "res": [1920, 1200], "quality_target": 40, "vrr": True, "max_hz": 120,
                     "tiers": [30, 40, 60, 120]}
@@ -720,7 +720,7 @@ class Misc(Base):
         p = self.plugin()
         C.mark_uninstall_prepared(True)
         self.assertTrue(C.uninstall_prepared())
-        self.assertTrue(asyncio.run(p.set_setting("idle_fps", True)))
+        self.assertTrue(asyncio.run(p.set_setting("vrr_eco", True)))
         self.assertFalse(C.uninstall_prepared())
         C.mark_uninstall_prepared(True)
         self.assertFalse(asyncio.run(p.set_setting("mode", "abc")))   # невалідне — нічого не змінено

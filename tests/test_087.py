@@ -39,7 +39,7 @@ import intro as IN  # noqa: E402
 def bare():
     p = main.Plugin.__new__(main.Plugin)
     p.settings = dict(main.DEFAULT_SETTINGS, mode="auto", bat_mode="auto", ac_mode="auto",
-                      start_on_button=False, idle_fps=False, auto_gpu_clock=True, auto_tdp="battery")
+                      start_on_button=False, auto_gpu_clock=True, auto_tdp="battery")
     p.device = {"id": "legion_go_s", "label": "Legion", "vrr": True, "max_hz": 120, "min_hz": 48,
                 "tiers": [30, 40, 60, 120], "quality_target": 40, "refresh_control": False, "res": [1920, 1200],
                 "start_level": 4}

@@ -2449,12 +2449,6 @@ function ModeTab({ st, update }: { st: Status; update: Upd }) {
             checked={s.no_deck_mode ?? true}
             onChange={(v) => update("no_deck_mode", v)}
           />
-          <AToggle
-            label="30 FPS, коли не граєш"
-            description="10 с без натискань геймпада (пауза, ролик, відійшов) — ліміт 30 FPS: менше нагріву й споживання. Перший рух — ліміт одразу назад. Не діє в іграх з MAKO і в перші 2 хв гри"
-            checked={s.idle_fps ?? true}
-            onChange={(v) => update("idle_fps", v)}
-          />
         </MoreBlock>
       </PanelSection>
       <EnergySection st={st} />

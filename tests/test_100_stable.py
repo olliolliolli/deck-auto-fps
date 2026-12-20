@@ -120,7 +120,7 @@ class Base(unittest.TestCase):
     def plugin(self, quiet="max_quiet", games=None):
         p = main.Plugin()
         p.settings = dict(main.DEFAULT_SETTINGS, quiet=quiet, mode="40", bat_mode="same", ac_mode="same",
-                          idle_fps=False, stable_mode=False, auto_tdp="battery")
+                          stable_mode=False, auto_tdp="battery")
         p.events, p.loop, p.io = [], None, None
         p.device = {"id": "legion_go_s", "res": [1920, 1200], "quality_target": 40, "vrr": True, "max_hz": 120,
                     "tiers": [30, 40, 60, 120]}
