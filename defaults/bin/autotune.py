@@ -1662,7 +1662,9 @@ def ladder_reset(entry, sig, fsr2=False):
     if old != sig and (old or fsr2):
         arch = entry.setdefault("sig_hist", {})
         okey = re.sub(r"^\d+:", "", str(old or ""))
-        if okey and entry.get("history"):
+        # 0.96.1: і замір, що ще не став історією (last): PoE2 20.12 — сесія на рідній роздільності дала замір, тихий
+        # режим поставив 1440×900, і замір зник; повернеться рідна — замір повернеться з архіву
+        if okey and (entry.get("history") or entry.get("last")):
             arch[okey] = {k: entry[k] for k in SIG_STATE if k in entry}
         for k in SIG_STATE:
             if k != "level":
@@ -1833,6 +1835,9 @@ def sus_update(entry, hist):
     autofps_common.mark_*); з FAILED_CONFIRM+ — підтверджені (підозру знято). Старі failed без позначки (до 0.96)
     — «датовані зараз»."""
     failed = set(int(x) for x in entry.get("failed") or [])
+    # 0.96.1: «нерівні кадри» (rough) — завжди підозра з терміном, навіть із кількох замірів: ривки часто від
+    # пам'яті й підвантаження, а не від сходинки (R&C 20.12) — через SUS_RUNS запусків / SUS_DAYS днів перевіряємо знову
+    rough = set(int(x) for x in entry.get("rough") or [])
     cnt = {}
     for h in hist or []:
         try:
@@ -1843,7 +1848,7 @@ def sus_update(entry, hist):
     store = {"marks": fs}
     runs = int(entry.get("runs") or 0)
     for lv in failed:
-        if cnt.get(lv, 0) >= FAILED_CONFIRM:
+        if cnt.get(lv, 0) >= FAILED_CONFIRM and lv not in rough:
             fs.pop(str(lv), None)
         else:
             C.mark_get(store, str(lv), sess=runs)

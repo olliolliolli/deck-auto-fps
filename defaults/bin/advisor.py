@@ -16,6 +16,7 @@ MARGIN = 1.04
 REPEAT_S = 14 * 86400       # ту саму пораду (той самий підпис) — не частіше ніж раз на 14 днів
 TOAST_GAP_S = 86400         # тост — не частіше одного на гру на добу
 SAMPLE_S = 5
+RENDER50_MAX_FRAC = 0.55    # гра вже рендерить не більше стількох виходу — порада «рендер 50 %» не має сенсу
 
 
 MEM_ENGINES = ("unreal", "swarm", "generic")   # рушії, де AutoFPS сам знижує текстури (як у main.py)
@@ -242,8 +243,12 @@ def advise(rec, ctx):
 
     # 3. Рендер 50 % (FSR 4 Lite через OptiScaler) — коли GPU у стелі, а графіку вже знижено
     hlx = rec.get("hlx") or {}
+    # 0.96.1: гра вже рендерить ≤ 55 % виходу (власний апскейлер на «продуктивності» — R&C: 720x456 з 1440x904) —
+    # «рендер 50 %» нічого не дасть; фактичний масштаб — з OptiScaler.log (render_frac)
+    rf = hlx.get("render_frac")
+    low_render = rf is not None and float(rf) <= RENDER50_MAX_FRAC
     if hlx.get("route") == "scaler" and not hlx.get("ratio") and gpu_bound and row \
-            and tune.get("engine") != "opti_ratio" \
+            and tune.get("engine") != "opti_ratio" and not low_render \
             and (row.get("gpu") or 0) >= 90:
         out.append(_item(
             "render50", "FSR 4: рендер 50 %",

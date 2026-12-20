@@ -66,6 +66,41 @@ def quiet_res_for(appid, settings=None, games=None, manual=None, external=None, 
     return None if external else str(r)
 
 
+RES_TOL_FRAC = 0.015   # 0.96.1: «1440x904» — це 1440×900 (гра вирівнює розмір до кратного 8 / 16)
+RES_TOL_PX = 8
+
+
+def _res_wh(r):
+    """«1440x904» / [1440, 904] / (1440, 904) → (1440, 904) або None."""
+    if isinstance(r, (list, tuple)) and len(r) >= 2:
+        try:
+            return int(r[0]), int(r[1])
+        except (TypeError, ValueError):
+            return None
+    m = re.match(r"^\s*(\d+)\s*[x×]\s*(\d+)\s*$", str(r or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def res_close(a, b, frac=RES_TOL_FRAC, px=RES_TOL_PX):
+    """Дві роздільності — та сама з точністю до округлення: по кожній осі різниця ≤ px пікселів або ≤ frac.
+    OptiScaler.log для R&C у 1440×900 пише «Display Resolution 1440x904» (вирівнювання) — це не «не діє»."""
+    wa, wb = _res_wh(a), _res_wh(b)
+    if not wa or not wb:
+        return False
+    for x, y in zip(wa, wb):
+        if abs(x - y) > max(px, frac * max(x, y)):
+            return False
+    return True
+
+
+def render_frac(render, display):
+    """Частка рендеру від виходу (за висотою): 720x456 з 1440x904 → 0.504. Невідомо — None."""
+    r, d = _res_wh(render), _res_wh(display)
+    if not r or not d or not d[1]:
+        return None
+    return r[1] / float(d[1])
+
+
 # файли налаштувань, які можна робити «лише читання» (гра тоді не перезапише підібране);
 # реєстр Wine, сейви й PlayerPrefs — ніколи (там і прогрес, і все інше)
 LOCKABLE_EXT = (".ini", ".xml", ".json", ".cfg", ".txt", ".lua", ".config", ".conf")

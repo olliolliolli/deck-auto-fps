@@ -428,7 +428,7 @@ def allowed(appid, var, ctx=None, rules=None):
         rt = g.get("retest") or []
         if rt and rt[0] == var:
             return True, "повертаю на перевірку (по одному за запуск)", True
-        return False, off.get("why", "гра падала з цим"), False
+        return False, human_why(off.get("why", "гра падала з цим")), False
     if ctx is not None and not mine:
         cl = (d["classes"].get(scope_key(ctx)) or {}).get(var) or {}
         games = sorted(a for a in (cl.get("games") or {}) if a != appid)
@@ -449,7 +449,7 @@ def allowed(appid, var, ctx=None, rules=None):
     if watch and not mine:
         # 0.95: двічі слабкий сигнал (зависання / обірвана сесія) з тими самими змінами — нагляд, не вимкнення.
         # Перевіряється останнім: класові уроки й правила суворіші (рев'ю 0.95)
-        return True, watch.get("why", "на пробі: гра зависала з цим"), True
+        return True, human_why(watch.get("why", "на пробі: гра зависала з цим")), True
     return True, "", False
 
 
@@ -513,12 +513,14 @@ def record_session(appid, ctx, active, signals, build=""):
         if same:
             w = g.setdefault("watch", {})
             for v in suspects:
-                w[v] = {"t": now, "why": f"на пробі: гра двічі не завершилась нормально з цим ({', '.join(signals)})"}
+                w[v] = {"t": now, "why": f"на пробі: гра двічі не завершилась нормально з цим ({sig_words(signals)})",
+                        "sig": list(signals)}
         C.save_json(lessons_file(), d)
         return ""
     if rt_hit:
         culprit = rt[0]                               # упала саме після повернення — винуватця знайдено
-        offd[culprit] = {"t": now, "state": "confirmed", "why": f"гра впала після повернення ({', '.join(signals)})"}
+        offd[culprit] = {"t": now, "state": "confirmed", "why": f"гра впала після повернення ({sig_words(signals)})",
+                         "sig": list(signals)}
         g["retest"] = rt[1:]
         _class_add(d, ctx, culprit, appid, strong)
         msg = f"знайдено причину падіння: {culprit} — для цієї гри вимкнено"
@@ -528,7 +530,7 @@ def record_session(appid, ctx, active, signals, build=""):
         v = suspects[0]
         prev = offd.get(v) or {}
         state = "confirmed" if (prev.get("state") in ("suspect", "confirmed") and strong) else "suspect"
-        offd[v] = {"t": now, "state": state, "why": f"гра впала з цим ({', '.join(signals)})"}
+        offd[v] = {"t": now, "state": state, "why": f"гра впала з цим ({sig_words(signals)})", "sig": list(signals)}
         if strong:
             _class_add(d, ctx, v, appid, strong)
         msg = f"гра впала після «{v}» — для неї вимкнено"
@@ -541,6 +543,32 @@ def record_session(appid, ctx, active, signals, build=""):
         msg = "гра впала після кількох змін — вимкнув усі, повертатиму по одній за запуск: " + ", ".join(new)
     C.save_json(lessons_file(), d)
     return msg
+
+
+SIGNAL_WORDS = {"uecc": "звіт про падіння Unreal", "coredump": "гра впала", "fast_exit": "закрилась одразу після запуску",
+                "fast_exit0": "закрилась одразу після запуску", "abnormal_end": "сесія обірвалась", "hang": "зависла",
+                "rc": "завершилась з помилкою"}
+_SIG_PAREN = re.compile(r"\(([a-z_0-9]+(?:\s*,\s*[a-z_0-9]+)*)\)")
+
+
+def sig_words(signals):
+    """0.96.1: коди сигналів падіння → людські слова для меню (сирі коди лишаються в полі sig для логіки)."""
+    out = []
+    for s in signals or []:
+        w = SIGNAL_WORDS.get(str(s), str(s))
+        if w not in out:
+            out.append(w)
+    return ", ".join(out)
+
+
+def human_why(why):
+    """Старі записи (до 0.96.1) мають коди в дужках — «гра впала з цим (uecc, coredump)» → людськими словами."""
+    def rep(m):
+        codes = [c.strip() for c in m.group(1).split(",")]
+        if not all(c in SIGNAL_WORDS for c in codes):
+            return m.group(0)
+        return f"({sig_words(codes)})"
+    return _SIG_PAREN.sub(rep, str(why or ""))
 
 
 def expire_suspects(g, now=None):
@@ -620,7 +648,7 @@ def lessons_for(appid, ctx=None):
     for var, o in sorted((g.get("off") or {}).items()):
         if var in (g.get("user_allow") or []):
             continue
-        out.append({"var": var, "label": LABELS.get(var, var), "why": str(o.get("why") or ""),
+        out.append({"var": var, "label": LABELS.get(var, var), "why": human_why(o.get("why") or ""),
                     "state": str(o.get("state") or "suspect")})
     if ctx is not None:
         for var in VARS:
