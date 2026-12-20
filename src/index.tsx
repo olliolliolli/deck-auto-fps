@@ -2383,6 +2383,7 @@ function ModeTab({ st, update }: { st: Status; update: Upd }) {
               : "Без тихого режиму: живлення — аж до повної потужності, графіку підбираю під неї"}
           {s.quiet !== "off" && !st.power?.tdp_available ? ". Керування живленням недоступне — діє лише графіка" : ""}
         </Note>
+        <Note>Легкі ігри: якщо на найнижчих частотах консолі з'являються ривки, тримаю живлення трохи вище — плавність важливіша за 1–2 Вт</Note>
         <PanelSectionRow>
           <FpsSlider label={ac ? "Ліміт від батареї" : "Ліміт від зарядки"} value={cur} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(other, m)} />
         </PanelSectionRow>
