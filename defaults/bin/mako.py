@@ -202,6 +202,76 @@ def multiplier(ac=False, appid=None):
     return max(1, int(p.get("multiplier") or 2))
 
 
+def mako_run_present():
+    """Чи є ~/.local/bin/mako-run. Немає (MAKO видалено) — параметр запуску «mako-run … autofps-launch %command%»,
+    який вставив AutoFPS, більше не запустить гру: інтерфейс прибирає mako-run з параметрів (1.0)."""
+    return os.path.isfile(RUN)
+
+
+_HDR = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
+_CAP = re.compile(r"^(\s*base_fps_cap\s*=\s*)(-?\d+)(.*)$")
+_NAME = re.compile(r"""^\s*name\s*=\s*["']([^"']*)["']""")
+
+
+def restore_caps(recs, conf=None):
+    """Плагіна MAKO вже немає (його API недоступний) — повернути base_fps_cap у conf.toml напряму (1.0, перед
+    видаленням AutoFPS). Лише там, де досі стоїть НАШЕ значення (гравець міг змінити сам). recs — записи
+    mako_cap.json {ключ: {profile, mode, orig, ours}}; mode — shared | handheld | docked.
+    Повертає (повернуто, пропущено) — списки «профіль/режим»."""
+    conf = conf or CONF
+    try:
+        with open(conf, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return [], [f"{r.get('profile')}/{r.get('mode')}" for r in (recs or {}).values() if isinstance(r, dict)]
+    import safe_io as S
+    text, fmt = S.decode(raw)
+    lines = text.split("\n")
+    where, names, prof, sub = [], {}, -1, None   # для кожного рядка: (№ профілю, розділ)
+    for ln in lines:
+        m = _HDR.match(ln)
+        if m:
+            h = m.group(1).strip()
+            if ln.lstrip().startswith("[[") and h == "profile":
+                prof, sub = prof + 1, "shared"
+            elif h in ("profile.handheld", "profile.docked") and prof >= 0:
+                sub = h.split(".", 1)[1]
+            else:
+                sub = None
+            where.append((None, None))
+            continue
+        where.append((prof, sub) if sub else (None, None))
+        nm = _NAME.match(ln)
+        if nm and sub == "shared" and prof >= 0:
+            names[prof] = nm.group(1)
+    done, skipped = [], []
+    for r in (recs or {}).values():
+        if not isinstance(r, dict):
+            continue
+        label = f"{r.get('profile')}/{r.get('mode')}"
+        hit = False
+        for i, ln in enumerate(lines):
+            p, s = where[i]
+            if p is None or names.get(p) != r.get("profile") or s != (r.get("mode") or "shared"):
+                continue
+            m = _CAP.match(ln)
+            if not m:
+                continue
+            try:
+                ours = int(r.get("ours"))
+                orig = int(r.get("orig") or 0)
+            except (TypeError, ValueError):
+                break
+            if int(m.group(2)) == ours:
+                lines[i] = f"{m.group(1)}{orig}{m.group(3)}"
+                hit = True
+            break
+        (done if hit else skipped).append(label)
+    if done:
+        S.write_text(conf, "\n".join(lines), fmt, respect_ro=False)
+    return done, skipped
+
+
 def status():
     lat = C.load_json(state_file(), {}).get("latest") or {}
     pv = plugin_version()

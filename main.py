@@ -6757,89 +6757,162 @@ class Plugin:
             return self._modify_tune(appid, fn)
         return await self._in_io(job)
 
-    def _revert_all_sync(self):
-        """«Повернути всі ігри як було (перед видаленням)»: прибрати з ігор усе, що AutoFPS у них
-        поклав (FSR 4 Lite, твіки Engine.ini / boot.config, пропуск заставок, «лише читання»),
-        а графіку — повернути з наступного запуску. ~/.config/autofps не видаляємо."""
+    def _revert_core(self, running, full=False):
+        """Спільне для «Повернути все» і «Підготувати до видалення» (1.0): прибрати з ігор і системи все, що туди
+        поклав AutoFPS, — ОДРАЗУ, а не з наступного запуску (після видалення плагіна наступного запуску вже не буде).
+        running — appid запущеної гри (її не чіпаємо). full — підготовка до видалення: що не вдалося одразу, —
+        у «left» (а не «з наступного запуску»). Повертає {"done": [...], "left": [...], "pending": [...]}."""
+        import autotune as AT
         import intro as IN
         import ue_tweaks as UE
         log = decky.logger.info
-        running = str(self.appid or (self._detect_game() or {}).get("appid") or "")
-        done, skipped, errors = [], [], []
+        done, left, pending = [], [], []
+        try:
+            names = {a: g.get("name", "") for a, g in self._installed_games().items()}
+        except Exception:  # noqa: BLE001
+            names = {}
+
+        def nm(a):
+            return names.get(str(a)) or H.load_game(str(a)).get("name") or f"гра {a}"
 
         def safe(what, fn):
             try:
-                if fn() is not False:
+                r = fn()
+                if r is not False:
                     done.append(what)
+                return r
             except Exception as e:  # noqa: BLE001
-                errors.append(f"{what}: {e}")
+                left.append(f"{what}: {e}")
                 decky.logger.warning(f"повернути все — {what}: {e!r}")
+                return None
 
-        # FSR 4 Lite (HLX): оригінальні файли гри назад
+        # 1. FSR 4 Lite / OptiScaler (HLX): оригінальні файли гри назад (dxgi.dll Proton вантажить і без override)
         for fn in sorted(glob.glob(os.path.join(os.path.dirname(H.game_file("0")), "*.json"))):
             appid = os.path.splitext(os.path.basename(fn))[0]
             g = _load_json(fn, {})
-            if not g.get("files"):
+            if not (g.get("files") or g.get("enabled")):
                 continue
             if appid == running:
-                skipped.append(f"FSR 4 {g.get('name') or appid} (гра запущена)")
+                pending.append(f"FSR 4: {g.get('name') or nm(appid)} — гра запущена")
                 continue
             self._preset_hlx_off(appid)
-            safe(f"FSR 4 {g.get('name') or appid}", lambda a=appid: H.remove(a, log) and None)
-        # твіки Unreal (UE5 + «чиста картинка») — блоки з Engine.ini, «лише читання» знято
+            if g.get("files"):
+                safe(f"FSR 4 прибрано: {g.get('name') or nm(appid)}", lambda a=appid: H.remove(a, log) and None)
+            else:
+                H.remove(appid, log)              # не встановлено, але ввімкнено — не ставити при запуску
+
+        # 2. графіка ігор — оригінал одразу (незапущені ігри); «лише читання» знято
+        dev = dict(getattr(self, "device", None) or {}) or None
+        with _tune_lock():
+            snap = {k: json.loads(json.dumps(e)) for k, e in _load_json(TUNE_FILE, {}).items() if isinstance(e, dict)}
+        updated = {}
+        for k, e in snap.items():
+            appid = k.split(":")[0]
+            ch = False
+            if e.get("locked"):
+                C.unlock_files(e.pop("locked"))
+                e.pop("rule_lock", None)
+                done.append(f"запис дозволено: {nm(appid)}")
+                ch = True
+            if e.get("applied_values"):
+                ch = True
+                if appid == running:
+                    e["restore_pending"] = True
+                    e["note"] = "Оригінал буде повернуто при наступному запуску"
+                    pending.append(f"графіка: {nm(appid)} — гра запущена")
+                else:
+                    try:
+                        ok, why = AT.restore_now(appid, e, dev, log)
+                    except Exception as ex:  # noqa: BLE001
+                        ok, why = False, str(ex)
+                        decky.logger.warning(f"повернути графіку {appid}: {ex!r}")
+                    if ok:
+                        done.append(f"графіка повернута: {nm(appid)}")
+                    else:
+                        e["restore_pending"] = True
+                        e["note"] = "Оригінал буде повернуто при наступному запуску"
+                        bak = str(e.get("config") or "") + AT.BAK
+                        tail = f" (копія оригіналу: {bak})" if full and os.path.isfile(bak) else ""
+                        (left if full else pending).append(f"графіка {nm(appid)}: {why}{tail}")
+            # блок примусової графіки в Engine.ini (force_ini) — і коли файл графіки не знайшовся
+            cfg = str(e.get("config") or "")
+            if appid != running and cfg.lower().endswith(".ini") and "/Saved/" in cfg:
+                eng = os.path.join(os.path.dirname(cfg), "Engine.ini")
+                if os.path.isfile(eng):
+                    try:
+                        if UE.remove_from(eng, AT.UnrealAdapter.FORCE_BEGIN, AT.UnrealAdapter.FORCE_END):
+                            done.append(f"примусову графіку прибрано: {nm(appid)}")
+                    except Exception as ex:  # noqa: BLE001
+                        left.append(f"Engine.ini {nm(appid)}: {ex}")
+            if ch:
+                updated[k] = e
+        if updated:
+            with _tune_lock():
+                tune = _load_json(TUNE_FILE, {})
+                tune.update(updated)
+                _save_json(TUNE_FILE, tune)
+
+        # 3. твіки Unreal (UE5 + «чиста картинка») — блоки з Engine.ini, «лише читання» знято
         st = _load_json(UE.STATE_FILE, {})
         for appid, e in st.items():
-            path = (e or {}).get("path") if isinstance(e, dict) else None
+            if not isinstance(e, dict) or appid.startswith("_"):
+                continue
+            path = e.get("path")
             if path and os.path.isfile(path):
+                if appid == running:
+                    pending.append(f"твік Unreal: {nm(appid)} — гра запущена")
+                    continue
+
                 def ue(p=path):
                     a = UE.remove_from(p)
                     b = UE.remove_from(p, UE.CLEAN_BEGIN, UE.CLEAN_END)
+                    was = UE._locked(p)
                     C.unlock_files([p])
-                    return None if (a or b) else False
-                safe(f"UE5 твік {appid}", ue)
-            if isinstance(e, dict):
-                e.update(applied=False, locked=False, restore_pending=True)
+                    return None if (a or b or was) else False
+                safe(f"твік Unreal прибрано: {nm(appid)}", ue)
+            e.update(applied=False, locked=False, restore_pending=True)
         if st:
             _save_json(UE.STATE_FILE, st)
-        # твік Unity (boot.config)
+
+        # 4. твік Unity (boot.config): значення назад і без «лише читання» (до 1.0 файл лишався 0444)
         ust = _load_json(UE.UNITY_STATE, {})
         for appid, e in ust.items():
-            for path, saved in ((e or {}).get("files") or {}).items():
-                safe(f"Unity {appid}", lambda p=path, sv=saved: None if UE.unity_restore(p, sv) else False)
-            if isinstance(e, dict):
-                e.update(files={}, applied=False, restore_pending=True)
+            if not isinstance(e, dict):
+                continue
+            if appid == running:
+                pending.append(f"твік Unity: {nm(appid)} — гра запущена")
+                continue
+            for path, saved in (e.get("files") or {}).items():
+                safe(f"твік Unity прибрано: {nm(appid)}", lambda p=path, sv=saved: None if UE.unity_restore(p, sv)
+                     else False)
+            inst = e.get("install") or ""
+            for path in (UE.unity_boot_configs(inst) if inst and os.path.isdir(inst) else []):
+                if UE._locked(path):
+                    C.unlock_files([path])
+                    done.append(f"запис дозволено: boot.config {nm(appid)}")
+            e.update(files={}, applied=False, restore_pending=True)
         if ust:
             _save_json(UE.UNITY_STATE, ust)
-        # пропуск заставок
+
+        # 5. пропуск заставок — файли відео / рядки ini назад
         for appid in list(_load_json(IN.STATE_FILE, {})):
             if appid == running:
-                skipped.append(f"заставки {appid} (гра запущена)")
+                pending.append(f"заставки: {nm(appid)} — гра запущена")
                 continue
-            safe(f"заставки {appid}", lambda a=appid: IN.remove(a, log))
-        # «лише читання» на файлах налаштувань + графіка гри — оригінал з наступного запуску
-        with _tune_lock():
-            tune = _load_json(TUNE_FILE, {})
-            for k, e in tune.items():
-                if not isinstance(e, dict):
-                    continue
-                if e.get("locked"):
-                    C.unlock_files(e.pop("locked"))
-                    done.append(f"запис дозволено {k.split(':')[0]}")
-                if e.get("applied_values") and not e.get("disabled"):
-                    e["restore_pending"] = True
-                    e["note"] = "Оригінал буде повернуто при наступному запуску"
-            _save_json(TUNE_FILE, tune)
-        # тихий режим: 1440×900 вимогливих ігор — у налаштуваннях самої гри назад на рідну (поки games.json ще
-        # має quiet_res), потім прибрати quiet_res; «Роздільність гри» Steam поверне інтерфейс (подія)
+            safe(f"заставки повернуто: {nm(appid)}", lambda a=appid: IN.remove(a, log))
+
+        # 6. тихий режим: 1440×900 у налаштуваннях самої гри — назад на рідну (поки games.json ще має quiet_res);
+        #    «Роздільність гри» Steam поверне інтерфейс (подія / res_appids)
         import res_fix as RFX
         games = _load_json(GAMES_FILE, {})
         quiet_apps = [a for a, g in games.items() if isinstance(g, dict) and g.get("quiet_res")]
-        for a in quiet_apps:
+        marks = [a for a in (_load_json(RFX.QUIET_MARK, {}) or {}) if a not in quiet_apps]
+        for a in quiet_apps + marks:
             if a == running:
-                skipped.append(f"1440×900 {a} (гра запущена — повернеться після неї)")
+                pending.append(f"1440×900: {nm(a)} — гра запущена, повернеться після неї")
             else:
-                safe(f"1440×900 {a}", lambda a=a: None if RFX.run(a, [], log=log, restore=True, final=True)
-                     else False)
+                safe(f"1440×900 у грі повернуто: {nm(a)}",
+                     lambda a=a: None if RFX.run(a, [], log=log, restore=True, final=True) else False)
         if quiet_apps:
             for a in quiet_apps:
                 games[a].pop("quiet_res", None)
@@ -6851,14 +6924,62 @@ class Plugin:
             self._on_loop(drop)
             self._emit("autofps_quiet_res")
             done.append(f"тихий режим: 1440×900 прибрано ({len(quiet_apps)})")
+
+        # 7. звук: підсилення динаміків і «динаміки не засинають» (файли PipeWire / WirePlumber поза нашою текою)
+        try:
+            import audio as AU
+            d, lf = AU.revert_all()
+            done += d
+            left += lf
+        except Exception as e:  # noqa: BLE001
+            left.append(f"звук: {e}")
+
+        # 8. резервні копії *.autofps.bak — ігор, графіку яких повернуто (решта лишаються як запасний оригінал)
+        try:
+            n = self._drop_backups()
+            if n:
+                done.append(f"резервні копії прибрано ({n})")
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"резервні копії: {e!r}")
+        return {"done": done, "left": left, "pending": pending}
+
+    def _drop_backups(self):
+        """*.autofps.bak поруч із файлами ігор, графіка яких уже не наша (немає applied_values)."""
+        import autotune as AT
+        tune = _load_json(TUNE_FILE, {})
+        live = [e for e in tune.values() if isinstance(e, dict) and e.get("applied_values")]
+        ours = {str(e.get("config")) for e in live}
+        busy_dirs = {os.path.dirname(str(p)) for e in live
+                     for p in [e.get("config")] + list(e.get("overlay_original") or {})}
+        cands = set()
+        for e in tune.values():
+            if not isinstance(e, dict) or e.get("applied_values") or not e.get("config"):
+                continue
+            for p in [e["config"]] + list(e.get("overlay_original") or {}):
+                d = os.path.dirname(str(p))
+                if d and d not in busy_dirs:
+                    cands.update(glob.glob(os.path.join(glob.escape(d), "*" + AT.BAK)))
+        for b in _load_json(AT.backups_file(), []) or []:
+            if isinstance(b, str) and b.endswith(AT.BAK) and b[:-len(AT.BAK)] not in ours \
+                    and os.path.dirname(b) not in busy_dirs:
+                cands.add(b)
+        return AT.drop_backups(sorted(cands))
+
+    def _revert_all_sync(self):
+        """«Повернути всі ігри як було»: прибрати з ігор усе, що AutoFPS у них поклав (FSR 4 Lite, твіки Engine.ini /
+        boot.config, пропуск заставок, «лише читання», підсилення динаміків), а графіку незапущених ігор повернути
+        ОДРАЗУ (запущеної — після неї). ~/.config/autofps не видаляємо."""
+        running = str(self.appid or (self._detect_game() or {}).get("appid") or "")
+        r = self._revert_core(running)
+        done, errors, skipped = r["done"], r["left"], r["pending"]
         if os.path.isfile(MAKO_CAP_FILE):
             if running:
-                skipped.append("ліміт MAKO (гра запущена — повернеться після неї)")
+                skipped.append("ліміт MAKO — гра запущена, повернеться після неї")
             else:
                 self._emit("autofps_mako_cap_restore", _load_json(MAKO_CAP_FILE, None))
                 done.append("ліміт MAKO повернуто")
         decky.logger.info(f"повернути все: {len(done)} змін, пропущено {skipped}, помилки {errors}")
-        return {"ok": not errors, "done": len(done), "skipped": skipped, "errors": errors[:5]}
+        return {"ok": not errors, "done": len(done), "done_list": done, "skipped": skipped, "errors": errors[:5]}
 
     async def revert_all(self):
         try:
@@ -6866,6 +6987,166 @@ class Plugin:
         except Exception as e:  # noqa: BLE001
             decky.logger.exception("повернути все")
             return {"ok": False, "done": 0, "skipped": [], "errors": [str(e)]}
+
+    # ---------------- підготовка до видалення (1.0)
+
+    DATA_DIR = os.path.join(HOME, ".local", "share", "autofps")
+
+    def _launch_appids(self):
+        """Ігри, у параметрах запуску яких може бути autofps-launch / mako-run від AutoFPS: усі ігри з наших
+        записів + ярлики й ігри Steam, де в параметрах запуску справді є autofps (localconfig.vdf / shortcuts.vdf).
+        Самі параметри читає й прибирає інтерфейс через SteamClient."""
+        import intro as IN
+        import ue_tweaks as UE
+        ids = set()
+        for k in _load_json(TUNE_FILE, {}) or {}:
+            ids.add(str(k).split(":")[0])
+        for k in _load_json(GAMES_FILE, {}) or {}:
+            ids.add(str(k).split("@")[0])
+        for fn in glob.glob(os.path.join(os.path.dirname(H.game_file("0")), "*.json")):
+            ids.add(os.path.splitext(os.path.basename(fn))[0])
+        for path in (IN.STATE_FILE, UE.STATE_FILE, UE.UNITY_STATE, os.path.join(CFG_DIR, "game_settings.json")):
+            ids.update(str(k) for k in (_load_json(path, {}) or {}))
+        try:
+            for a, s in SC.shortcuts().items():
+                if re.search(r"autofps|mako-run", s.get("opts", ""), re.I):
+                    ids.add(str(a))
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"ярлики: {e!r}")
+        try:
+            import cleanup as CL
+            for p in glob.glob(os.path.join(HOME, ".local", "share", "Steam", "userdata", "*", "config",
+                                            "localconfig.vdf")):
+                d = CL.parse_text_vdf(_read(p))
+                st = (((d.get("UserLocalConfigStore") or {}).get("Software") or {}).get("Valve") or {}).get("Steam") \
+                    or (((d.get("UserLocalConfigStore") or {}).get("Software") or {}).get("valve") or {}).get("steam") \
+                    or {}
+                apps = st.get("apps") or st.get("Apps") or {}
+                for a, v in (apps.items() if isinstance(apps, dict) else []):
+                    if isinstance(v, dict) and re.search(r"autofps", str(v.get("LaunchOptions", "")), re.I):
+                        ids.add(str(a))
+        except Exception as e:  # noqa: BLE001
+            decky.logger.warning(f"параметри запуску Steam: {e!r}")
+        return sorted((a for a in ids if a.isdigit() and a != "0"), key=int)
+
+    def _res_appids(self):
+        """(res_appids, res_user): ігри, де «Роздільність гри» Steam поставив AutoFPS (тихий режим 1440×900 /
+        телевізор) — інтерфейс поверне «Default»; res_user — {appid: роздільність}, яку гравець сам вибрав у меню
+        AutoFPS (на ТВ ми її підміняли — повернути саме її, а не «Default»)."""
+        quiet = {str(a) for a in (_load_json(C.QUIET_STEAM_FILE, []) or [])}
+        touched = {str(a) for a in (_load_json(os.path.join(CFG_DIR, "dock_touched.json"), []) or [])}
+        res = _load_json(os.path.join(CFG_DIR, "resolution.json"), {}) or {}
+        user = {a: res[a] for a in touched if a in res}
+        ids = (quiet | touched) - set(user)
+        return sorted((a for a in ids if a.isdigit()), key=int), user
+
+    def _data_mb(self):
+        import cleanup as CL
+        try:
+            return round(CL.du(self.DATA_DIR, time.monotonic() + 10)[0] / 2 ** 20, 1)
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _mako_cap_back(self, done, left):
+        """Ліміт MAKO base_fps_cap у профілях, де його ставили ми: через інтерфейс (API плагіна MAKO), а якщо
+        плагіна MAKO вже немає — напряму в conf.toml. Повертає записи для інтерфейсу або None."""
+        data = _load_json(MAKO_CAP_FILE, None)
+        recs = (data or {}).get("recs") or {}
+        if not recs:
+            return None
+        if M.plugin_version():
+            self._emit("autofps_mako_cap_restore", data)   # інтерфейс поверне через MAKO і викличе mako_cap_cleared
+            done.append("ліміт MAKO: повернення надіслано в MAKO")
+            return data
+        try:
+            back, skip = M.restore_caps(recs)
+            if back:
+                done.append(f"ліміт MAKO повернуто в conf.toml: {', '.join(back)}")
+            if skip:
+                done.append(f"ліміт MAKO вже змінено вручну — не чіпаю: {', '.join(skip)}")
+            os.remove(MAKO_CAP_FILE)
+        except Exception as e:  # noqa: BLE001
+            left.append(f"ліміт MAKO: {e}")
+        return None
+
+    def _prepare_uninstall_sync(self):
+        running = str(self.appid or (self._detect_game() or {}).get("appid") or "")
+        if running:
+            return {"ok": False, "done": [], "left": ["Зараз запущена гра — закрий її й натисни ще раз: "
+                                                      "файли запущеної гри змінювати не можна"],
+                    "launch_appids": [], "res_appids": [], "res_user": {}, "data_mb": self._data_mb(),
+                    "running": True}
+        r = self._revert_core("", full=True)
+        done, left = r["done"], r["left"] + r["pending"]
+        mako = self._mako_cap_back(done, left)
+        try:   # живлення / частота GPU / турбо CPU, які лишились після обриву (restore_on_start.json)
+            d = _load_json(self.RESTORE_FILE, {})
+            if any(d.get(k) for k in ("power", "gpu", "boost", "sched")):
+                self._restore_after_restart()
+                done.append("живлення й частоту GPU повернуто")
+        except Exception as e:  # noqa: BLE001
+            left.append(f"живлення: {e}")
+        launch = self._launch_appids()
+        res, user = self._res_appids()
+        out = {"ok": not left, "done": done, "left": left, "launch_appids": launch, "res_appids": res,
+               "res_user": user, "data_mb": self._data_mb(), "mako_cap": mako,
+               "mako_run": M.mako_run_present()}
+        decky.logger.info(f"підготовка до видалення: {len(done)} повернуто, не вдалося {left}, "
+                          f"параметри запуску {len(launch)}, роздільність {len(res)}")
+        return out
+
+    async def prepare_uninstall(self):
+        """«Підготувати до видалення» (1.0). Повертає {"ok", "done": [..], "left": [..], "launch_appids": [..],
+        "res_appids": [..], "res_user": {appid: res}, "data_mb", "mako_cap": записи|None, "mako_run": bool}.
+        Під час гри — {"ok": False, "running": True, "left": [пояснення]}."""
+        for fn in (self._restore_display, self._tdp_restore, self._gpu_restore):   # цикл подій: свої знімки
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001
+                decky.logger.warning(f"підготовка до видалення: {e!r}")
+        try:
+            return await self._blocking(self._prepare_uninstall_sync)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.exception("підготовка до видалення")
+            return {"ok": False, "done": [], "left": [str(e)], "launch_appids": [], "res_appids": [],
+                    "res_user": {}, "data_mb": 0.0}
+
+    def _delete_plugin_data_sync(self):
+        if str(self.appid or (self._detect_game() or {}).get("appid") or ""):
+            return {"ok": False, "freed_mb": 0.0, "error": "Зараз запущена гра — закрий її й натисни ще раз"}
+        # оригінали файлів ігор, замінених FSR 4 Lite, лежать у цій теці (hlx/backup) — спершу повернути їх
+        busy = []
+        for fn in glob.glob(os.path.join(os.path.dirname(H.game_file("0")), "*.json")):
+            g = _load_json(fn, {})
+            if g.get("files"):
+                busy.append(g.get("name") or os.path.splitext(os.path.basename(fn))[0])
+        if busy:
+            return {"ok": False, "freed_mb": 0.0,
+                    "error": "Спершу «Підготувати до видалення»: FSR 4 Lite ще стоїть у " + ", ".join(busy[:5])}
+        before = self._data_mb()
+        errs = []
+        if os.path.isdir(self.DATA_DIR):
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(self.DATA_DIR, onexc=lambda fn, p, exc: errs.append(f"{os.path.basename(p)}: {exc}"))
+            else:
+                shutil.rmtree(self.DATA_DIR, onerror=lambda fn, p, exc: errs.append(f"{os.path.basename(p)}: {exc[1]}"))
+        left = self._data_mb() if os.path.isdir(self.DATA_DIR) else 0.0
+        decky.logger.info(f"кеш AutoFPS видалено: {before - left:.1f} МБ" + (f", помилки {errs[:3]}" if errs else ""))
+        return {"ok": not errs, "freed_mb": round(max(0.0, before - left), 1), "error": errs[0] if errs else ""}
+
+    async def delete_plugin_data(self):
+        """Видалити ~/.local/share/autofps (кеш HLX тощо) — після підтвердження в інтерфейсі.
+        Повертає {"ok", "freed_mb", "error"}."""
+        try:
+            return await self._blocking(self._delete_plugin_data_sync)
+        except Exception as e:  # noqa: BLE001
+            decky.logger.exception("видалення кешу")
+            return {"ok": False, "freed_mb": 0.0, "error": str(e)}
+
+    async def mako_run_present(self):
+        """Чи є ~/.local/bin/mako-run (1.0). Немає (MAKO видалено), а в параметрах запуску гри «mako-run …» від
+        AutoFPS — гра не запуститься: інтерфейс прибирає mako-run з параметрів таких ігор."""
+        return M.mako_run_present()
 
     async def qam_seen(self, key=None):
         """Фронтенд: гравець натиснув кнопку Steam / «…» (меню Steam) — наступна зміна ліміту FPS

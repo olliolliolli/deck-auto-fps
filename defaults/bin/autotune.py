@@ -23,6 +23,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autofps_common as C  # noqa: E402
+import safe_io as S  # noqa: E402
 
 # ------------------------------------------------------------------ ladders
 
@@ -349,10 +350,10 @@ def read_ini_section(path, section):
 
 
 def _drop_lines(path, pred):
-    with open(path, encoding="utf-8", errors="ignore") as f:
-        lines = f.readlines()
-    with open(path, "w", encoding="utf-8") as f:
-        f.writelines(line for line in lines if not pred(line.strip()))
+    lines, fmt = S.read_lines(path)
+    keep = [line for line in lines if not pred(line.strip())]
+    if keep != lines:
+        S.write_lines(path, keep, fmt)
 
 
 _LMH = {"OFF": -1, "LOW": 0, "MEDIUM": 1, "HIGH": 2, "ULTRA": 3}
@@ -389,11 +390,50 @@ def changed_by_user(applied, current):
     return False
 
 
+BAK = ".autofps.bak"
+
+
+def backups_file():
+    """Список наших резервних копій (*.autofps.bak) — щоб прибрати їх після повернення оригіналу."""
+    return os.path.join(C.CFG_DIR, "backups.json")
+
+
 def backup_once(path):
-    bak = path + ".autofps.bak"
+    """Копія файлу гри до першого нашого запису (резерв, якщо повернути значення не вдасться)."""
+    bak = path + BAK
     if os.path.isfile(path) and not os.path.exists(bak):
-        with open(path, "rb") as src, open(bak, "wb") as dst:
-            dst.write(src.read())
+        with open(path, "rb") as src:
+            S.atomic_write(bak, src.read(), respect_ro=False)
+        try:
+            known = C.load_json(backups_file(), [])
+            known = known if isinstance(known, list) else []
+            if bak not in known:
+                C.save_json(backups_file(), known + [bak])
+        except Exception:  # noqa: BLE001 — список лише для прибирання
+            pass
+
+
+def drop_backups(paths):
+    """Прибрати наші резервні копії файлів paths (оригінал уже повернуто). Повертає кількість."""
+    n, gone = 0, set()
+    for p in paths or []:
+        bak = p if p.endswith(BAK) else p + BAK
+        try:
+            os.remove(bak)
+            n += 1
+            gone.add(bak)
+        except FileNotFoundError:
+            gone.add(bak)
+        except OSError:
+            pass
+    if gone:
+        try:
+            known = C.load_json(backups_file(), [])
+            if isinstance(known, list) and any(b in gone for b in known):
+                C.save_json(backups_file(), [b for b in known if b not in gone])
+        except Exception:  # noqa: BLE001
+            pass
+    return n
 
 
 # ------------------------------------------------------------------ adapters
@@ -545,10 +585,9 @@ class UnrealAdapter:
         # роздільністю тут керують гра й апскейлер (у Ninja Gaiden 2 Black sg.ResolutionQuality=0 —
         # DLSS/FSR) — примусово задаємо лише групи якості
         sg.pop("sg.ResolutionQuality", None)
-        lines = []
+        lines, fmt = [], None
         if os.path.isfile(path):
-            with open(path, encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()
+            lines, fmt = S.read_lines(path)
         out, skip = [], False
         for ln in lines:
             st = ln.strip()
@@ -562,7 +601,8 @@ class UnrealAdapter:
                 out.append(ln)
         restoring = values == entry.get("original")
         rules = getattr(self, "rules", None)
-        if entry.get("force_ini") and sg and not restoring and getattr(self, "force_ok", True):
+        block_on = bool(entry.get("force_ini") and sg and not restoring and getattr(self, "force_ok", True))
+        if block_on:
             # і групи sg.*, і їхні конкретні команди r.* (гра може перекрити sg.* своїм сейвом)
             cv = ue_cvars(sg)
             if rules is not None:
@@ -583,14 +623,13 @@ class UnrealAdapter:
             if os.path.isfile(path):
                 C.unlock_files([path])            # Engine.ini тримаємо «лише для читання»
                 backup_once(path)
-            with open(path, "w", encoding="utf-8") as f:
-                f.writelines(out)
-            C.lock_files([path])
+            S.write_lines(path, out, fmt)
+            if block_on:
+                C.lock_files([path])              # блок прибрано (повернення) — файл знову з правом запису
 
     def write(self, cfg, values):
         backup_once(cfg)
-        with open(cfg, encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
+        lines, fmt = S.read_lines(cfg)
         changes = {self.SECTION: {k: v for k, v in values.items() if not k.startswith("x.")}}
         where = self._extra_where(cfg)
         if not getattr(self, "enum_words", None):
@@ -599,8 +638,7 @@ class UnrealAdapter:
             if k.startswith("x.") and k[2:] in where:
                 changes.setdefault(where[k[2:]], {})[k[2:]] = self._enum_text(k[2:], v)
         new = patch_ini(lines, changes)
-        with open(cfg, "w", encoding="utf-8") as f:
-            f.writelines(new)
+        S.write_lines(cfg, new, fmt)
         try:
             self._force_engine_ini(cfg, values)
         except Exception as e:  # noqa: BLE001
@@ -672,10 +710,8 @@ class UnrealAdapter:
             if not changed:
                 continue
             backup_once(p)
-            with open(p, encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()
-            with open(p, "w", encoding="utf-8") as f:
-                f.writelines(patch_ini(lines, {sec: changed}))
+            lines, fmt = S.read_lines(p)
+            S.write_lines(p, patch_ini(lines, {sec: changed}), fmt)
             print(f"накладка {os.path.basename(p)}: {len(changed)} значень")
 
     # --- графіка в сейві (Saved/SaveGames/*.sav, GVAS): Oblivion Remastered та інші
@@ -692,6 +728,8 @@ class UnrealAdapter:
             fn = os.path.basename(p)
             if p not in extra and (not G.NAME_HINT.search(fn) or os.path.getsize(p) > G.SAV_MAX):
                 continue
+            if not G.sav_allowed(p, getattr(self, "appid", None)):
+                continue                     # «user / profile / save» — можливий сейв з прогресом (1.0)
             try:
                 fmt = G.GvasFmt(p)
                 st = G.GenericAdapter._settings_of(fmt)
@@ -820,8 +858,7 @@ class UnityAdapter:
 
     def _section(self, reg):
         # читаємо без strip(): індекси рядків мають збігатися з write()
-        with open(reg, encoding="utf-8", errors="ignore") as f:
-            lines = f.read().split("\n")
+        lines = S.read_text(reg)[0].split("\n")
         hdr = self._header()
         for i, line in enumerate(lines):
             if line.lower().startswith(hdr):
@@ -837,8 +874,7 @@ class UnityAdapter:
             span = self._section(cfg)
             if not span:
                 return out
-            with open(cfg, encoding="utf-8", errors="ignore") as f:
-                lines = f.read().split("\n")
+            lines = S.read_text(cfg)[0].split("\n")
             for name, key in UNITY_KEYS.items():
                 pref = f'"{unity_hash(key)}"=dword:'
                 for line in lines[span[0]:span[1]]:
@@ -882,8 +918,8 @@ class UnityAdapter:
             span = self._section(cfg)
             if not span:
                 return
-            with open(cfg, encoding="utf-8", errors="ignore") as f:
-                lines = f.read().split("\n")
+            text, fmt = S.read_text(cfg)
+            lines = text.split("\n")
             body = lines[span[0] + 1:span[1]]
             for name, v in vals.items():
                 pref = f'"{unity_hash(UNITY_KEYS[name])}"=dword:'
@@ -898,10 +934,10 @@ class UnityAdapter:
                         pos -= 1
                     body.insert(pos, new)
             lines[span[0] + 1:span[1]] = body
-            with open(cfg, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines))
+            S.write_text(cfg, "\n".join(lines), fmt)
         else:
-            text = C.read_text(cfg)
+            text, fmt = S.read_text(cfg)
+            text = text.strip()
             for name, v in vals.items():
                 key = UNITY_KEYS[name]
                 tag = f'<pref name="{key}" type="int">{v}</pref>'
@@ -910,8 +946,7 @@ class UnityAdapter:
                     text = re.sub(pat, tag, text)
                 else:
                     text = text.replace("</unity_prefs>", f"\t{tag}\n</unity_prefs>")
-            with open(cfg, "w", encoding="utf-8") as f:
-                f.write(text + "\n")
+            S.write_text(cfg, text + "\n", fmt)
 
     def restore(self, cfg, original):
         self.write(cfg, original)
@@ -1082,12 +1117,10 @@ class REEngineAdapter:
 
     def write(self, cfg, values):
         backup_once(cfg)
-        with open(cfg, encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
+        lines, fmt = S.read_lines(cfg)
         new = patch_ini(lines, {self.SECTION: {k: v for k, v in values.items()
                                                if k in RE_KEYS or k in (RE_FSR2_KEY, RE_TEXTURE_KEY)}})
-        with open(cfg, "w", encoding="utf-8") as f:
-            f.writelines(new)
+        S.write_lines(cfg, new, fmt)
 
     def restore(self, cfg, original):
         self.write(cfg, original)
@@ -1344,10 +1377,7 @@ class SwarmAdapter:
                 video[ref] = None                       # відкат до «за замовчуванням гри»
             else:
                 video[ref] = {"json_version": 1, "uid": str(v) if k.startswith("cpu.") else self._uid(k, v)}
-        tmp = cfg + ".autofps.tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(data, indent=3, ensure_ascii=False))
-        os.replace(tmp, cfg)
+        S.write_text(cfg, json.dumps(data, indent=3, ensure_ascii=False), S.file_format(cfg))
         # video_quality.cfg (SSF1) не пишемо: гра на старті сама перебудовує його з меню повністю
         # (разом із залежними ShadowMapResolution, TexturesResolution…); лише читаємо для null
 
@@ -2174,40 +2204,8 @@ def _why_not_found(appid, compat, install=None, args=()):
             "налаштування). Перевіряю знову при кожному запуску; поки працює лише підбір FPS")
 
 
-def run(appid, args, device=None, log=print):
-    settings = C.settings_for(appid)          # загальні + окремі налаштування цієї гри
-    if not settings.get("autotune", True) or appid in ("", "0"):
-        return
-    if os.path.isfile(os.path.join(C.PROFILES_DIR, f"{appid}.json")):
-        import apply_profile  # ручний профіль має пріоритет
-        apply_profile.main_for(appid)
-        return
-
-    device = device or C.detect_device()
-    # роздільність гри, вибрана в AutoFPS (Steam «Game resolution»): графіка підбирається під неї
-    res = C.load_json(os.path.join(C.CFG_DIR, "resolution.json"), {}).get(str(appid))
-    if res and re.match(r"^\d+x\d+$", res):
-        w, h = (int(x) for x in res.split("x"))
-        device = dict(device, res=[w, h], res_override=True)
-    else:
-        qr = C.quiet_res_for(appid, settings)           # тихий режим: вимоглива гра — 1440×900
-        if qr:
-            w, h = (int(x) for x in qr.split("x"))
-            device = dict(device, res=[w, h], res_override=True, quiet_res=True)
-            log(f"тихий режим: вимоглива гра — вихід {w}×{h}, рендер не нижче {C.QUIET_MIN_RENDER_H}p")
-    tune = C.load_json(C.TUNE_FILE, {})
-    key = f"{appid}:{device['id']}"
-    entry = tune.setdefault(key, {"level": device["start_level"]})
-
-    install = find_install(args) or entry.get("install")
-    if not install:
-        entry["note"] = "Не знайшов теку гри — перевір, що гра запускається через Steam з параметром AutoFPS"
-        entry["reason"] = "no_install"
-        C.save_json(C.TUNE_FILE, tune)
-        return
-    entry["install"] = install
-    compat = find_compat(appid)
-
+def pick_adapter(appid, entry, install, compat, device, log=print):
+    """Адаптер файлу графіки гри (той самий вибір і при запуску, і при негайному поверненні) або None."""
     adapter = None
     for A in ADAPTERS:
         if entry.get("engine") in (None, "unknown", "opti_ratio", A.engine) and A.detect(install):
@@ -2248,6 +2246,129 @@ def run(appid, args, device=None, log=print):
                 log(f"графіка: {appid} — файл гри недоступний, підбираю роздільність рендеру FSR 4")
         except Exception as e:  # noqa: BLE001
             log(f"opti ratio: {e!r}")
+    return adapter
+
+
+def _game_files(adapter, cfg, entry):
+    """Файли гри, які ми могли змінити: файл графіки, накладки, Engine.ini поруч, сейв налаштувань."""
+    out = [cfg]
+    try:
+        if hasattr(adapter, "overlays"):
+            out += adapter.overlays(cfg)
+    except Exception:  # noqa: BLE001
+        pass
+    out += [p for p in (entry.get("overlay_original") or {}) if p not in out]
+    if getattr(adapter, "engine", "") == "unreal":
+        out.append(os.path.join(os.path.dirname(cfg), "Engine.ini"))
+        try:
+            sav = adapter.settings_sav(cfg)
+            if sav:
+                out.append(sav)
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def _compat_of(appid, entry):
+    """Префікс гри без оточення обгортки: з шляху файлу графіки (ігри Nexus мають свій), інакше compatdata."""
+    cfg = str(entry.get("config") or "")
+    if "/pfx/" in cfg:
+        return cfg.split("/pfx/")[0]
+    return os.path.join(C.HOME, ".local/share/Steam/steamapps/compatdata", str(appid))
+
+
+def restore_now(appid, entry, device=None, log=print):
+    """Оригінальна графіка гри ОДРАЗУ (1.0: «Повернути все» і «Підготувати до видалення»), а не з наступного
+    запуску. Гра має бути не запущена. entry (запис tune.json) оновлюється на місці.
+    Повертає (True, "") або (False, причина українською) — тоді лишається restore_pending (з наступного запуску)."""
+    appid = str(appid)
+    if not entry.get("applied_values"):
+        return True, ""
+    if entry.get("engine") == "opti_ratio":
+        # лише роздільність рендеру OptiScaler (файли гри не чіпали): override прибрати, якщо FSR 4 ще стоїть;
+        # прибраний FSR 4 забрав OptiScaler.ini разом з ним
+        try:
+            import hlx as H
+            g = H.load_game(appid)
+            if g.get("files") and g.get("enabled") and g.get("route") == "scaler":
+                H.set_ratio(appid, 0)
+        except Exception as e:  # noqa: BLE001
+            return False, f"не вдалося прибрати роздільність рендеру FSR 4 ({e})"
+        _mark_restored(entry)
+        return True, ""
+    install = entry.get("install") or ""
+    if not install or not os.path.isdir(install):
+        return False, "теки гри немає (гру видалено або карта пам'яті вийнята)"
+    compat = _compat_of(appid, entry)
+    device = device or C.detect_device()
+    adapter = pick_adapter(appid, entry, install, compat, device, log)
+    if adapter is None:
+        return False, "не знайшов файл налаштувань гри"
+    adapter.entry = entry
+    adapter.force_ok = False                 # блок примусової графіки в Engine.ini — геть
+    cfg = adapter.locate() or entry.get("config")
+    if not cfg or (adapter.engine != "opti_ratio" and not os.path.isfile(cfg)):
+        return False, "файлу налаштувань гри немає"
+    if os.path.basename(cfg).lower() == "user.reg" and S.prefix_busy(compat):
+        # Wine тримає реєстр у пам'яті й перезапише user.reg при виході — повернемо з наступного запуску
+        return False, "Proton цієї гри ще працює (реєстр зайнятий)"
+    C.unlock_files(entry.pop("locked", []))
+    files = _game_files(adapter, cfg, entry)
+    C.unlock_files([p for p in files if os.path.isfile(p)])
+    original = entry.get("pre_preset") or entry.get("original") or {}
+    try:
+        adapter.restore(cfg, original)
+    except Exception as e:  # noqa: BLE001
+        bak = cfg + BAK
+        if os.path.basename(cfg).lower() != "user.reg" and os.path.isfile(bak):
+            # повернути значення не вдалося — копія файлу до першого запису AutoFPS
+            S.copy_atomic(bak, cfg)
+            log(f"{appid}: оригінал повернуто з резервної копії ({e!r})")
+        else:
+            return False, f"не вдалося записати файл налаштувань ({e})"
+    C.unlock_files([p for p in files if os.path.isfile(p)])
+    _mark_restored(entry)
+    drop_backups(files)
+    log(f"{appid}: оригінальні налаштування графіки повернуто одразу")
+    return True, ""
+
+
+def _mark_restored(entry):
+    entry.update(restore_pending=False, disabled=True, note="Повернуто оригінальні налаштування гри")
+    for k in ("applied_values", "applied_level", "rule_lock", "locked"):
+        entry.pop(k, None)
+
+
+def run(appid, args, device=None, log=print):
+    settings = C.settings_for(appid)          # загальні + окремі налаштування цієї гри
+    if not settings.get("autotune", True) or appid in ("", "0"):
+        return
+    device = device or C.detect_device()
+    # роздільність гри, вибрана в AutoFPS (Steam «Game resolution»): графіка підбирається під неї
+    res = C.load_json(os.path.join(C.CFG_DIR, "resolution.json"), {}).get(str(appid))
+    if res and re.match(r"^\d+x\d+$", res):
+        w, h = (int(x) for x in res.split("x"))
+        device = dict(device, res=[w, h], res_override=True)
+    else:
+        qr = C.quiet_res_for(appid, settings)           # тихий режим: вимоглива гра — 1440×900
+        if qr:
+            w, h = (int(x) for x in qr.split("x"))
+            device = dict(device, res=[w, h], res_override=True, quiet_res=True)
+            log(f"тихий режим: вимоглива гра — вихід {w}×{h}, рендер не нижче {C.QUIET_MIN_RENDER_H}p")
+    tune = C.load_json(C.TUNE_FILE, {})
+    key = f"{appid}:{device['id']}"
+    entry = tune.setdefault(key, {"level": device["start_level"]})
+
+    install = find_install(args) or entry.get("install")
+    if not install:
+        entry["note"] = "Не знайшов теку гри — перевір, що гра запускається через Steam з параметром AutoFPS"
+        entry["reason"] = "no_install"
+        C.save_json(C.TUNE_FILE, tune)
+        return
+    entry["install"] = install
+    compat = find_compat(appid)
+
+    adapter = pick_adapter(appid, entry, install, compat, device, log)
     if not adapter:
         # «unknown» не остаточне: на кожному запуску пробуємо знову (файл міг з'явитися)
         if entry.get("engine") == "opti_ratio":
@@ -2370,11 +2491,13 @@ def run(appid, args, device=None, log=print):
         C.save_json(C.TUNE_FILE, tune)
         return
     if entry.get("restore_pending"):
+        adapter.force_ok = False             # повернення: блок примусової графіки в Engine.ini — геть
         adapter.restore(cfg, entry.get("pre_preset") or entry["original"])
         entry.update(restore_pending=False, disabled=True,
                      note="Повернуто оригінальні налаштування гри")
         entry.pop("applied_values", None)
         entry.pop("applied_level", None)
+        drop_backups(_game_files(adapter, cfg, entry))   # оригінал повернуто — резервні копії вже ні до чого
         C.save_json(C.TUNE_FILE, tune)
         return
     if entry.get("disabled"):

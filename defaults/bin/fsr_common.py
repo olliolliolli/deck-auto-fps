@@ -236,7 +236,7 @@ def find_target(appid, install, game_name="", args=None):
 
 def ini_set(path, overrides):
     """Оновлює OptiScaler.ini: {"Секція.Ключ": "значення"} або {"Ключ": …}."""
-    with open(path, encoding="utf-8", errors="replace") as f:
+    with open(path, encoding="utf-8", errors="replace", newline="") as f:   # newline="": CRLF зберігаємо
         content = f.read()
     nl = "\r\n" if "\r\n" in content else "\n"
     lines = content.splitlines()
@@ -262,8 +262,8 @@ def ini_set(path, overrides):
     for k, v in overrides.items():
         section, key = k.split(".", 1) if "." in k else (None, k)
         upsert(section, key, v)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(nl.join(lines) + nl)
+    import safe_io                             # 1.0: атомарно — обрив посеред запису не лишить обрізаний ini
+    safe_io.atomic_write(path, (nl.join(lines) + nl).encode("utf-8"), respect_ro=False)
 
 
 def _release_asset(release, name):
