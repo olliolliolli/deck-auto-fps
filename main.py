@@ -454,6 +454,8 @@ class LogReader:
         self.last_el = None
         self.frozen_s = 0.0   # поточна завмерла ділянка (≥ FREEZE_S), 0 — кадри живі
         self.frozen_max = 0.0
+        self.rows_n = 0           # 0.99.4: рядків журналу MangoHud за сесію і скільки з них — повтор попереднього
+        self.rows_same = 0
         self.frozen_total = 0.0
 
     def reset(self):
@@ -512,7 +514,9 @@ class LogReader:
                 el = float(parts[self.cols["elapsed"]]) / 1e9
             except (ValueError, IndexError):
                 el = None
+        self.rows_n += 1
         if sig and sig == self.same_sig:
+            self.rows_same += 1
             dt = el - self.last_el if el is not None and self.last_el is not None else self.ROW_S
             if not 0 <= dt <= 5:
                 dt = self.ROW_S                      # обрізаний / зламаний elapsed
@@ -869,6 +873,7 @@ class Plugin:
     # ---------------- state
 
     def _reset_game_state(self):
+        self.mango_choke_done = False   # 0.99.4: рішення «без MangoHud» — раз за сесію
         self.gtt_peak = 0.0       # пік заповнення GTT (частка ліміту) за сесію
         self.gtt_hit = False      # цієї сесії вже знизили текстури через GTT
         self.gtt_t = 0.0
@@ -6055,6 +6060,39 @@ class Plugin:
             if dt > self.SLOW_STEP_S:
                 decky.logger.warning(f"повільно: {name} {dt:.2f} с")
 
+    MANGO_CHOKE_ROWS = 480        # 2 хв журналу (по 250 мс)
+    MANGO_CHOKE_SHARE = 0.6       # частка рядків-повторів: жива гра ~5–15 %, War in the North — 87 % (оновлення раз на 2 с)
+
+    @staticmethod
+    def _no_mango_file(appid):
+        return os.path.join(CFG_DIR, f"no_mangohud_{appid}")
+
+    def _mango_choke_tick(self, now):
+        """0.99.4: прихований MangoHud захлинається в грі (журнал оновлюється раз на ~2 с: War in the North, 32-біт
+        DX9→DXVK — з ним гра йде ривками, без AutoFPS рівно) → з наступного запуску гра без MangoHud."""
+        r = getattr(self, "reader", None)
+        a = getattr(self, "appid", None)
+        if not r or not a or getattr(self, "mango_choke_done", False):
+            return
+        n, same = int(getattr(r, "rows_n", 0) or 0), int(getattr(r, "rows_same", 0) or 0)
+        if n < self.MANGO_CHOKE_ROWS or same < n * self.MANGO_CHOKE_SHARE:
+            return
+        self.mango_choke_done = True
+        fn = self._no_mango_file(a)
+        if os.path.exists(fn):
+            return
+        try:
+            with open(fn, "w") as f:
+                f.write(f"{int(now)} {same}/{n}" + chr(10))
+        except OSError as e:
+            decky.logger.warning(f"MangoHud: прапорець {e!r}")
+            return
+        decky.logger.info(f"MangoHud гальмує гру {a}: {same} з {n} рядків журналу — повтори (оновлення раз на "
+                          f"~{n and 0.25 * n / max(1, n - same):.1f} с) — з наступного запуску без MangoHud")
+        self._notify("AutoFPS: гра піде без MangoHud",
+                     "Лічильник кадрів MangoHud, яким AutoFPS міряє FPS, гальмує цю гру. З наступного запуску AutoFPS "
+                     "запускатиме її без нього — гра йтиме рівніше, але FPS і графіку для неї AutoFPS не підбиратиме")
+
     def _session_end(self, now, switch=False):
         """1.0: єдиний кінець сесії гри — і після виходу з гри, і коли процес гри змінився (switch).
         Кожен крок окремо: помилка одного не зупиняє решту; стан сесії скидається завжди."""
@@ -6127,6 +6165,7 @@ class Plugin:
             decky.logger.warning(f"gtt: {e!r}")
         try:
             T("зависання", self._hang_tick, now)
+            T("MangoHud", self._mango_choke_tick, now)
             T("пульс сесії", self._heartbeat_tick, now)
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"зависання / пульс: {e!r}")
