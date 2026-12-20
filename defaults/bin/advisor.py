@@ -262,15 +262,26 @@ def advise(rec, ctx):
     share = rec.get("mako_share")
     gl = rec.get("gpu_load_med")
     light = int(mk.get("mult") or 0) >= 2 and gl is not None and gl < FG_LIGHT_GPU and base > 0
-    if light:
+    fga = ctx.get("fg_auto")
+    if light and fga == "off":
+        # 0.99.1: генерацію вже вимкнув AutoFPS (main.py → _fg_auto_decide) — показуємо, що зроблено (тост уже був)
+        out.append(_item(
+            "fg_off_done", "Генерацію кадрів вимкнено",
+            f"Гра і так тягне 60 FPS на низькому живленні (GPU зайнятий лише на ~{gl:.0f} %) — AutoFPS вимкнув "
+            "генерацію кадрів MAKO для неї з наступного запуску: рівніші кадри й менша затримка. "
+            "Повернути — вкладка MAKO",
+            "fg_off_done", toast=False, prio=12))
+    elif light and fga not in ("user", "need"):
         # 1.0: гра дуже легка (War in the North: GPU 1–8 % з MAKO ×2) — генерація тут лише додає затримку й
-        # артефакти. Порада, без автоматичного вимкнення MAKO
+        # артефакти. 0.99.1: автоматичне рішення ще не прийняте (замало чистої гри) — кнопка; гравець сам повернув
+        # генерацію (user) або без неї гра не тримала ціль (need) — не радимо
         out.append(_item(
             "fg_light", "Генерація кадрів тут не потрібна",
             f"У цій грі генерація кадрів не потрібна: гра і так тягне 60–80 FPS на низькому живленні "
-            f"(GPU зайнятий лише на ~{gl:.0f} %). Вимкнути — вкладка MAKO, потім перезапусти гру",
-            f"fg_light:{round(gl / 10)}", prio=12))
-    elif share is not None and share >= 0.15 and not mk.get("perf") and gpu_bound:
+            f"(GPU зайнятий лише на ~{gl:.0f} %). Натисни — AutoFPS вимкне генерацію кадрів MAKO для неї з "
+            "наступного запуску (повернути — вкладка MAKO)",
+            f"fg_light:{round(gl / 10)}", action={"kind": "fg_off", "label": "Вимкнути генерацію зараз"}, prio=12))
+    elif not light and share is not None and share >= 0.15 and not mk.get("perf") and gpu_bound:
         out.append(_item(
             "mako_cost", f"MAKO забирає ≈{share * 100:.0f} % роботи GPU",
             "Вкладка MAKO → «Режим продуктивності»: легша модель генерації, менше навантаження. "

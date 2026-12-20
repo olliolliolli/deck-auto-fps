@@ -1044,6 +1044,14 @@ class Plugin:
         self.stab_top_noted = False
         self.sess_gpu_all = []       # навантаження GPU 10-с вікон чистої гри (і з фіксованим лімітом) — радник
         self.resumed = False          # 1.0: плагін перезапустився посеред гри — сесію підхоплено
+        # 0.99.1: легка гра з MAKO ×2 — генерацію кадрів вимикаємо з наступного запуску (games.json → fg_auto)
+        self.fg_off_sess = False     # цей запуск — без генерації, бо її вимкнув AutoFPS (перевірка: чи тримає 60)
+        self.fg_off_fail = False     # …і без неї гра не тримає ціль — генерацію повернуто, ліміт гравця до кінця гри
+        self.fga_t = 0.0
+        self.fga_done = False        # рішення «вимкнути генерацію» цієї сесії вже прийнято
+        self.fga_unquiet = False     # хибне 1440×900 легкої гри вже знято
+        self.fgo_ok = self.fgo_smooth = self.fgo_bad = 0   # вікна перевірки сесії без генерації
+        self.fg_light_noted = False  # «нерівно з MAKO, але гра легка» — у журнал один раз
 
     def _restore_display(self):
         """Ліміт FPS / VRR — як було до гри, але лише якщо там і досі наше значення (Steam чи
@@ -2038,6 +2046,10 @@ class Plugin:
                 m = pm
         if self.settings.get("stable_mode") and m == "vrr":
             m = "auto"                         # рівний ліміт, який гра тримає, — на ньому й економимо
+        if self._fg_off_now():
+            # 0.99.1: легка гра без генерації кадрів (вимкнув AutoFPS) — 60 справжніх FPS, і в max_quiet теж:
+            # без генерації це найрівніше й не дорожче (не вище частоти екрана; на ТВ — рівний дільник нижче)
+            m = str(min(self.FG_OFF_TARGET, int(self.device.get("max_hz") or 60)))
         if self.device.get("tv"):
             if m == "vrr" and not self.device.get("vrr"):
                 return "auto"                  # без VRR — рівний дільник частоти телевізора
@@ -2457,6 +2469,12 @@ class Plugin:
         if on:
             if g.get("quiet_res") == r:
                 return False
+            if self._game_light(getattr(self, "game_started", 0.0)):
+                # 0.99.1: легка гра (GPU майже вільний) — 1440×900 нічого не дасть; War in the North 20.12:
+                # «легка гра йде ривками» і за хвилину «Гра вимоглива — 1440×900»
+                decky.logger.info(f"тихий режим: {why} — але гра легка (GPU ~{self._light_gpu():.0f} %), "
+                                  "1440×900 не ставлю")
+                return False
             g["quiet_res"] = r
         elif g.pop("quiet_res", None) is None:
             return False
@@ -2465,8 +2483,12 @@ class Plugin:
         decky.logger.info(f"тихий режим: {why} — " + (f"вихід гри {r} з наступного запуску" if on
                                                       else "рідна роздільність з наступного запуску"))
         if on and toast:                         # toast=False — тост у викликача (один, а не два)
+            # 0.99.1: «вимоглива» — лише коли GPU справді в упорі, інакше — що саме бачимо
+            gpu = self._light_gpu()
+            head = (f"Гра вимоглива (GPU ~{gpu:.0f} %)" if gpu is not None and gpu >= self.QUIET_CPU_GPU
+                    else "На тихому живленні гра на межі")
             self._fg_advise("quiet_res", "AutoFPS: тихий режим — 1440×900",
-                            f"Гра вимоглива: з наступного запуску вихід {r.replace('x', '×')} (екран масштабує) — "
+                            f"{head}: з наступного запуску вихід {r.replace('x', '×')} (екран масштабує) — "
                             "тихіше й без «мила». Перезапусти гру")
         return True
 
@@ -4984,14 +5006,18 @@ class Plugin:
         sess = self._sess_n()
         fresh = not isinstance((g.get("marks") or {}).get("stable"), dict)
         m = C.mark_get(g, "stable", sess=sess)
-        if fresh:
+        # 0.99.1: рівень підібрано з генерацією кадрів, а тепер AutoFPS її вимкнув (ривки могли бути від неї) —
+        # перевірка сходинки нижче одразу, не чекаючи терміну позначки
+        nofg_due = bool(getattr(self, "fg_off_sess", False)) and not r.get("nofg")
+        if fresh and not nofg_due:
             _save_json(GAMES_FILE, self.games)
-        elif C.mark_due(m, sess, time.time(), self.STAB_RETEST_SESS, self.STAB_RETEST_DAYS):
+        elif nofg_due or C.mark_due(m, sess, time.time(), self.STAB_RETEST_SESS, self.STAB_RETEST_DAYS):
             lo = self._stab_lower(pw_key, gpu, self.stab_from)
             self.stab_probe = {"pw": pw_key, "gpu": gpu}
             decky.logger.info(f"стабільність: рівень «{self._stab_text(pw_key, gpu)}» діє з "
-                              f"{time.strftime('%d.%m', time.localtime(m.get('t') or 0))} — перевіряю сходинку нижче "
-                              f"(«{self._stab_text(*lo)}»)")
+                              f"{time.strftime('%d.%m', time.localtime(m.get('t') or 0))}"
+                              + (" (підібрано з генерацією кадрів, тепер її вимкнено)" if nofg_due else "")
+                              + f" — перевіряю сходинку нижче («{self._stab_text(*lo)}»)")
             pw_key, gpu = lo
         else:
             decky.logger.info(f"стабільність: стартую з рівня цієї гри — {self._stab_text(pw_key, gpu)}")
@@ -5012,6 +5038,8 @@ class Plugin:
             rec = {"dev": self.device.get("id"), "pw": self.stab_pw, "gpu": gpu, "from": self.stab_from, "t": now}
             if self.stab_gpu_block:
                 rec["gpu_block"] = True
+            if getattr(self, "fg_off_sess", False):
+                rec["nofg"] = True                          # 0.99.1: ривки є й без генерації — рівень про саму гру
             g["stable"] = rec
             if r is not None:
                 C.mark_hit(g, "stable", sess=sess)          # підтвердження — наступна перевірка рідше
@@ -5029,6 +5057,8 @@ class Plugin:
                 r.update(pw=self.stab_pw, gpu=gpu, t=now)
                 if self.stab_gpu_block:
                     r["gpu_block"] = True
+                if getattr(self, "fg_off_sess", False):
+                    r["nofg"] = True
                 C.mark_get(g, "stable", sess=sess)
                 decky.logger.info(f"стабільність: перевірка вдалась — рівень для гри {self._stab_text(self.stab_pw, gpu)}")
         elif r is not None and self.stab_gpu_block and not r.get("gpu_block"):
@@ -5807,7 +5837,8 @@ class Plugin:
     # Одна важка хвилина могла водночас дати нижчий ліміт FPS, 1440×900 / quiet_fail, нижчу сходинку графіки й дію
     # _quiet_tune_tick — наступний запуск отримував подвійне зниження. Порядок: спершу живлення (як і було), далі
     # нижчий ліміт лише на цю сесію, і щонайбільше ОДНА зміна «з наступного запуску» — графіка, 1440×900 або ліміт.
-    ARB_LABEL = {"gfx": "графіка нижче", "res": "вихід 1440×900", "limit": "нижчий ліміт FPS"}
+    ARB_LABEL = {"gfx": "графіка нижче", "res": "вихід 1440×900", "limit": "нижчий ліміт FPS",
+                 "fg": "генерація кадрів вимкнена"}
 
     def _arb_note(self, text, echo=True):
         """Рядок у журнал рішень сесії (у кінці — одним рядком у журнал плагіна й у sessions.jsonl → decision).
@@ -6549,6 +6580,7 @@ class Plugin:
                                    ("пам'ять", self._memory_check, ()),
                                    ("дія знижки текстур", self._mem_effect_end, ()),
                                    ("стабільність", self._stab_session_end, ()),
+                                   ("генерація кадрів", self._fg_auto_session_end, ()),
                                    ("арбітр", self._arb_session_end, ()),
                                    ("падіння", self._crash_check, ()),
                                    ("уроки", self._lessons_end, (switch,)),
@@ -6615,6 +6647,10 @@ class Plugin:
             self.cur_info = cur
             self.sfg = their_multiplier(self.ac) if cur.get("ext_fg") else 0     # множник MAKO
             decky.logger.info(f"game start: {json.dumps(cur)}")
+            try:
+                self._fg_auto_start(cur)      # 0.99.1: генерацію вимкнув AutoFPS — перевірка; або гравець повернув
+            except Exception:  # noqa: BLE001
+                decky.logger.exception("генерація кадрів: стан гри")
             self.psi0 = self._psi_full_s()
             _mango_lock[0] = self.game_started + MANGO_LIVE_S
             self.mango_deferred = False
@@ -6810,6 +6846,10 @@ class Plugin:
         T("підбір живлення", self._tdp_tick, now)
         T("стабільність легкої гри", self._stab_tick, now)
         T("частота GPU", self._gpu_tick, now)
+        try:
+            T("генерація кадрів: легка гра", self._fg_auto_tick, now)   # 0.99.1: до поради / _fg_rough
+        except Exception:  # noqa: BLE001
+            decky.logger.exception("генерація кадрів: легка гра")
         try:
             T("генерація кадрів", self._fg_advice_tick, now)
         except Exception:  # noqa: BLE001
@@ -7188,6 +7228,316 @@ class Plugin:
         self._step_down(now, minute, why=f"Гра не тримала {self.base} FPS рівно ({C.smooth_text(st)})")
         return True
 
+    # ---------------- 0.99.1: легка гра з MAKO ×2 — генерацію кадрів вимикаємо (з наступного запуску)
+    # War in the North (20.12): GPU 0–1 % на 800 МГц, 40 FPS з MAKO ×2 «тримає, але нерівно» (ривків ~29/хв), а
+    # стабільність (турбо) не допомагала: ритм рвала сама генерація. Без неї гра тягне 60 справжніх FPS на тому ж
+    # тихому живленні. Механізм — той самий, яким AutoFPS уже знімає MAKO для гри уроком падінь (обгортка прибирає
+    # шар MAKO перед стартом), лише за прапорцем $CFG/fg_off_<appid>: параметри запуску й профілі MAKO (Default —
+    # спільний для всіх ігор) не чіпаємо. Повернути — вкладка MAKO (кнопка) або сам перемикач «MAKO + AutoFPS».
+
+    FG_OFF_GPU = 25          # медіана навантаження GPU з MAKO ×2 (чиста гра на рівні) нижче — генерація зайва
+    FG_OFF_TARGET = 60       # ліміт справжніх кадрів без генерації (не вище частоти екрана)
+    FG_OFF_MARGIN = 1.2      # оцінка рідного запасу (FPS × 97 / GPU %) ≥ ціль × 1,2 — гра потягне 60 сама
+    FG_OFF_EST_MAX = 240     # оцінка запасу — не більше (GPU ~0 % дає «нескінченність»)
+    FG_OFF_MIN_N = 12        # щонайменше 12 чистих 10-с вікон (2 хв) на поточному рівні
+    FG_OFF_CLK = 1600        # …і частота GPU (медіана) не вища: легка гра сидить на низьких частотах
+    FG_OFF_HELD = 0.95       # перевірка без генерації: середнє ≥ 0,95 цілі — тримає
+    FG_OFF_OK_N = 4          # стільки вікон «тримає» (по 30 с, ≥ 2 хв) — позначка «генерація не потрібна» міцнішає
+    FG_NEED_SESS = 10        # «генерація потрібна» (без неї не тримала) — нова спроба не раніше ніж через 10 сесій…
+    FG_NEED_DAYS = 30        # …або 30 днів (після кожного підтвердження — рідше)
+    LIGHT_GPU = 30           # легка гра (тихий режим: не 1440×900 і не «вимоглива») — медіана GPU нижче
+    LIGHT_MIN_N = 6          # …щонайменше з 6 чистих 10-с вікон
+    FG_OFF_TOAST = ("{name} тримає {fps} FPS і без генерації кадрів — вимикаю MAKO-генерацію для неї з наступного "
+                    "запуску: рівніші кадри й менша затримка. Повернути: вкладка MAKO")
+
+    @staticmethod
+    def _fg_off_file(appid):
+        return os.path.join(CFG_DIR, f"fg_off_{appid}")
+
+    def _fg_auto(self, appid=None):
+        """games.json → fg_auto гри: {"state": off | need | user, "t", "why", …} або {}."""
+        a = str(appid or getattr(self, "appid", "") or "")
+        g = (getattr(self, "games", None) or {}).get(a) or {}
+        fa = g.get("fg_auto") if isinstance(g, dict) else None
+        return fa if isinstance(fa, dict) else {}
+
+    def _fg_off_target(self):
+        return min(self.FG_OFF_TARGET, int((getattr(self, "device", None) or {}).get("max_hz") or 60))
+
+    def _fg_off_now(self):
+        """Цей запуск — без генерації, бо її вимкнув AutoFPS, і перевірка ще не провалилась: ліміт 60 справжніх."""
+        return bool(getattr(self, "appid", None) and getattr(self, "fg_off_sess", False)
+                    and not getattr(self, "fg_off_fail", False) and int(getattr(self, "sfg", 0) or 0) < 2)
+
+    def _fg_off_flag(self, appid, on):
+        """Прапорець для обгортки ($CFG/fg_off_<appid>): є — шар MAKO для гри знімається перед стартом. У потоці io."""
+        path = self._fg_off_file(appid)
+
+        def job():
+            try:
+                if on:
+                    os.makedirs(CFG_DIR, exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(f"{int(time.time())}\n")
+                elif os.path.exists(path):
+                    os.remove(path)
+            except OSError as e:
+                decky.logger.warning(f"генерація кадрів: прапорець {path}: {e}")
+        self._run_io(job)
+
+    def _gpu_native(self, gpu):
+        """Навантаження GPU, перераховане на рідну роздільність (цей запуск — з виходом 1440×900)."""
+        if gpu is None or not getattr(self, "quiet_res_on", False):
+            return gpu
+        w, h = ((getattr(self, "device", None) or {}).get("res") or [0, 0])[:2]
+        px, q = float(w or 0) * float(h or 0), float(C.QUIET_RES[0]) * float(C.QUIET_RES[1])
+        return gpu * px / q if px > q > 0 else gpu
+
+    def _light_gpu(self, since=None, n=None):
+        """Медіана навантаження GPU чистих 10-с вікон з since (за рідну роздільність) або None — вікон менше n."""
+        since = getattr(self, "game_started", 0.0) if since is None else since
+        gpus = [x[1] for x in getattr(self, "sm_gpu", None) or [] if x[0] >= since and x[1] is not None]
+        if len(gpus) < (n or self.LIGHT_MIN_N):
+            return None
+        return self._gpu_native(percentile(gpus, 0.5))
+
+    def _game_light(self, since=None, n=None):
+        """Гра легка: GPU майже вільний (медіана < LIGHT_GPU). Така гра не «вимоглива»: ні 1440×900, ні графіки нижче —
+        нерівні кадри тут від частот консолі (стабільність) або від самої генерації кадрів (її й вимикаємо)."""
+        gpu = self._light_gpu(since, n)
+        return gpu is not None and gpu < self.LIGHT_GPU
+
+    def _fg_auto_blocked(self, appid=None):
+        """Чому автоматично вимикати генерацію цій грі не можна (None — можна): уже вимкнено; гравець повернув її сам
+        (назавжди); без неї гра не тримала ціль — до терміну позначки «генерація потрібна»."""
+        a = str(appid or getattr(self, "appid", "") or "")
+        g = (getattr(self, "games", None) or {}).get(a) or {}
+        st = self._fg_auto(a).get("state")
+        if st == "off":
+            return "генерацію вже вимкнено"
+        if st == "user":
+            return "гравець сам повернув генерацію"
+        m = C.mark_get(g, "fg_need", create=False)
+        if m and not C.mark_due(m, int(g.get("sess_n") or 0), time.time(), self.FG_NEED_SESS, self.FG_NEED_DAYS):
+            return "без генерації гра не тримала ціль"
+        return None
+
+    def _fg_auto_start(self, cur):
+        """Початок гри. Генерацію вимкнув AutoFPS: запуск без неї — перевірка 60 FPS. Гра ж знову з MAKO ×2 (прапорець
+        прибрали — кнопкою у вкладці MAKO чи вручну) — це вибір гравця: більше не вимикаємо."""
+        fa = self._fg_auto()
+        st = fa.get("state")
+        if st in ("need", "user") and not cur.get("ext_fg"):
+            self._fg_off_flag(self.appid, False)       # прапорець не мав лишитись — прибрати
+        if st != "off":
+            return
+        if cur.get("ext_fg") and int(self.sfg or 0) >= 2:
+            if float(cur.get("started") or 0) <= float(fa.get("t") or 0):
+                return                                 # гру запущено ще до рішення (плагін перезапущено посеред гри)
+            g = self.games.setdefault(str(self.appid), {})
+            g["fg_auto"] = {"state": "user", "t": int(time.time()), "why": "генерацію кадрів знову увімкнено"}
+            C.mark_clear(g, "fg_off")
+            _save_json(GAMES_FILE, self.games)
+            decky.logger.info("генерація кадрів: AutoFPS її вимикав, а гра знову з MAKO ×2 — вибір гравця, "
+                              "більше не вимикаю")
+            return
+        if not cur.get("ext_fg"):
+            self.fg_off_sess = True
+            decky.logger.info(f"генерація кадрів: вимкнена AutoFPS (гра легка) — цей запуск {self._mode()} FPS "
+                              "без неї; перевіряю, чи тримає рівно")
+
+    def _fg_auto_tick(self, now):
+        """Раз на 30 с у чистій грі на екрані консолі: (1) легка гра — хибне 1440×900 тихого режиму геть; (2) запуск без
+        генерації — перевірка, чи тримає 60; (3) MAKO ×2 у легкій грі — вимкнути генерацію з наступного запуску."""
+        if not getattr(self, "appid", None) or self.phase not in ("manual", "locked") \
+                or (getattr(self, "device", None) or {}).get("tv"):
+            return
+        if now - getattr(self, "fga_t", 0.0) < self.SM_EVAL_S:
+            return
+        self.fga_t = now
+        if getattr(self, "idle", False) or getattr(self, "hung", False) \
+                or getattr(self, "limit_user", None) is not None:
+            return
+        since = getattr(self, "sm_level_t", 0.0)
+        if not getattr(self, "fga_unquiet", False) and self._live_s() >= self.QUIET_LIVE_S \
+                and self._game_light(since, n=self.FG_OFF_MIN_N):
+            self.fga_unquiet = True
+            self._light_unquiet()
+        if getattr(self, "fg_off_sess", False):
+            self._fg_off_verify(now, since)
+            return
+        if getattr(self, "fga_done", False) or int(getattr(self, "sfg", 0) or 0) < 2 or not self._mako_active():
+            return
+        info = self._fg_light_check(since, now)
+        if info:
+            self._fg_auto_decide(info)
+
+    def _fg_light_check(self, since, now):
+        """Умови «генерація зайва»: MAKO ×2, ≥ 2 хв чистої гри, медіана GPU < FG_OFF_GPU при базовій цілі (частота GPU
+        низька), гра тримає базу, а оцінка рідного запасу (FPS × 97 / GPU %) ≥ 60 × 1,2. Дані або None."""
+        if self._fg_auto_blocked() or self._live_s() < self.QUIET_LIVE_S:
+            return None
+        w = [x for x in getattr(self, "sm_gpu", None) or [] if x[0] >= since and x[1] is not None]
+        if len(w) < self.FG_OFF_MIN_N:
+            return None
+        gpu = self._gpu_native(percentile([x[1] for x in w], 0.5))
+        if gpu >= self.FG_OFF_GPU:
+            return None
+        meds = [x[2] for x in w if x[2]]
+        fps, base = (percentile(meds, 0.5) if meds else 0.0), float(getattr(self, "base", 0) or 0)
+        if base <= 0 or fps < base * self.FG_OFF_HELD:
+            return None                              # навіть базу з MAKO не тримає — упор деінде (процесор)
+        clk = self._stab_hw(now)[0]
+        if clk and clk > self.FG_OFF_CLK and not getattr(self, "stab_gpu", None):
+            return None                              # GPU на високих частотах — це не «найнижчі частоти»
+        target = self._fg_off_target()
+        est = min(float(self.FG_OFF_EST_MAX), fps * 97.0 / max(gpu, 1.0))
+        if est < target * self.FG_OFF_MARGIN:
+            return None
+        return {"gpu": round(gpu, 1), "fps": round(fps, 1), "est": int(round(est)), "target": target,
+                "mult": int(getattr(self, "sfg", 0) or 2)}
+
+    def _fg_auto_decide(self, info):
+        """Рішення: з наступного запуску без генерації кадрів MAKO — через арбітра (одна зміна за запуск)."""
+        self.fga_done = True
+        why = (f"гра тримає {info['target']} FPS і без генерації (GPU ~{info['gpu']:.0f} %, "
+               f"запас ≈{info['est']} FPS)")
+        cur = getattr(self, "arb", None)
+        if cur and cur.get("kind") == "res":
+            # 1440×900 цієї сесії поставлено до того, як гра виявилась легкою, — генерація важливіша й точніша
+            self._arb_release("res")
+            if getattr(self, "quiet_next", None) == "res":
+                self.quiet_next = None
+            self._light_unquiet()
+        if not self._arb_claim("fg", why):
+            return False
+        if getattr(self, "quiet_next", None) is None:
+            self.quiet_next = "fg"                   # тихий режим цієї сесії «з наступного запуску» більше не змінює
+        self._light_unquiet()
+        self._fg_off_apply(self.appid, why, info)
+        return True
+
+    def _fg_off_apply(self, appid, why, info=None, manual=False):
+        """Записати рішення «без генерації» (games.json → fg_auto, позначка fg_off) і прапорець для обгортки."""
+        a = str(appid)
+        g = self.games.setdefault(a, {})
+        target = self._fg_off_target()
+        fa = {"state": "off", "t": int(time.time()), "why": why, "target": target,
+              "mult": int((info or {}).get("mult") or getattr(self, "sfg", 0) or 2)}
+        if info:
+            fa.update(gpu=info.get("gpu"), est=info.get("est"))
+        if manual:
+            fa["manual"] = True
+        g["fg_auto"] = fa
+        C.mark_clear(g, "fg_need")
+        C.mark_clear(g, "fg_off")
+        C.mark_get(g, "fg_off", sess=int(g.get("sess_n") or 0))
+        _save_json(GAMES_FILE, self.games)
+        self._fg_off_flag(a, True)
+        decky.logger.info(f"генерація кадрів: {why} — з наступного запуску без генерації MAKO, ліміт {target} FPS")
+        if not manual:
+            self.fg_advice_text = self.FG_OFF_TOAST.format(name=self._game_name(a) or "Гра", fps=target)
+            self._notify("AutoFPS: генерація кадрів не потрібна", self.fg_advice_text)
+        return target
+
+    def _fg_light_rough(self, now):
+        """Нерівні кадри з MAKO в легкій грі: рішення «вимкнути генерацію» (щойно є ≥ 2 хв чистої гри), а не 900p і не
+        графіка нижче; у поточній сесії — кроки стабільності (живлення трохи вище), як і раніше."""
+        if getattr(self, "fga_done", False) or getattr(self, "fg_off_sess", False):
+            return
+        info = self._fg_light_check(getattr(self, "sm_level_t", 0.0), now)
+        if info:
+            self._fg_auto_decide(info)
+        elif not getattr(self, "fg_light_noted", False):
+            self.fg_light_noted = True
+            decky.logger.info(f"плавність: {self.base} FPS з MAKO нерівні, але гра легка — не 1440×900 і не графіка "
+                              "нижче" + (f" ({self._fg_auto_blocked()})" if self._fg_auto_blocked() else ""))
+
+    def _light_unquiet(self):
+        """Гра легка, а тихий режим колись поставив їй 1440×900 (War in the North 20.12 — хибно, через нерівні кадри
+        MAKO): з наступного запуску рідна — інтерфейс (quietSync) поверне в Steam «Default»."""
+        if not self._qgame().get("quiet_res"):
+            return False
+        gpu = self._light_gpu(getattr(self, "sm_level_t", 0.0), n=1)
+        return self._quiet_set_res(False, "гра легка" + (f" (GPU ~{gpu:.0f} %)" if gpu is not None else "")
+                                   + " — 1440×900 їй не потрібен")
+
+    def _fg_off_verify(self, now, since):
+        """Запуск без генерації (її вимкнув AutoFPS): чи тримає гра ціль. Не тримає 3 вікна поспіль на стелі живлення —
+        генерацію повертаємо з наступного запуску, а до кінця гри — ліміт гравця."""
+        if getattr(self, "fg_off_fail", False) or now - float(getattr(self, "game_started", now)) < self.STAB_WARM_S:
+            return
+        frm = max(since, now - self.SM_EVAL_SPAN)
+        st = self._smooth(frm, now=now)
+        base = float(getattr(self, "base", 0) or 0)
+        if st["secs"] < self.SM_EVAL_MIN or base <= 0:
+            return
+        meds = [x[2] for x in getattr(self, "sm_gpu", None) or [] if x[0] >= frm and x[2]]
+        fps = max(float(st.get("avg") or 0.0), percentile(meds, 0.5) if meds else 0.0)
+        if fps >= base * self.FG_OFF_HELD:
+            self.fgo_ok += 1
+            self.fgo_bad = 0
+            if C.smooth_verdict(st, base, min_secs=self.SM_EVAL_MIN) != "bad":
+                self.fgo_smooth += 1
+            return
+        if self._mem_excuse(st):
+            return                                   # підвантаження — не вирок генерації
+        top = self.tdp_state in ("off", "max") or self.tdp_cur is None or self.tdp_cur >= self._tdp_top()
+        self.fgo_bad = self.fgo_bad + 1 if top else 0
+        if self.fgo_bad >= self.SM_BAD_WINDOWS and self._live_s() >= self.QUIET_LIVE_S:
+            self._fg_off_restore(f"без генерації ~{fps:.0f} FPS при цілі {int(base)}")
+
+    def _fg_off_restore(self, why):
+        """Без генерації гра не тримає ціль: з наступного запуску генерація знову (як було), позначка «генерація
+        потрібна» з терміном; до кінця гри — ліміт гравця (_mode без підміни на 60)."""
+        a = str(self.appid)
+        g = self.games.setdefault(a, {})
+        mult = int(self._fg_auto(a).get("mult") or 2)
+        self.fg_off_fail = True
+        g["fg_auto"] = {"state": "need", "t": int(time.time()), "why": why, "mult": mult}
+        C.mark_clear(g, "fg_off")
+        C.mark_hit(g, "fg_need", sess=self._sess_n())
+        _save_json(GAMES_FILE, self.games)
+        self._fg_off_flag(a, False)
+        if getattr(self, "quiet_next", None) is None:
+            self.quiet_next = "fg"                     # повернення генерації — і є зміна «з наступного запуску»
+        if getattr(self, "arb", None) is None:
+            self.arb = {"kind": "fg", "why": why}
+        self._arb_note(f"генерація кадрів: {why} — з наступного запуску знову MAKO ×{mult}")
+        self._notify("AutoFPS: генерацію кадрів повернуто",
+                     f"{self._game_name(a) or 'Гра'} без генерації кадрів не тримає {int(self.base)} FPS ({why}). "
+                     f"З наступного запуску знову MAKO ×{mult}, як було; до кінця гри — твій ліміт FPS")
+
+    def _fg_auto_session_end(self):
+        """Кінець запуску без генерації: рідні 60 трималися (≥ FG_OFF_OK_N вікон) і здебільшого рівно — позначка
+        «генерація не потрібна» міцнішає. Нерівно, але тримає — рішення лишається (ривки веде стабільність)."""
+        if not getattr(self, "fg_off_sess", False) or getattr(self, "fg_off_fail", False) \
+                or not getattr(self, "appid", None):
+            return
+        a = str(self.appid)
+        fa = self._fg_auto(a)
+        if fa.get("state") != "off" or self.fgo_ok < self.FG_OFF_OK_N:
+            return
+        if self.fgo_smooth * 3 >= self.fgo_ok * 2:
+            g = self.games.setdefault(a, {})
+            m = C.mark_hit(g, "fg_off", sess=self._sess_n())
+            fa["ok_n"] = int(m.get("n") or 1)
+            _save_json(GAMES_FILE, self.games)
+            decky.logger.info(f"генерація кадрів: без неї {int(self.base)} FPS тримаються рівно — «генерація не "
+                              f"потрібна» підтверджено ({m.get('n')}×)")
+        else:
+            decky.logger.info(f"генерація кадрів: без неї {int(self.base)} FPS тримаються, але є ривки — рішення "
+                              "лишаю, ривки веде стабільність легких ігор")
+
+    def _fg_off_manual(self, appid):
+        """Кнопка поради «Вимкнути генерацію зараз»: те саме рішення, що й автоматичне, з наступного запуску."""
+        a = str(appid)
+        if self._fg_auto(a).get("state") == "off":
+            return "Генерацію кадрів для цієї гри вже вимкнено"
+        target = self._fg_off_apply(a, "гравець вимкнув генерацію кнопкою поради", manual=True)
+        return (f"Генерацію кадрів MAKO вимкнено з наступного запуску: {target} FPS без неї. "
+                "Повернути — вкладка MAKO")
+
     # ---------------- генерація кадрів MAKO: має сенс від стабільних 40 FPS гри
 
     def _fg_advise(self, kind, title, body):
@@ -7215,6 +7565,11 @@ class Plugin:
         if self.tuning:
             return                                  # підбір графіки іде: вирок плавності запише сам замір
         self.fg_bad = 0                             # наступний вирок — після нових SM_BAD_WINDOWS вікон
+        if self._game_light(getattr(self, "sm_level_t", 0.0)):
+            # 0.99.1: гра легка (GPU майже вільний) — не «вимоглива»: ні 1440×900, ні графіки нижче;
+            # нерівні кадри з MAKO тут — від самої генерації: її й вимикаємо (з наступного запуску)
+            self._fg_light_rough(time.time())
+            return
         if getattr(self, "fg_rough_done", None) is not None:
             return                                  # уже позначено / порадили в цій сесії (графіка до перезапуску та сама)
         e = self._tune_entry() or {}
@@ -7310,7 +7665,11 @@ class Plugin:
             self.fg_bad = 0
         top = self.tdp_state in ("off", "max") or self.tdp_cur is None or self.tdp_cur >= self._tdp_top()
         if v == "bad" and self.fg_bad >= self.SM_BAD_WINDOWS and top and self.gpu_cur is None:
-            if self._stab_light(st, since, need_stutter=False):
+            # 0.99.1: легкість — за медіаною GPU всієї чистої гри на рівні (st — лише остання хвилина, < STAB_MIN_S:
+            # _stab_light на ній майже завжди «ні», і легка гра йшла шляхом «вимоглива → 1440×900»)
+            if self._stab_light(total, since, need_stutter=False) or self._game_light(since):
+                self.fg_bad = 0
+                self._fg_light_rough(now)          # нерівно з MAKO в легкій грі — вимкнути генерацію, не 900p
                 return                             # 1.0: легка гра на найнижчих частотах — не графіка й не MAKO
             self._fg_rough(st)                     # (3) навіть ліміт не рівний на повній потужності
             return
@@ -8427,6 +8786,28 @@ class Plugin:
         decky.logger.info(f"тихий режим: 1440×900 у Steam — {data or 'жодна гра'}")
         return True
 
+    async def fg_auto_state(self, appid=None):
+        """0.99.1, вкладка MAKO: чи вимкнув AutoFPS генерацію кадрів грі (state off | need | user | None)."""
+        a = str(appid or self._profile_app() or "")
+        fa = self._fg_auto(a)
+        return {"appid": a, "state": fa.get("state"), "why": fa.get("why") or "", "t": fa.get("t"),
+                "target": fa.get("target") or self._fg_off_target()}
+
+    async def fg_auto_user(self, appid):
+        """Гравець сам повертає генерацію кадрів грі (вкладка MAKO: кнопка чи перемикач «MAKO + AutoFPS»): прапорець
+        обгортки геть, «вибір гравця» — більше не вимикаємо. Діє лише там, де генерацію вимкнув AutoFPS."""
+        a = str(appid or "")
+        if not a or self._fg_auto(a).get("state") != "off":
+            return False
+        self._uninstall_undo()
+        g = self.games.setdefault(a, {})
+        g["fg_auto"] = {"state": "user", "t": int(time.time()), "why": "гравець повернув генерацію кадрів"}
+        C.mark_clear(g, "fg_off")
+        _save_json(GAMES_FILE, self.games)          # як і решта записів games.json — у циклі (порядок записів)
+        self._fg_off_flag(a, False)
+        decky.logger.info(f"генерація кадрів: гравець повернув її для {a} — з наступного запуску MAKO, більше не вимикаю")
+        return True
+
     async def display_restored(self):
         """Інтерфейс повернув роздільності після відключення телевізора."""
         try:
@@ -8943,7 +9324,8 @@ class Plugin:
         return {"levels": levels if managed else [], "tdp_w": (g.get("tdp_w") or {}).get(tkey),
                 "tdp_fps": (g.get("tdp_fps") or {}).get(tkey), "spl": dict(P.PowerCtl.spl),
                 "wh_full": EN.battery_full_wh(), "tune": tune, "model": model,
-                "pd_w": getattr(self, "pd_w", None), "eco": g.get("eco")}
+                "pd_w": getattr(self, "pd_w", None), "eco": g.get("eco"),
+                "fg_auto": self._fg_auto(appid).get("state")}   # 0.99.1: радник fg_light — що вже зроблено
 
     def _advisor_finish(self, sess):
         appid = str(self.appid)
@@ -9090,6 +9472,9 @@ class Plugin:
             elif kind == "render50":
                 await self._blocking(H.set_ratio, appid, 2.0)
                 msg = "Рендер 50 % (FSR 4) — з наступного запуску гри"
+            elif kind == "fg_off":
+                self._uninstall_undo()
+                msg = self._fg_off_manual(appid)
             else:
                 return {"ok": False, "message": "Невідома дія"}
         except Exception as e:  # noqa: BLE001
