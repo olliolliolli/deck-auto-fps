@@ -17,7 +17,6 @@ REPEAT_S = 14 * 86400       # ту саму пораду (той самий пі
 TOAST_GAP_S = 86400         # тост — не частіше одного на гру на добу
 SAMPLE_S = 5
 RENDER50_MAX_FRAC = 0.55    # гра вже рендерить не більше стількох виходу — порада «рендер 50 %» не має сенсу
-FG_LIGHT_GPU = 20           # 1.0: з MAKO ×2 GPU зайнятий менше (медіана сесії) — генерація кадрів не потрібна
 
 
 MEM_ENGINES = ("unreal", "swarm", "generic")   # рушії, де AutoFPS сам знижує текстури (як у main.py)
@@ -260,28 +259,7 @@ def advise(rec, ctx):
     # 4. MAKO: частка генерації кадрів у роботі GPU
     mk = rec.get("mako") or {}
     share = rec.get("mako_share")
-    gl = rec.get("gpu_load_med")
-    light = int(mk.get("mult") or 0) >= 2 and gl is not None and gl < FG_LIGHT_GPU and base > 0
-    fga = ctx.get("fg_auto")
-    if light and fga == "off":
-        # 0.99.1: генерацію вже вимкнув AutoFPS (main.py → _fg_auto_decide) — показуємо, що зроблено (тост уже був)
-        out.append(_item(
-            "fg_off_done", "Генерацію кадрів вимкнено",
-            f"Гра і так тягне 60 FPS на низькому живленні (GPU зайнятий лише на ~{gl:.0f} %) — AutoFPS вимкнув "
-            "генерацію кадрів MAKO для неї з наступного запуску: рівніші кадри й менша затримка. "
-            "Повернути — вкладка MAKO",
-            "fg_off_done", toast=False, prio=12))
-    elif light and fga not in ("user", "need"):
-        # 1.0: гра дуже легка (War in the North: GPU 1–8 % з MAKO ×2) — генерація тут лише додає затримку й
-        # артефакти. 0.99.1: автоматичне рішення ще не прийняте (замало чистої гри) — кнопка; гравець сам повернув
-        # генерацію (user) або без неї гра не тримала ціль (need) — не радимо
-        out.append(_item(
-            "fg_light", "Генерація кадрів тут не потрібна",
-            f"У цій грі генерація кадрів не потрібна: гра і так тягне 60–80 FPS на низькому живленні "
-            f"(GPU зайнятий лише на ~{gl:.0f} %). Натисни — AutoFPS вимкне генерацію кадрів MAKO для неї з "
-            "наступного запуску (повернути — вкладка MAKO)",
-            f"fg_light:{round(gl / 10)}", action={"kind": "fg_off", "label": "Вимкнути генерацію зараз"}, prio=12))
-    elif not light and share is not None and share >= 0.15 and not mk.get("perf") and gpu_bound:
+    if share is not None and share >= 0.15 and not mk.get("perf") and gpu_bound:
         out.append(_item(
             "mako_cost", f"MAKO забирає ≈{share * 100:.0f} % роботи GPU",
             "Вкладка MAKO → «Режим продуктивності»: легша модель генерації, менше навантаження. "
