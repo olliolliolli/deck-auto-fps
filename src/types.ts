@@ -11,7 +11,6 @@ export type Settings = {
   no_deck_mode?: boolean;
   clean_picture?: boolean;
   ue5_tweak?: boolean;
-  idle_fps?: boolean;
   skip_intros?: boolean;
   stable_mode?: boolean;
   boost_ab?: boolean;

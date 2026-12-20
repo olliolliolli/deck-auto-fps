@@ -35,7 +35,6 @@ import mako as M  # noqa: E402
 import energy as EN  # noqa: E402
 import advisor as ADV  # noqa: E402
 import shortcuts as SC  # noqa: E402
-import idle as IDLE  # noqa: E402
 import nexus as NX  # noqa: E402
 
 HOME = C.HOME
@@ -228,7 +227,6 @@ DEFAULT_SETTINGS = {
     "ue5_tweak": True,         # твік Engine.ini для ігор на Unreal Engine 5
     "clean_picture": False,    # Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки
     "skip_intros": False,      # пропуск вступних заставок (відомі ігри + загальний спосіб Unreal)
-    "idle_fps": True,          # немає вводу з геймпада 10 с (пауза, меню Steam, ролик) — 30 FPS до першого руху
     "unity_tweak": True,       # твік boot.config для ігор на Unity
     "quality_target": "auto",  # базовий FPS, під який підбирається графіка
     "respect_manual_graphics": False,  # True — ручні зміни в меню гри зупиняють підбір
@@ -239,10 +237,10 @@ DEFAULT_SETTINGS = {
 }
 
 # Ключі прибраних функцій: Lossless (fg_*), профілі спільноти, LAVD, старий OptiScaler / міст FSR2→FSR4.
-# При першому старті 0.87 зникають із settings.json
+# При першому старті 0.87 зникають із settings.json. 1.0: idle_fps («30 FPS, коли не граєш») — функцію прибрано
 REMOVED_SETTINGS = ("fg_min_base", "fg_allow_3x", "fg_flow_scale", "fg_performance_mode", "fg_low_latency",
                     "fps_counts_generated", "community_profiles", "lavd_ab", "opti_upscaler", "opti_method",
-                    "opti_gpu_arch", "opti_fg", "ref_sharpness", "bridge_version")
+                    "opti_gpu_arch", "opti_fg", "ref_sharpness", "bridge_version", "idle_fps")
 
 
 _FPS_MODES = ("auto", "vrr")
@@ -828,12 +826,6 @@ class Plugin:
             # час до SIGKILL, і профіль лишався «Продуктивний + турбо». Поточна задача перевіряє self.stopping
             io.shutdown(wait=False, cancel_futures=True)
         self._restore_all_sync()
-        idle_in = getattr(self, "idle_in", None)
-        if idle_in is not None:
-            try:
-                idle_in.close()
-            except Exception:  # noqa: BLE001
-                pass
         try:
             ex = getattr(self.loop, "_default_executor", None)
             if ex is not None:
@@ -954,9 +946,6 @@ class Plugin:
         self.sess_win = []
         self.sess = None          # радник: зразки споживання цієї сесії
         self.frames_ok = 0        # скільки зразків FPS ≥15 — гра справді показувала картинку
-        self.idle = False         # гравець не грає — тимчасово 30 FPS
-        if getattr(self, "idle_in", None) is not None:
-            self.idle_in.touch()
         self.adv_t = self.adv_mako_t = self.adv_pd_t = 0.0
         self.energy_last = None
         self.boost_variant = None
@@ -1026,7 +1015,6 @@ class Plugin:
         self.tdp_good = self.tdp_edge = 0
         self.mako_cap_t, self.mako_cap_tries = 0.0, 0
         self.mango_deferred = False
-        self.idle_back_t = 0.0
         self.game_update = None
         self.mako_share = EN.MakoShare()   # частка MAKO рахується з різниці замірів — не з процесів попередньої гри
         self.probe_empty = 0         # 1.0: заміри без даних FPS поспіль (MangoHud не пише журнал)
@@ -1056,11 +1044,6 @@ class Plugin:
     def _restore_display(self):
         """Ліміт FPS / VRR — як було до гри, але лише якщо там і досі наше значення (Steam чи
         MAKO могли вже поставити своє — тоді не чіпаємо)."""
-        if getattr(self, "idle", False):
-            try:
-                self._idle_end(time.time())          # гра закрилась у паузі — 30 FPS не лишаємо
-            except Exception:  # noqa: BLE001
-                pass
         self.applied_key = None
         write_mango_limit(0)
         orig = getattr(self, "disp_orig", None)
@@ -1106,55 +1089,6 @@ class Plugin:
                 loop.call_soon_threadsafe(lambda: loop.create_task(emit("autofps_toast", title, body)))
             except Exception as e:  # noqa: BLE001
                 decky.logger.warning(f"emit failed: {e}")
-
-    IDLE_S = 10
-    IDLE_FPS = 30
-
-    def _idle_tick(self, now):
-        """Гравець не грає (немає вводу з геймпада IDLE_S с) — тимчасово 30 FPS, без замірів.
-        Перший рух — ліміт назад одразу. Повертає True, поки триває бездіяльність."""
-        # під час заміру графіки — без паузи: короткі вікна гри зіпсували б замір
-        if not self.settings.get("idle_fps", True) or self.phase in ("probe", "waiting") or self.tuning \
-                or self._mako_active():                # з MAKO — лише через MangoHud, а його посеред гри не чіпаємо
-            return self._idle_end(now)
-        if getattr(self, "idle_in", None) is None:
-            self.idle_in = IDLE.InputIdle()
-        quiet = self.idle_in.poll(now)
-        if not self.idle_in.available:
-            return False                         # геймпад недоступний (права) — функція вимкнена
-        base = int(self.base or 0)
-        cap = self.IDLE_FPS if base > self.IDLE_FPS else 0
-        if not getattr(self, "idle", False):
-            if quiet < self.IDLE_S or not cap or now - self.game_started < 120 or getattr(self, "hung", False):
-                return False                     # 0.95: гра зависла — ліміт не чіпаємо (і gamescope може не відповісти)
-            self.idle, self.idle_t = True, now
-
-            def job():                           # xprop — у потоці io (FIFO: повернення — після)
-                self.idle_prev = get_root_atoms("GAMESCOPE_FPS_LIMIT").get("GAMESCOPE_FPS_LIMIT")
-                set_root_atom("GAMESCOPE_FPS_LIMIT", cap)
-            self._run_io(job)
-            decky.logger.info(f"гравець не грає {int(quiet)} с — {cap} FPS до першого руху")
-        for _ in self.reader.read(self.game_started):
-            pass                                 # кадри паузи не міряємо
-        self.reader.hw, self.reader.frames = [], []
-        self.samples, self.tdp_samples, self.gpu_samples = [], [], []
-        if quiet < 2:
-            return self._idle_end(now)
-        self.message = f"Пауза: {cap or self.IDLE_FPS} FPS, поки не граєш — повернеться від першого руху"
-        return True
-
-    def _idle_end(self, now):
-        if getattr(self, "idle", False):
-            self.idle = False
-            self.idle_back_t = now
-
-            def job():
-                cur = get_root_atoms("GAMESCOPE_FPS_LIMIT").get("GAMESCOPE_FPS_LIMIT")
-                if cur == self.IDLE_FPS:                       # ніхто не міняв за паузу — повертаємо як було
-                    set_root_atom("GAMESCOPE_FPS_LIMIT", getattr(self, "idle_prev", None) or 0)
-            self._run_io(job)
-            decky.logger.info(f"гравець повернувся після {int(now - getattr(self, 'idle_t', now))} с — ліміт як був")
-        return False
 
     def _hlx_risk_check(self):
         """FSR 4 «на свій ризик» у грі з античитом, а гра так і не показала картинку (EAC відкинув
@@ -2684,8 +2618,7 @@ class Plugin:
             return
         if t > lim:
             self.qt_cool_since = 0.0
-        clean = self.phase in ("locked", "manual") and not getattr(self, "idle", False) and \
-            getattr(self, "limit_user", None) is None
+        clean = self.phase in ("locked", "manual") and getattr(self, "limit_user", None) is None
         ok, med, _gpu = self._perf_window(now) if clean else (False, None, None)
         if t <= lim or not ok:
             self.qt_hot_since = 0.0                  # у межах цілі, або меню / завантаження — не рахуємо
@@ -3098,7 +3031,7 @@ class Plugin:
     def _gtt_clean(self, now):
         """Чиста гра для прогнозу GTT: True / False / None (замало кадрів у вікні — невідомо). Без навчання
         perf_typical (цей тік — раз на 2 с, не рішення)."""
-        if self.phase not in ("locked", "manual") or getattr(self, "hung", False) or getattr(self, "idle", False):
+        if self.phase not in ("locked", "manual") or getattr(self, "hung", False):
             return False
         w = [x for x in (getattr(self, "samples", None) or []) if now - x[0] <= 12.0]
         if len(w) < 10:
@@ -4881,8 +4814,7 @@ class Plugin:
         if now - self.stab_eval_t < self.STAB_EVAL_S:
             return
         self.stab_eval_t = now
-        if getattr(self, "idle", False) or getattr(self, "limit_user", None) is not None \
-                or getattr(self, "hung", False):
+        if getattr(self, "limit_user", None) is not None or getattr(self, "hung", False):
             return
         if now - self.game_started < self.STAB_WARM_S or now - self.stab_t < self.STAB_STEP_S:
             return
@@ -6444,7 +6376,7 @@ class Plugin:
 
     def _perf_check(self, fps, gpus, now, learn=True):
         """Тіло _perf_window для готового набору FPS / навантажень GPU (і для вікон плавності)."""
-        if self._just_resumed(now) or now - getattr(self, "idle_back_t", 0) < 5:
+        if self._just_resumed(now):
             return False, 0.0, None
         if now - self.game_started < self.SETTLE_S or len(fps) < 10:
             return False, None, None
@@ -6759,12 +6691,6 @@ class Plugin:
             return
         if self.phase == "disabled":
             self.phase, self.phase_t = "warmup", now
-        try:
-            if T("пауза", self._idle_tick, now):
-                T("перегрів", self._thermal_tick, now)     # 1.0: захист від перегріву діє і в паузі
-                return
-        except Exception:  # noqa: BLE001
-            decky.logger.exception("бездіяльність")
 
         # Підбір за кнопкою: поки гравець у меню/заставці, нічого не міряємо й не обмежуємо
         # Кнопка потрібна лише там, де міряємо FPS гри: «Авто» або крок підбору графіки.
@@ -6812,11 +6738,8 @@ class Plugin:
                             + (" (почну сам через 3 хв)" if self.tuning or self.settings.get("stable_mode") else ""))
             return
 
-        idle_tail = now - getattr(self, "idle_back_t", 0) < 3
         for fps, gpu in T("журнал MangoHud", self.reader.read, self.game_started):
             self.frames_ok += fps >= 15
-            if idle_tail:
-                continue                       # кадри ще з паузи (30 FPS) — не в заміри
             self.samples.append((now, fps, gpu))
             self.tdp_samples.append((now, fps))
             self.gpu_samples.append((now, fps))
@@ -6830,8 +6753,7 @@ class Plugin:
         if len(self.gpu_clk_hist) > 600:                 # без пульсу сесії (до _main) — не росте безмежно
             self.gpu_clk_hist = [x for x in self.gpu_clk_hist if now - x[0] <= 60]
         self.reader.hw = []
-        if not idle_tail:
-            self.sm_frames = getattr(self, "sm_frames", []) + [(now, *f) for f in getattr(self.reader, "frames", [])]
+        self.sm_frames = getattr(self, "sm_frames", []) + [(now, *f) for f in getattr(self.reader, "frames", [])]
         self.reader.frames = []
         if getattr(self, "hung", False):
             # 0.95: гра зависла — ні замірів, ні рішень (живлення, ліміт, графіка, тихий режим), поки кадри не оживуть.
@@ -7158,8 +7080,7 @@ class Plugin:
         fr, self.sm_frames = getattr(self, "sm_frames", []), []
         clean = [x for x in getattr(self, "sm_clean", []) if now - x[0] <= self.SM_KEEP_S]
         self.sm_gpu = [x for x in getattr(self, "sm_gpu", []) if now - x[0] <= self.SM_KEEP_S]
-        if self.phase in ("locked", "manual") and len(fr) >= 20 and not getattr(self, "idle", False) \
-                and getattr(self, "limit_user", None) is None:
+        if self.phase in ("locked", "manual") and len(fr) >= 20 and getattr(self, "limit_user", None) is None:
             fps = [1000.0 / x[1] for x in fr]
             gpus = [x[4] for x in fr if x[4] is not None]
             ok, med, gpu = self._perf_check(fps, gpus, now, learn=False)
@@ -7355,8 +7276,7 @@ class Plugin:
         if now - getattr(self, "fga_t", 0.0) < self.SM_EVAL_S:
             return
         self.fga_t = now
-        if getattr(self, "idle", False) or getattr(self, "hung", False) \
-                or getattr(self, "limit_user", None) is not None:
+        if getattr(self, "hung", False) or getattr(self, "limit_user", None) is not None:
             return
         since = getattr(self, "sm_level_t", 0.0)
         if not getattr(self, "fga_unquiet", False) and self._live_s() >= self.QUIET_LIVE_S \
