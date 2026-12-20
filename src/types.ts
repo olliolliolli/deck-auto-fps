@@ -65,7 +65,16 @@ export type Status = {
   fg_launchers?: { mako?: string };
   device: Device;
   settings: Settings;
+  /** запущена гра (живі поля: phase, base, fps_now, power, energy, smooth, limit_* — про неї) */
   appid: string | null;
+  /** 0.99.5: те саме, що appid, — явно «запущена гра» */
+  running_appid?: string | null;
+  /** 0.99.5: гра, для якої tune, limit, quiet, lessons, render, forecast (вибрана в меню) */
+  selected_appid?: string | null;
+  /** 0.99.5: вибрана гра зараз запущена */
+  selected_running?: boolean;
+  /** 0.99.5: ліміт FPS вибраної гри: своє значення гри («game») чи «як для всіх ігор» («all») */
+  limit?: GameLimit;
   phase: string;
   base: number;
   mult: number;
@@ -118,6 +127,20 @@ export type Status = {
     /** 0.95: 1440×900 очікувалась, а гра (OptiScaler.log) виводить рідну — пояснення замість «гра йде в 1440×900» */
     res_note?: string | null;
   };
+};
+
+export type GameLimit = {
+  /** що діє від батареї / від зарядки (з урахуванням свого значення гри) */
+  bat: string;
+  ac: string;
+  bat_src: "game" | "all";
+  ac_src: "game" | "all";
+  /** загальне значення («для всіх ігор») */
+  all_bat: string;
+  all_ac: string;
+  /** що діє зараз (за поточним джерелом живлення) і звідки */
+  now: string;
+  src: "game" | "all";
 };
 
 export type Energy = {

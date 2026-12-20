@@ -1077,9 +1077,8 @@ def ll_base(appid, ac=None):
             ac = P.on_ac()
         except Exception:  # noqa: BLE001
             ac = False
-    mode = str(s.get("ac_mode" if ac else "bat_mode", "same"))
-    if mode == "same":
-        mode = str(s.get("mode", ""))
+    game = (C.load_json(C.GAMES_FILE, {}) or {}).get(str(appid))
+    mode, _src = C.limit_mode(s, game, ac)          # 0.99.5: свій ліміт гри важливіший за загальний
     return int(mode) if mode.isdigit() and 15 <= int(mode) <= 240 else None
 
 
