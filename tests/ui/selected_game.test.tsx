@@ -156,7 +156,21 @@ describe("підписи «для всіх ігор»", () => {
 });
 
 describe("ліміт FPS для цієї гри", () => {
-  it("«як для всіх» за замовчуванням → «своє» → значення → назад «як для всіх»", async () => {
+  it("загальний ліміт — на першій сторінці і змінює налаштування для всіх ігор", async () => {
+    onCall("get_status", (a: unknown) => status({ selected_appid: String(a) }));
+    onCall("set_setting", () => true);
+    selectGame(10);
+    const plugin = await setup();
+    await showMenu(plugin);
+    expect(await screen.findByText("Ліміт FPS · для всіх ігор · від батареї")).toBeTruthy();
+    expect(screen.getByText(/Діє 40 FPS — загальний ліміт для всіх ігор/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "60" }));
+    await waitFor(() => expect(callsOf("set_setting")).toEqual([["bat_mode", "60"]]));
+    expect(callsOf("set_game_limit")).toHaveLength(0);
+    plugin.onDismount();
+  });
+
+  it("свій ліміт гри — лише явним перемикачем; вимкнення повертає загальний", async () => {
     let own: string | null = null;
     onCall("get_status", (a: unknown) =>
       status({
@@ -169,19 +183,18 @@ describe("ліміт FPS для цієї гри", () => {
     selectGame(10);
     const plugin = await setup();
     await showMenu(plugin);
-    expect(await screen.findByText("Ліміт FPS для цієї гри · від батареї")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Як для всіх ігор (40 FPS)" })).toBeTruthy();
-    expect(screen.getByText(/Діє 40 FPS — як для всіх ігор/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Своє для цієї гри" }));
+    expect(await screen.findByText(/Діє 40 FPS — загальний ліміт для всіх ігор/)).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "30" })).toHaveLength(1);   // лише загальні пігулки
+    fireEvent.click(screen.getByRole("button", { name: /Свій ліміт для цієї гри/ }));
     await waitFor(() => expect(callsOf("set_game_limit")).toEqual([["10", false, "40"]]));
-    fireEvent.click(await screen.findByRole("button", { name: "30" }));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "30" })).toHaveLength(2));
+    fireEvent.click(screen.getAllByRole("button", { name: "30" })[1]);
     await waitFor(() => expect(callsOf("set_game_limit")[1]).toEqual(["10", false, "30"]));
-    expect(await screen.findByRole("button", { name: "Своє: 30 FPS" })).toBeTruthy();
-    expect(screen.getByText(/Діє 30 FPS — своє значення для цієї гри/)).toBeTruthy();
+    expect(await screen.findByText(/Діє 30 FPS — своє значення для цієї гри/)).toBeTruthy();
     expect(callsOf("set_setting")).toHaveLength(0);                    // загальний ліміт не чіпали
-    fireEvent.click(screen.getByRole("button", { name: "Як для всіх ігор (40 FPS)" }));
+    fireEvent.click(screen.getByRole("button", { name: /Свій ліміт для цієї гри/ }));
     await waitFor(() => expect(callsOf("set_game_limit")[2]).toEqual(["10", false, null]));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "30" })).toBeNull());
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "30" })).toHaveLength(1));
     plugin.onDismount();
   });
 
@@ -227,7 +240,7 @@ describe("MAKO: профіль Default спільний для всіх ігор
   }
   const methods = (call: ReturnType<typeof vi.fn>, name: string) => call.mock.calls.filter((c) => c[2] === name).map((c) => c.slice(3));
 
-  it("гра не запущена: налаштування сховано, «окремий профіль» недоступний, Default — лише явно «для всіх ігор»", async () => {
+  it("гра не запущена: налаштування Default видно з підписом «для всіх ігор», «окремий профіль» недоступний", async () => {
     const call = mako();
     onCall("mako_status", () => ({ installed: true, plugin: "6.0", renderer: "6.0", latest: "6.0", url: "", sha256: "", update: false, check_error: "", name: "MAKO" }));
     onCall("get_status", (a: unknown) => status({ selected_appid: String(a) }));
@@ -239,9 +252,8 @@ describe("MAKO: профіль Default спільний для всіх ігор
     expect(card.textContent).toMatch(/Профіль MAKO Default — спільний для всіх ігор/);
     expect((screen.getByRole("button", { name: "Окремий профіль для цієї гри" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText(/запусти гру/)).toBeTruthy();
-    expect(screen.queryByText(/^Налаштування MAKO/)).toBeNull();      // мовчки Default не редагується
-    fireEvent.click(screen.getByRole("button", { name: "Змінити Default (для всіх ігор)" }));
-    expect(await screen.findByText("Налаштування MAKO · Default · для всіх ігор")).toBeTruthy();
+    expect(card.textContent).toMatch(/профіль Default: діють на всі ігри/);
+    expect(await screen.findByText("Налаштування MAKO · Default · для всіх ігор")).toBeTruthy();   // видно одразу
     expect(methods(call, "capture_game_profile")).toHaveLength(0);
     plugin.onDismount();
   });
