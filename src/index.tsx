@@ -834,7 +834,7 @@ const AUDIO_OPTS = [
 
 type Upd = (k: keyof Settings, v: unknown) => Promise<boolean>;
 
-function GameTab({ st }: { st: Status }) {
+function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, value: unknown) => Promise<boolean> }) {
   // 0.99.5: усе на цій вкладці — для вибраної гри (і коли запущена інша); running — вибрана гра запущена
   const appid = useSelected();
   const runningId = st.appid ? Number(st.appid) : null;
@@ -855,7 +855,9 @@ function GameTab({ st }: { st: Status }) {
   const ac = !!st.power?.ac;
   const key: keyof Settings = ac ? "ac_mode" : "bat_mode";
   // ліміт FPS: своє значення гри або «як для всіх ігор» (загальний — у вкладці «Режим»)
-  const allMode = st.limit ? (ac ? st.limit.all_ac : st.limit.all_bat) : !s[key] || s[key] === "same" ? s.mode : (s[key] as string);
+  // загальний ліміт — з налаштувань (джерело правди; змінюється тут же, на першій сторінці)
+  const allMode = !s[key] || s[key] === "same" ? s.mode : (s[key] as string);
+  const [showGSlider, setShowGSlider] = useState(false);
   const stOwn = stFor && st.limit?.src === "game" ? st.limit.now : null;
   const [limPend, setLimPend] = useState<{ a: number; ac: boolean; m: string | null } | null>(null);
   useEffect(() => setLimPend(null), [appid, ac]);
@@ -1059,16 +1061,25 @@ function GameTab({ st }: { st: Status }) {
 
       {appid !== null && (
         <>
-          <Label>Ліміт FPS для цієї гри · {ac ? "від зарядки" : "від батареї"}</Label>
+          <Label>Ліміт FPS · для всіх ігор · {ac ? "від зарядки" : "від батареї"}</Label>
           <Pills
-            small
-            options={[
-              { id: "all", label: `Як для всіх ігор (${fpsLabel(allMode)})` },
-              { id: "own", label: own ? `Своє: ${fpsLabel(own)}` : "Своє для цієї гри" },
-            ]}
-            value={own ? "own" : "all"}
-            onPick={(v) => (v === "all" ? own && setLimit(null) : !own && setLimit(allMode))}
+            options={[...fpsPills, { id: "custom", label: fpsPills.some((p) => p.id === allMode) ? "…" : allMode }]}
+            value={fpsPills.some((p) => p.id === allMode) ? allMode : "custom"}
+            onPick={(m) => (m === "custom" ? setShowGSlider(!showGSlider) : update(key, m))}
           />
+          {(showGSlider || !fpsPills.some((p) => p.id === allMode)) && (
+            <PanelSectionRow>
+              <FpsSlider label="Точний ліміт (усі ігри)" value={allMode} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(key, m)} />
+            </PanelSectionRow>
+          )}
+          <PanelSectionRow>
+            <AToggle
+              label="Свій ліміт для цієї гри"
+              description={own ? "Ця гра ігнорує загальний ліміт і йде зі своїм" : "Вимкнено — гра йде із загальним лімітом вище"}
+              checked={!!own}
+              onChange={(v) => (v ? !own && setLimit(allMode) : own && setLimit(null))}
+            />
+          </PanelSectionRow>
           {own && (
             <>
               <Pills
@@ -1086,7 +1097,7 @@ function GameTab({ st }: { st: Status }) {
           <Note>
             {own
               ? `Діє ${fpsLabel(own)} — своє значення для цієї гри (${ac ? "від зарядки" : "від батареї"})`
-              : `Діє ${fpsLabel(allMode)} — як для всіх ігор. Загальний ліміт — у вкладці «Режим»`}
+              : `Діє ${fpsLabel(allMode)} — загальний ліміт для всіх ігор`}
           </Note>
           {s.stable_mode && mode === "vrr" && <Note>Увімкнено «Стабільно й економно»: замість VRR діє рівний ліміт «Авто» і найнижче живлення, що його тримає</Note>}
 
@@ -1837,9 +1848,7 @@ function MakoTab({ st }: { st: Status }) {
   const [editMode, setEditMode] = useState("");          // "" — поточне живлення; shared / handheld / docked
   // 0.99.5: профіль MAKO вибраної гри — власний (лише ця гра) чи спільний Default (усі ігри без власного)
   const [own, setOwn] = useState<boolean | null>(null);
-  const [editShared, setEditShared] = useState(false);   // гравець явно вибрав «змінити Default для всіх ігор»
   useEffect(() => {
-    setEditShared(false);
     setOwn(null);
   }, [appid]);
 
@@ -2063,31 +2072,21 @@ function MakoTab({ st }: { st: Status }) {
             <div style={C.dim}>
               {own
                 ? "Налаштування MAKO нижче змінюють лише цю гру"
-                : editShared
-                  ? "Зміни нижче — у профілі Default: діють на всі ігри без власного профілю"
-                  : "У цієї гри немає власного профілю. Зроби окремий — тоді налаштування MAKO змінюватимуть лише її"}
+                : "Налаштування MAKO нижче — це профіль Default: діють на всі ігри без власного профілю"}
             </div>
             {!own && (
               <>
                 <ActionButton disabled={!!busy || !canCapture} onClick={capture}>
                   {busy || "Окремий профіль для цієї гри"}
                 </ActionButton>
-                {!canCapture && <Note>MAKO створює профіль гри, лише коли бачить її процес: запусти гру й натисни тут</Note>}
-                {!editShared && (
-                  <FButton
-                    onClick={() => setEditShared(true)}
-                    style={{ width: "100%", marginTop: "6px", padding: "6px 0", borderRadius: "10px", fontSize: "12px", background: C.pill }}
-                  >
-                    Змінити Default (для всіх ігор)
-                  </FButton>
-                )}
+                {!canCapture && <Note>Окремий профіль MAKO створює лише під час гри: запусти гру й натисни тут</Note>}
               </>
             )}
           </div>
         )}
       </PanelSection>
 
-      {cfg && (appid === null || own || editShared) && (
+      {cfg && (
         <MakoSettings
           cfg={cfg} resp={resp!} profile={profile} profLabel={profLabel} editMode={editMode} setEditMode={setEditMode}
           set={set} slide={slide} reload={loadCfg} noDeck={st.settings.no_deck_mode ?? true} capByAutofps={st.limit_via === "mako"}
@@ -2976,7 +2975,7 @@ function Content() {
       <PanelSection>
         <TabBar tab={tab} setTab={setTab} />
       </PanelSection>
-      {tab === "game" && <GameTab st={st} />}
+      {tab === "game" && <GameTab st={st} update={update} />}
       {tab === "fsr" && <FsrTab />}
       {tab === "mako" && <MakoTab st={st} />}
       {tab === "mode" && <ModeTab st={st} update={update} />}
