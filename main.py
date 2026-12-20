@@ -204,6 +204,7 @@ DEFAULT_SETTINGS = {
     "lowres_for_quality": False,       # екран 1080p+: пробувати рендер ≈HD, якщо так графіка вища
     "quiet": "max_quiet",      # тихий режим: off | quiet (стеля «Продуктивний» без турбо, APU ≤ 80 °C)
                                # | max_quiet (стеля «Збалансований» без турбо, APU ≤ 75 °C)
+    "update_channel": "stable",  # оновлення AutoFPS: stable (релізи vX.Y.Z) | test (ще й збірки з main)
 }
 
 # Ключі прибраних функцій: Lossless (fg_*), профілі спільноти, LAVD, старий OptiScaler / міст FSR2→FSR4.
@@ -8145,38 +8146,81 @@ class Plugin:
 
     # ---------------- «Перевірити оновлення» (AutoFPS, MAKO, FSR 4 Lite) — на вимогу
 
-    AFPS_RELEASES = "https://api.github.com/repos/olliolliolli/deck-auto-fps/releases?per_page=8"
+    # 1.0: стабільні релізи — теги vX.Y.Z (не pre-release, workflow release.yml); тестові збірки з main —
+    # pre-release vX.Y.Z-bN (build.yml). За замовчуванням оновлювач бачить лише стабільні.
+    AFPS_RELEASES = "https://api.github.com/repos/olliolliolli/deck-auto-fps/releases?per_page=40"
+    UPDATE_CHANNELS = ("stable", "test")
 
-    def _autofps_latest(self):
-        """Останній версійний реліз AutoFPS (теги v<версія>-b<збірка>) з AutoFPS.zip і sha256."""
+    @staticmethod
+    def _plugin_meta():
         meta = _load_json(os.path.join(_PLUGIN_DIR, "package.json"), {})
-        cur = meta.get("version", "?")
         try:
-            cur_b = int(meta["build"]) if meta.get("build") is not None else None   # CI пише номер збірки
+            build = int(meta["build"]) if meta.get("build") is not None else None   # CI пише номер збірки
         except (TypeError, ValueError):
-            cur_b = None
+            build = None
+        return str(meta.get("version", "?")), build
+
+    def _update_channel(self):
+        ch = str((getattr(self, "settings", None) or {}).get("update_channel") or "stable")
+        return ch if ch in self.UPDATE_CHANNELS else "stable"
+
+    @classmethod
+    def _rel_key(cls, ver, build):
+        """Порядок версій: стабільна vX.Y.Z новіша за будь-яку тестову vX.Y.Z-bN тієї ж версії
+        (тестові збірки йдуть до тегу; після тегу CI вимагає підняти версію). Без номера збірки
+        (стабільний реліз або зібрано вручну) — як стабільна."""
+        return (cls._ver_tuple(ver), 1, 0) if build is None else (cls._ver_tuple(ver), 0, int(build))
+
+    def _autofps_latest(self, channel=None):
+        """Найновіший реліз AutoFPS з AutoFPS.zip і sha256 для каналу: stable — лише стабільні
+        (vX.Y.Z, не pre-release); test — ще й тестові збірки з main (vX.Y.Z-bN)."""
+        cur, cur_b = self._plugin_meta()
+        channel = channel if channel in self.UPDATE_CHANNELS else self._update_channel()
         out = {"current": cur, "current_build": cur_b, "latest": None, "latest_build": None,
-               "url": "", "sha256": "", "update": False, "error": ""}
+               "url": "", "sha256": "", "update": False, "error": "", "channel": channel,
+               "prerelease": False}
         try:
             rels = json.loads(F.http_get(self.AFPS_RELEASES, timeout=20))
+            if not isinstance(rels, list):
+                raise ValueError("GitHub повернув не список релізів")
             best = None
             for rel in rels:
-                m = re.fullmatch(r"v(\d+\.\d+\.\d+)-b(\d+)", rel.get("tag_name", ""))
-                asset = next((a for a in rel.get("assets", []) if a.get("name") == "AutoFPS.zip"), None)
-                if not m or not asset or rel.get("draft"):     # CI публікує v*-b* як pre-release
+                if not isinstance(rel, dict) or rel.get("draft"):
                     continue
-                key = (self._ver_tuple(m.group(1)), int(m.group(2)))
+                tag = str(rel.get("tag_name") or "")
+                pre = bool(rel.get("prerelease"))
+                ms = re.fullmatch(r"v(\d+\.\d+\.\d+)", tag)
+                mt = re.fullmatch(r"v(\d+\.\d+\.\d+)-b(\d+)", tag)
+                if ms and not pre:
+                    ver, build = ms.group(1), None
+                elif mt and channel == "test":
+                    ver, build = mt.group(1), int(mt.group(2))
+                else:
+                    continue                      # «latest», чернетки, тестові на стабільному каналі
+                asset = next((a for a in rel.get("assets") or []
+                              if isinstance(a, dict) and a.get("name") == "AutoFPS.zip"), None)
+                if not asset or not asset.get("browser_download_url"):
+                    continue
+                key = self._rel_key(ver, build)
                 if best is None or key > best[0]:
-                    best = (key, m, asset)
+                    best = (key, ver, build, asset, pre)
             if best:
-                _key, m, asset = best
+                _key, ver, build, asset, pre = best
                 d = str(asset.get("digest") or "")
-                out.update(latest=m.group(1), latest_build=int(m.group(2)), url=asset["browser_download_url"],
+                out.update(latest=ver, latest_build=build, url=asset["browser_download_url"], prerelease=pre,
                            sha256=d.split(":", 1)[1] if d.startswith("sha256:") else "")
-            out["update"] = bool(out["latest"]) and self._newer(out["latest"], out["latest_build"], cur, cur_b)
+                out["update"] = self._rel_key(ver, build) > self._rel_key(cur, cur_b)
         except Exception as e:  # noqa: BLE001
             out["error"] = str(e)[:200]
         return out
+
+    async def plugin_version(self):
+        """Версія для «Сервіс» (без мережі): версія, номер збірки CI, канал оновлень."""
+        try:
+            ver, build = await self._blocking(self._plugin_meta)
+        except Exception:  # noqa: BLE001
+            ver, build = "?", None
+        return {"version": ver, "build": build, "channel": self._update_channel()}
 
     @staticmethod
     def _ver_tuple(v):

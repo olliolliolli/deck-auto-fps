@@ -33,7 +33,7 @@ class AutofpsLatest(unittest.TestCase):
         main.F.http_get = lambda *a, **k: json.dumps(rels)
         try:
             p = main.Plugin.__new__(main.Plugin)
-            r = p._autofps_latest()
+            r = p._autofps_latest("test")      # 1.0: збірки v*-b* — лише на каналі «Тестові збірки»
         finally:
             main.F.http_get = orig
         self.assertEqual((r["latest"], r["url"], r["sha256"]), ("9.9.0", "u", "abc"))

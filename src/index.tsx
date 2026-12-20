@@ -19,6 +19,7 @@ import {
   isOldWrapper,
   readLaunchOptions,
   removeFgLaunchers,
+  removeMakoRun,
   removeWrapper,
   writeLaunchOptions,
 } from "./launchOptions";
@@ -31,8 +32,11 @@ import { C } from "./ui/theme";
 import { Ue5Section } from "./ui/Ue5Section";
 import { LessonsNote } from "./ui/LessonsNote";
 import { CleanupSection } from "./ui/CleanupSection";
+import { DOCK_PREV, UninstallSection } from "./ui/UninstallSection";
 import { ActionButton, AToggle, BigButton, Check, FButton, FooterNote, Label, MoreBlock, Note, Pills, Select } from "./ui/widgets";
 import { appliedQuietRes, planQuietRes, QUIET_PREV, settleQuietRes, type QuietOp } from "./quietRes";
+import { errText, must, safe, toastErr, useAct } from "./ui/act";
+import { capRestored, life, mayWrite } from "./lifecycle";
 
 declare const SteamClient: any;
 
@@ -58,11 +62,12 @@ const gamePresetDone = callable<[appid: number, ok: boolean, note: string], bool
  *  тому під час гри (через хвилину) і лише якщо власного профілю гри в MAKO ще немає. */
 async function applyMakoPreset(appid: number): Promise<void> {
   const p = await gamePreset(appid).catch(() => null);
-  if (!p || p.done) return;
+  if (!p || p.done || !mayWrite()) return;
   const same = (cfg: Record<string, unknown> | undefined, want: Record<string, unknown>) =>
     !!cfg && Object.entries(want).every(([k, v]) => cfg[k] === v);
   let mine: string | null = null;                          // профіль, який створили саме ми
   for (let i = 0; i < 5; i++) {
+    if (!mayWrite()) return;                               // плагін вивантажено — у MAKO більше не пишемо
     try {
       const pr = await makoCall<{ current_profile?: string; profile_details?: { profile_name: string; steam_app_id: string | number | null }[] }>("get_profiles");
       const own = pr.profile_details?.find((d) => String(d.steam_app_id) === String(appid));
@@ -77,6 +82,7 @@ async function applyMakoPreset(appid: number): Promise<void> {
           await gamePresetDone(appid, true, "налаштування MAKO вже такі самі");
           return;
         }
+        if (!mayWrite()) return;
         const r = await makoCall<{ success: boolean; profile_name?: string; message?: string; error?: string }>("capture_game_profile", String(appid), p.name, "mako");
         if (!r?.success || !r.profile_name) throw new Error(r?.error || "MAKO ще не бачить гру");
         if (!/created/i.test(r.message ?? "")) {
@@ -90,6 +96,7 @@ async function applyMakoPreset(appid: number): Promise<void> {
         ? [["handheld", p.mako.handheld ?? {}], ["docked", p.mako.docked ?? p.mako.handheld ?? {}]]
         : [["", p.mako.handheld ?? {}]];
       for (const [mode, fields] of modes) {
+        if (!mayWrite()) return;
         const u = await makoCall<{ success: boolean; error?: string }>("update_profile_config_fields", mine, fields, mode);
         if (!u?.success) throw new Error(u?.error || "MAKO не зберіг налаштування");
       }
@@ -103,7 +110,7 @@ async function applyMakoPreset(appid: number): Promise<void> {
       /* MAKO не відповів / гра ще вантажиться — повтор */
     }
     await new Promise((res) => window.setTimeout(res, 20000));
-    if (runningAppId() !== appid) return;
+    if (runningAppId() !== appid || !mayWrite()) return;
   }
 }
 
@@ -116,15 +123,17 @@ const nexusRemove = callable<[], { ok: boolean; error?: string }>("nexus_remove"
 
 function NexusSection() {
   const [nx, setNx] = useState<NexusInfo | null>(null);
-  const [busy, setBusy] = useState("");
-  const load = (check = false) => nexusStatus(check).then(setNx).catch(() => setNx(null));
+  const [busy, act] = useAct();
+  // збій перевірки — лишаємо попередній стан (кнопки не зникають з-під фокуса)
+  const load = (check = false) => nexusStatus(check).then(setNx).catch(() => undefined);
   useEffect(() => {
     load();
   }, []);
   const addToSteam = async (path?: string) => {
     const exe = path || nx?.path;
     if (!exe) return;
-    if ((await listGames()).some((g) => g.shortcut && g.name === "Xbox (Nexus)")) {
+    const games = await listGames().catch(() => [] as Game[]);   // список не прочитано — додаємо (Steam сам не дублює назву)
+    if (games.some((g) => g.shortcut && g.name === "Xbox (Nexus)")) {
       toaster.toast({ title: "AutoFPS", body: "«Xbox (Nexus)» уже є в бібліотеці Steam" });
       return;
     }
@@ -154,12 +163,12 @@ function NexusSection() {
             disabled={!!busy}
             description="Завантажить Nexus з GitHub (~130 МБ) і перевірить контрольну суму. Неофіційний клієнт: акаунт Microsoft — на твій ризик"
             onClick={async () => {
-              setBusy("Завантажую Nexus (~130 МБ)…");
-              const r = await nexusInstall();
-              toaster.toast({ title: "AutoFPS", body: r.ok ? `Nexus ${r.version} встановлено` : `Не вдалося: ${r.error}` });
-              setBusy("");
+              const r = await act("Завантажую Nexus (~130 МБ)…", async () => must(await nexusInstall()));
               await load();
-              if (r.ok) addToSteam(r.path);
+              if (r) {
+                toaster.toast({ title: "AutoFPS", body: `Nexus ${r.version ?? ""} встановлено` });
+                await addToSteam(r.path);
+              }
             }}
           >
             {busy || "Встановити Nexus (Xbox / Game Pass)"}
@@ -179,8 +188,8 @@ function NexusSection() {
                     toaster.toast({ title: "AutoFPS", body: "Спершу закрий Nexus — інакше він перезапише свої налаштування" });
                     return;
                   }
-                  const r = await nexusSetRoot(id);
-                  toaster.toast({ title: "AutoFPS", body: r.ok ? `Нові ігри Nexus — у ${r.root}` : `Не вдалося: ${r.error}` });
+                  const r = await act("…", async () => must(await nexusSetRoot(id)));
+                  if (r) toaster.toast({ title: "AutoFPS", body: `Нові ігри Nexus — у ${r.root}` });
                   load();
                 }}
               />
@@ -203,12 +212,12 @@ function NexusSection() {
               disabled={!!busy || nx.running || !nx.ours}
               description={nx.ours ? "Прибирає лише програму: ігри, сейви й акаунт лишаються, але ярлики ігор не запускатимуться, доки не встановиш Nexus знову" : "Nexus ставив не AutoFPS: прибери його так само, як ставив"}
               onClick={async () => {
-                const r = await nexusRemove();
-                toaster.toast({ title: "AutoFPS", body: r.ok ? "Nexus прибрано" : `Не вдалося: ${r.error}` });
+                const r = await act("Прибираю Nexus…", async () => must(await nexusRemove()));
+                if (r) toaster.toast({ title: "AutoFPS", body: "Nexus прибрано" });
                 load();
               }}
             >
-              Прибрати Nexus
+              {busy === "Прибираю Nexus…" ? busy : "Прибрати Nexus"}
             </ActionButton>
           </PanelSectionRow>
         </>
@@ -246,7 +255,19 @@ type HlxGame = {
   ratio?: number;
   verdict: { ok: boolean; detail: string } | null;
 };
-type HlxStatus = { installed: string | null; latest: string | null; update: boolean; verified?: boolean; check_error: string; game: HlxGame | null };
+type HlxStatus = {
+  installed: string | null;
+  latest: string | null;
+  update: boolean;
+  /** остання версія на GitHub перевірена AutoFPS */
+  verified?: boolean;
+  /** встановлена (завантажена) версія перевірена AutoFPS */
+  installed_verified?: boolean;
+  /** остання версія, яку AutoFPS перевірив */
+  verified_version?: string;
+  check_error: string;
+  game: HlxGame | null;
+};
 type MakoInfo = {
   installed: boolean;
   plugin: string | null;
@@ -296,15 +317,28 @@ const restartAudio = callable<[], { ok: boolean; error?: string }>("restart_audi
 const qamSeen = callable<[key?: number], boolean>("qam_seen");
 const onSuspendCall = callable<[], boolean>("on_suspend");
 const onResumeCall = callable<[], boolean>("on_resume");
-type RevertResp = { ok: boolean; done: number; skipped: string[]; errors: string[] };
+type RevertResp = { ok: boolean; done: number; skipped: string[]; errors: string[]; done_list?: string[] };
 const revertAll = callable<[], RevertResp>("revert_all");
 type UpdInfo = {
-  autofps?: { current: string; current_build?: number | null; latest: string | null; latest_build?: number | null; url: string; sha256: string; update: boolean; error: string };
+  autofps?: {
+    current: string;
+    current_build?: number | null;
+    latest: string | null;
+    latest_build?: number | null;
+    url: string;
+    sha256: string;
+    update: boolean;
+    error: string;
+    channel?: "stable" | "test";
+    prerelease?: boolean;
+  };
   mako?: MakoInfo;
   hlx?: HlxStatus;
   error?: string;
 };
 const checkUpdates = callable<[], UpdInfo>("check_updates");
+type PluginVer = { version: string; build: number | null; channel: "stable" | "test" };
+const pluginVersion = callable<[], PluginVer>("plugin_version");
 
 // MAKO має власний бекенд у Decky — його налаштування пишемо через його ж API (він сам перевіряє й
 // зберігає conf.toml, тож нічого не перезатирається)
@@ -315,12 +349,6 @@ function makoCall<T>(method: string, ...args: unknown[]): Promise<T> {
 }
 
 // ------------------------------------------------------------------ вигляд
-
-
-
-
-
-
 
 function GameCard({ appid, running, enabled }: { appid: number | null; running: boolean; enabled: boolean | null }) {
   if (appid === null) return <div style={{ ...C.card, ...C.dim }}>Вибери гру нижче</div>;
@@ -378,6 +406,8 @@ function AdviceCard({ appid, running }: { appid: number | null; running: boolean
     setBusy(true);
     try {
       await fn();
+    } catch (e) {
+      toastErr(e);
     } finally {
       setBusy(false);
       load();
@@ -515,6 +545,8 @@ function ScalingSection() {
     };
   };
   const [sc, setSc] = useState(read);
+  const sharpT = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(sharpT.current), []);
   if (!sc) return null;
   const upd = (fill: (p: any) => void) => {
     try {
@@ -546,7 +578,12 @@ function ScalingSection() {
             min={sharp === "fsr" ? sc.fsrMin : sc.nisMin}
             max={sharp === "fsr" ? sc.fsrMax : sc.nisMax}
             step={1}
-            onChange={(v: number) => upd((x) => (sharp === "fsr" ? x.set_fsr_sharpness(v) : x.set_nis_sharpness(v)))}
+            onChange={(v: number) => {
+              // повзунок — одразу, у Steam — після зупинки (не запит на кожен крок)
+              setSc({ ...sc, ...(sharp === "fsr" ? { fsr: v } : { nis: v }) });
+              window.clearTimeout(sharpT.current);
+              sharpT.current = window.setTimeout(() => upd((x) => (sharp === "fsr" ? x.set_fsr_sharpness(v) : x.set_nis_sharpness(v))), 350);
+            }}
           />
         </PanelSectionRow>
       )}
@@ -636,27 +673,35 @@ function useSelected(): number | null {
 // memo: статус оновлюється кожні 1,5 с — випадний список від цього не перемальовується
 const GamePicker = memo(function GamePicker() {
   const [games, setGames] = useState<Game[]>([]);
+  const [state, setState] = useState<"load" | "ok" | "fail">("load");
   const appid = useSelected();
   const running = runningAppId();
-  useEffect(() => {
+  const load = () => {
+    setState("load");
     listGames()
       .then((list) => {
-        setGames(list);
-        list.forEach((g) => (gameNames[g.appid] = g.name));
-        if (lastSelected === null) selectGame(running ?? list[0]?.appid ?? null);
+        const ok = Array.isArray(list) ? list : [];
+        setGames(ok);
+        setState("ok");
+        ok.forEach((g) => (gameNames[g.appid] = g.name));
+        if (lastSelected === null) selectGame(running ?? ok[0]?.appid ?? null);
       })
-      .catch(() => setGames([]));
-  }, []);
+      .catch(() => setState("fail"));
+  };
+  useEffect(load, []);
   const opts = useMemo(() => gamePickerOptions(games, running), [games, running]);
+  const placeholder = games.length ? "Вибери гру" : state === "load" ? "Завантаження…" : state === "fail" ? "Не вдалося завантажити ігри" : "Немає ігор";
   return (
     <div style={{ margin: "6px 0" }}>
-      <Select
-        title="Вибери гру"
-        options={opts}
-        value={appid}
-        placeholder={games.length ? "Вибери гру" : "Завантаження…"}
-        onPick={(v) => selectGame(Number(v))}
-      />
+      <Select title="Вибери гру" options={opts} value={appid} placeholder={placeholder} onPick={(v) => selectGame(Number(v))} />
+      {!games.length && state !== "load" && (
+        <>
+          <Note>{state === "fail" ? "Бекенд не віддав список ігор" : "Steam-ігор не знайдено: встанови гру й натисни «Повторити»"}</Note>
+          <FButton onClick={load} style={{ width: "100%", padding: "6px 0", borderRadius: "10px", fontSize: "13px", background: C.pill }}>
+            Повторити
+          </FButton>
+        </>
+      )}
     </div>
   );
 });
@@ -668,15 +713,19 @@ const MAKO_RUN = "~/.local/bin/mako-run";
 function useLaunchOptions(appid: number | null) {
   const [opts, setOpts] = useState<string | null>(null);
   const seq = useRef(0);
+  // перечитування після дії — старі параметри лишаються, доки не прийдуть нові: перемикачі,
+  // що від них залежать, не зникають з-під фокуса геймпада
   const reload = () => {
     if (appid === null) return;
     const n = ++seq.current;
-    setOpts(null);
     readLaunchOptions(appid)
       .then((o) => n === seq.current && setOpts(o))
-      .catch(() => n === seq.current && setOpts(""));
+      .catch(() => n === seq.current && setOpts((cur) => cur ?? ""));
   };
-  useEffect(reload, [appid]);
+  useEffect(() => {
+    setOpts(null);                                       // інша гра — старі параметри не показуємо
+    reload();
+  }, [appid]);
   return [opts, reload] as const;
 }
 
@@ -684,6 +733,41 @@ async function writeOpts(appid: number, next: string): Promise<boolean> {
   const ok = await writeLaunchOptions(appid, next);
   if (!ok) toaster.toast({ title: "AutoFPS", body: "Steam не зберіг параметри запуску" });
   return ok;
+}
+
+const makoRunPresent = callable<[], boolean>("mako_run_present");
+
+/** MAKO видалено, а в параметрах запуску гри лишився mako-run — гра не запуститься. Кнопка прибирає
+ *  лише лаунчер MAKO (AutoFPS і решта параметрів лишаються). */
+function MakoRunWarning({ appid, opts, reload }: { appid: number; opts: string; reload: () => void }) {
+  const [present, setPresent] = useState<boolean | null>(null);
+  const [busy, act] = useAct();
+  const has = /mako-run/.test(opts);
+  useEffect(() => {
+    if (!has) return;
+    makoRunPresent()
+      .then((v) => setPresent(v !== false))
+      .catch(() => setPresent(null));                   // бекенд без цієї перевірки — мовчимо
+  }, [has, appid]);
+  if (!has || present !== false) return null;
+  return (
+    <div style={{ ...C.card, marginTop: "8px", borderLeft: `3px solid ${C.warn}` }}>
+      <div style={{ fontSize: "13px", fontWeight: 700, color: C.warn }}>⚠ MAKO не встановлено, а гра запускається через нього</div>
+      <div style={C.dim}>У параметрах запуску лишився mako-run — без MAKO гра може не запуститися. Прибери його (AutoFPS і решта параметрів лишаться)</div>
+      <ActionButton
+        disabled={!!busy}
+        onClick={() =>
+          act("Прибираю…", async () => {
+            const cur = await readLaunchOptions(appid);
+            if (!(await writeOpts(appid, removeMakoRun(cur)))) return;
+            toaster.toast({ title: "AutoFPS", body: "mako-run прибрано з параметрів запуску" });
+          }).finally(reload)
+        }
+      >
+        {busy || "Прибрати mako-run з параметрів запуску"}
+      </ActionButton>
+    </div>
+  );
 }
 
 /** AutoFPS у параметрах запуску (наявний лаунчер MAKO лишається першим). */
@@ -741,7 +825,9 @@ const AUDIO_OPTS = [
   { data: 90, label: "Буфер 90 мс" },
 ];
 
-function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
+type Upd = (k: keyof Settings, v: unknown) => Promise<boolean>;
+
+function GameTab({ st, update }: { st: Status; update: Upd }) {
   const sel = useSelected();
   const running = st.appid ? Number(st.appid) : null;
   const appid = running ?? sel;
@@ -780,6 +866,8 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
         await setGameEnabled(appid, turnOn);
         toaster.toast({ title: "AutoFPS", body: turnOn ? "Увімкнено — діє з наступного запуску гри" : "Вимкнено для цієї гри" });
       }
+    } catch (e) {
+      toastErr(e);
     } finally {
       setBusy(false);
       reloadOpts();
@@ -830,9 +918,12 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
       } else done.push("AutoFPS");
       // 2) FSR 4 Lite
       if (combo?.fsrOk && !combo.fsr) {
-        const r = await hlxEnable(appid);
-        if (r.ok) done.push(`FSR 4 Lite (${r.route === "direct" ? "у грі вибери AMD FSR" : "у грі вибери DLSS або FSR"})`);
-        else toaster.toast({ title: "AutoFPS · FSR 4", body: `Не вдалося: ${r.error}` });
+        try {
+          const r = must(await hlxEnable(appid));
+          done.push(`FSR 4 Lite (${r.route === "direct" ? "у грі вибери AMD FSR" : "у грі вибери DLSS або FSR"})`);
+        } catch (e) {
+          toastErr(e, "AutoFPS · FSR 4");
+        }
       }
       toaster.toast({
         title: "AutoFPS: увімкнено",
@@ -866,6 +957,8 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           /* MAKO не відповів — без підказки */
         }
       }
+    } catch (e) {
+      toastErr(e);
     } finally {
       setBusy(false);
       reloadOpts();
@@ -880,17 +973,23 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
   };
 
   // головна кнопка — те, що зараз найпотрібніше
+  const simple = async (fn: () => Promise<boolean>, okText: string) => {
+    setBusy(true);
+    try {
+      if (!(await fn())) throw new Error("гра вже не запущена або підбір іде");
+      if (okText) toaster.toast({ title: "AutoFPS", body: okText });
+    } catch (e) {
+      toastErr(e);
+    } finally {
+      setBusy(false);
+    }
+  };
   let action: { text: string; run: () => void } | null = null;
   if (appid !== null && !dlo && enabled === false) action = { text: "Увімкнути AutoFPS", run: () => toggleAutofps(true) };
   else if (running && st.phase === "waiting")
-    action = {
-      text: "▶ Почати підбір",
-      run: async () => {
-        await startTuning();
-        toaster.toast({ title: "AutoFPS", body: "Підбір почався — грай як звичайно ~30 с" });
-      },
-    };
-  else if (running && !["idle", "waiting"].includes(st.phase)) action = { text: "Переміряти FPS", run: () => reprobe() };
+    action = { text: "▶ Почати підбір", run: () => simple(startTuning, "Підбір почався — грай як звичайно ~30 с") };
+  else if (running && !["idle", "waiting"].includes(st.phase))
+    action = { text: "Переміряти FPS", run: () => simple(reprobe, "") };
 
   const footer = dlo
     ? "Цією грою керує Decky Launch Options"
@@ -925,6 +1024,7 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
           {busy ? "Вмикаю…" : combo.fsrOk && !combo.fsr ? (makoRun ? "FSR 4 + MAKO FG" : "Увімкнути FSR 4") : "Увімкнути з MAKO FG"}
         </BigButton>
       )}
+      {appid !== null && opts !== null && <MakoRunWarning appid={appid} opts={opts} reload={reloadOpts} />}
       {appid !== null && combo && (
         <Note>
           {[enabled ? "✓ AutoFPS" : "AutoFPS ✗", makoOn ? "✓ MAKO FG" : "MAKO ✗", combo.fsr ? "✓ FSR 4 Lite" : combo.fsrOk ? "FSR 4 ✗" : "FSR 4 недоступний"].join(" · ")}
@@ -1013,16 +1113,25 @@ function GameTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
 function FsrTab() {
   const appid = useSelected();
   const [st, setSt] = useState<HlxStatus | null>(null);
+  const [loadErr, setLoadErr] = useState("");
   const [busy, setBusy] = useState("");
   const seq = useRef(0);
+  // перечитування після дії — старий стан лишається (кнопка FSR 4 не зникає з-під фокуса)
   const load = () => {
     const n = ++seq.current;
-    setSt(null);
     hlxStatus(appid)
-      .then((r) => n === seq.current && setSt(r))
-      .catch(() => n === seq.current && setSt(null));
+      .then((r) => {
+        if (n !== seq.current) return;
+        setSt(r);
+        setLoadErr("");
+      })
+      .catch((e) => n === seq.current && setLoadErr(errText(e)));
   };
-  useEffect(load, [appid]);
+  useEffect(() => {
+    setSt(null);                                        // інша гра — без старого стану
+    setLoadErr("");
+    load();
+  }, [appid]);
   const g = st?.game;
   const [armed, setArmed] = useState(false);
   const armT = useRef<number | undefined>(undefined);
@@ -1051,16 +1160,26 @@ function FsrTab() {
       load();
     }
   };
-  const disable = async () => {
-    if (appid === null) return;
-    setBusy("Прибираю з гри…");
-    const r = await hlxDisable(appid);
-    toaster.toast({ title: "AutoFPS", body: r.ok ? "FSR 4 прибрано, оригінальні файли гри повернуто" : `Не вдалося: ${r.error}` });
-    setBusy("");
-    load();
+  const run = async (label: string, fn: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(label);
+    try {
+      await fn();
+    } catch (e) {
+      toastErr(e, "AutoFPS · FSR 4");
+    } finally {
+      setBusy("");
+      load();
+    }
   };
+  const disable = () =>
+    run("Прибираю з гри…", async () => {
+      if (appid === null) return;
+      must(await hlxDisable(appid));
+      toaster.toast({ title: "AutoFPS", body: "FSR 4 прибрано, оригінальні файли гри повернуто" });
+    });
 
-  let title = "Перевіряю гру…";
+  let title = loadErr && !g ? "Не вдалося перевірити гру" : "Перевіряю гру…";
   let desc = "";
   let canEnable = false;
   let risky = false;
@@ -1112,15 +1231,22 @@ function FsrTab() {
     }
   }
 
-  const ver = st?.installed ? `HLX FSR 4 Lite ${st.installed}` : "HLX FSR 4 Lite ще не завантажено";
+  const ver = st?.installed
+    ? `HLX FSR 4 Lite ${st.installed}${st.installed_verified === false ? " · не перевірена AutoFPS" : ""}`
+    : "HLX FSR 4 Lite ще не завантажено";
   return (
     <>
       <PanelSection>
         <GamePicker />
         <div style={C.card}>
           <div style={{ fontSize: "13px", fontWeight: 600 }}>{appid === null ? "Вибери гру" : title}</div>
-          {appid !== null && <div style={{ ...C.dim, whiteSpace: "pre-line" }}>{desc}</div>}
+          {appid !== null && <div style={{ ...C.dim, whiteSpace: "pre-line" }}>{desc || (loadErr && !g ? loadErr : "")}</div>}
         </div>
+        {appid !== null && loadErr && !g && (
+          <PanelSectionRow>
+            <ActionButton onClick={() => load()}>Повторити</ActionButton>
+          </PanelSectionRow>
+        )}
         {appid !== null && g && (g.enabled || (canEnable && g.route)) && (
           <PanelSectionRow>
             <ActionButton
@@ -1161,11 +1287,12 @@ function FsrTab() {
               description="Гра рендерить у половині роздільності по кожній стороні (у 4 рази менше пікселів), FSR 4 Lite добудовує до повної. Коли графіка вже на мінімумі, а FPS не вистачає. З наступного запуску гри"
               checked={(g.ratio ?? 0) > 0}
               disabled={!!busy}
-              onChange={async (v: boolean) => {
-                const r = await hlxSetRatio(appid, v ? 2.0 : 0);
-                toaster.toast({ title: "AutoFPS", body: r.ok ? (v ? "Рендер 50 % — з наступного запуску" : "Рендер як вибрала гра") : `Не вдалося: ${r.error}` });
-                load();
-              }}
+              onChange={(v: boolean) =>
+                run("…", async () => {
+                  must(await hlxSetRatio(appid, v ? 2.0 : 0));
+                  toaster.toast({ title: "AutoFPS", body: v ? "Рендер 50 % — з наступного запуску" : "Рендер як вибрала гра" });
+                })
+              }
             />
           </PanelSectionRow>
         )}
@@ -1180,11 +1307,12 @@ function FsrTab() {
               }
               checked={!!g.ll}
               disabled={!!busy}
-              onChange={async (v: boolean) => {
-                const r = await hlxSetLl(appid, v);
-                toaster.toast({ title: "AutoFPS", body: r.ok ? (v ? `Обмежувач OptiScaler — з наступного запуску${r.base ? ` (${r.base} FPS)` : " (постав фіксований ліміт FPS)"}` : "Обмежувач OptiScaler вимкнено") : `Не вдалося: ${r.error}` });
-                load();
-              }}
+              onChange={(v: boolean) =>
+                run("…", async () => {
+                  const r = must(await hlxSetLl(appid, v));
+                  toaster.toast({ title: "AutoFPS", body: v ? `Обмежувач OptiScaler — з наступного запуску${r.base ? ` (${r.base} FPS)` : " (постав фіксований ліміт FPS)"}` : "Обмежувач OptiScaler вимкнено" });
+                })
+              }
             />
           </PanelSectionRow>
         )}
@@ -1195,20 +1323,30 @@ function FsrTab() {
           <div style={C.dim}>
             {st?.update && st.latest ? `Доступна ${st.latest}${st.verified ? "" : " (ще не перевірена AutoFPS)"}` : st?.latest ? "Актуальна версія" : st?.check_error ? `Перевірка: ${st.check_error}` : "FSR 4.1.2 Lite від HelixSR — для графіки AMD без апаратного FSR 4 (як у Legion Go S)"}
           </div>
+          {st?.installed && st.installed_verified === false && (
+            <div style={{ ...C.dim, color: C.warn }}>
+              ⚠ Ця версія не перевірена AutoFPS{st.verified_version ? ` (перевірена — ${st.verified_version})` : ""}: можливі падіння чи артефакти в окремих іграх
+            </div>
+          )}
         </div>
         {st?.update && (
           <PanelSectionRow>
             <ActionButton
               disabled={!!busy}
-              onClick={async () => {
-                setBusy("Завантажую оновлення (~300 МБ)…");
-                const r = await hlxUpdate();
-                toaster.toast({ title: "AutoFPS", body: r.ok ? `HLX FSR 4 Lite ${r.version}: ігри оновляться при наступному запуску` : `Не вдалося: ${r.error}` });
-                setBusy("");
-                load();
-              }}
+              danger={!st.verified}
+              description={
+                st.verified
+                  ? undefined
+                  : `Версію ${st.latest} AutoFPS ще не перевірив${st.verified_version ? ` (перевірена — ${st.verified_version})` : ""}. Вона може працювати гірше або ламати окремі ігри — оновлюй, лише якщо готовий перевірити сам`
+              }
+              onClick={() =>
+                run("Завантажую оновлення (~300 МБ)…", async () => {
+                  const r = must(await hlxUpdate());
+                  toaster.toast({ title: "AutoFPS", body: `HLX FSR 4 Lite ${r.version}: ігри оновляться при наступному запуску` });
+                })
+              }
             >
-              {busy || `Оновити до ${st.latest}`}
+              {busy || `Оновити до ${st.latest}${st.verified ? "" : " (не перевірена AutoFPS)"}`}
             </ActionButton>
           </PanelSectionRow>
         )}
@@ -1266,10 +1404,14 @@ const R = " ↻";                                            // діє післ�
 let makoGroup = "fg";
 
 function MakoSettings({
-  cfg, resp, profile, profLabel, editMode, setEditMode, set, slide, reload,
+  cfg, resp, profile, profLabel, editMode, setEditMode, set, slide, reload, noDeck, capByAutofps,
 }: {
   cfg: MakoCfg; resp: MakoProfileResp; profile: string; profLabel: string; editMode: string;
   setEditMode: (m: string) => void; set: (c: MakoCfg) => Promise<void>; slide: (c: MakoCfg) => void; reload: () => void;
+  /** «Вимикати режим Steam Deck в іграх» з вкладки «Режим» — одне джерело правди */
+  noDeck: boolean;
+  /** ліміт справжніх кадрів зараз веде AutoFPS (limit_via === "mako") */
+  capByAutofps: boolean;
 }) {
   const [group, setGroupState] = useState(makoGroup);
   const setGroup = (g: string) => {
@@ -1355,10 +1497,10 @@ function MakoSettings({
           { id: "handheld", label: "Консоль (батарея)" },
           { id: "docked", label: "Док (зарядка)" },
         ], editMode || (mode === "docked" ? "docked" : "handheld"), (v) => setEditMode(v), false)}
-      <div style={{ height: "6px" }} />
-      <Pills small options={MAKO_GROUPS.slice(0, 4).map((g) => ({ id: g.id, label: g.label }))} value={group} onPick={setGroup} />
-      <div style={{ height: "6px" }} />
-      <Pills small options={MAKO_GROUPS.slice(4).map((g) => ({ id: g.id, label: g.label }))} value={group} onPick={setGroup} />
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: "6px", marginTop: "6px" }} flow-children="vertical">
+        <Pills small maintainX options={MAKO_GROUPS.slice(0, 4).map((g) => ({ id: g.id, label: g.label }))} value={group} onPick={setGroup} />
+        <Pills small maintainX options={MAKO_GROUPS.slice(4).map((g) => ({ id: g.id, label: g.label }))} value={group} onPick={setGroup} />
+      </Focusable>
 
       {group === "fg" && (
         <>
@@ -1483,7 +1625,21 @@ function MakoSettings({
           {T("gamescope_wsi_compatibility", "Шар Gamescope WSI" + R)}
           {T("swapchain_image_count_compatibility", "Мінімум буферів гри" + R, "Лишити грі стільки буферів кадрів, скільки вона просить")}
           {T("mailbox_presentation_compatibility", "Показ через MAILBOX" + R, "Інший спосіб показу кадрів — для ігор з ривками")}
-          {T("disable_steamdeck_mode", "Вимкнути режим Steam Deck" + R, "Те саме, що «Вимикати режим Steam Deck в іграх» у вкладці «Режим», — досить одного")}
+          {/* 1.0: одне джерело правди — налаштування AutoFPS у «Режим»; тут лише стан і посилання */}
+          <div style={{ ...C.card, margin: "6px 0" }}>
+            <div style={{ fontSize: "13px", fontWeight: 700 }}>Режим Steam Deck в іграх: {noDeck ? "вимкнено (ігри бачать звичайний ПК)" : "як у Steam"}</div>
+            <div style={C.dim}>Цим керує AutoFPS — вкладка «Режим» → «Додатково» → «Вимикати режим Steam Deck в іграх»{cfg.disable_steamdeck_mode ? ". У цьому профілі MAKO він теж вимкнений — дубль можна прибрати" : ""}</div>
+            <Focusable style={{ display: "flex", gap: "6px", marginTop: "6px" }} flow-children="horizontal">
+              <FButton onClick={() => openTab("mode")} style={{ flex: 1, minWidth: 0, padding: "6px 0", borderRadius: "10px", fontSize: "12px", background: C.pill }}>
+                Відкрити «Режим»
+              </FButton>
+              {!!cfg.disable_steamdeck_mode && (
+                <FButton onClick={() => set({ disable_steamdeck_mode: false })} style={{ flex: 1, minWidth: 0, padding: "6px 0", borderRadius: "10px", fontSize: "12px", background: C.pill }}>
+                  Прибрати дубль у MAKO
+                </FButton>
+              )}
+            </Focusable>
+          </div>
           {T("enable_zink", "Zink для OpenGL-ігор" + R)}
           {cfg.enable_zink && T("zink_gamescope_composition", "Композиція Gamescope для Zink" + R)}
           {T("force_alsa_audio", "Звук через ALSA" + R, "Для ігор з проблемним звуком")}
@@ -1505,22 +1661,27 @@ function MakoSettings({
           {layer === "vkbasalt" && (
             <>
               <div style={{ ...C.dim, margin: "8px 0 4px" }}>Ефекти (порядок — як вмикаєш){effects.length ? `: ${effects.length}` : ""}</div>
-              <Focusable style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                {VKB_EFFECTS.map(([id, label]) => {
-                  const i = effects.indexOf(id);
-                  return (
-                    <FButton
-                      key={id}
-                      onClick={() => toggleEffect(id)}
-                      style={{
-                        flex: "1 1 30%", minWidth: 0, padding: "6px 2px", borderRadius: "10px", fontSize: "12px", fontWeight: 700,
-                        background: i >= 0 ? C.accent : C.pill, color: i >= 0 ? "#fff" : "#dfe6ef",
-                      }}
-                    >
-                      {i >= 0 ? `${i + 1}. ` : ""}{label}
-                    </FButton>
-                  );
-                })}
+              {/* ряди по три: вліво / вправо — у ряду, вгору / вниз — на ефект над / під поточним */}
+              <Focusable style={{ display: "flex", flexDirection: "column", gap: "6px" }} flow-children="vertical">
+                {Array.from({ length: Math.ceil(VKB_EFFECTS.length / 3) }, (_, r) => VKB_EFFECTS.slice(r * 3, r * 3 + 3)).map((row, r) => (
+                  <Focusable key={r} style={{ display: "flex", gap: "6px" }} flow-children="horizontal" navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}>
+                    {row.map(([id, label]) => {
+                      const i = effects.indexOf(id);
+                      return (
+                        <FButton
+                          key={id}
+                          onClick={() => toggleEffect(id)}
+                          style={{
+                            flex: "1 1 0", minWidth: 0, padding: "6px 2px", borderRadius: "10px", fontSize: "12px", fontWeight: 700,
+                            background: i >= 0 ? C.accent : C.pill, color: i >= 0 ? "#fff" : "#dfe6ef",
+                          }}
+                        >
+                          {i >= 0 ? `${i + 1}. ` : ""}{label}
+                        </FButton>
+                      );
+                    })}
+                  </Focusable>
+                ))}
               </Focusable>
               {effects.filter((e) => e.startsWith("custom/")).length > 0 && <Note>Власні: {effects.filter((e) => e.startsWith("custom/")).join(", ")}</Note>}
               {P("Різкість", [{ id: "none", label: "Немає" }, { id: "cas", label: "CAS" }, { id: "dls", label: "DLS" }],
@@ -1539,9 +1700,11 @@ function MakoSettings({
         <>
           {S("base_fps_cap", "Ліміт справжніх кадрів", 0, 120, 1, {
             fmt: (v) => (v ? `${v} FPS` : "вимк."),
-            disabled: cfg.frame_generation_enabled === false || (cfg.adaptive && cfg.adaptive_auto_base_fps_cap !== false) || fractional,
+            disabled: capByAutofps || cfg.frame_generation_enabled === false || (cfg.adaptive && cfg.adaptive_auto_base_fps_cap !== false) || fractional,
             patch: (v) => ({ base_fps_cap: v, adaptive_fractional_real_frame_priority: "auto", dynamic_cadence_recovery: false }),
-            description: "Під час гри сюди пише свій ліміт AutoFPS і після гри повертає. Вручну не змінюй",
+            description: capByAutofps
+              ? "Зараз цей ліміт веде AutoFPS (ліміт FPS гри) — після гри він поверне як було"
+              : "Під час гри сюди пише свій ліміт AutoFPS і після гри повертає. Вручну не змінюй",
           })}
           {T("frame_generation_refresh_threshold", "Пауза генерації на низькій частоті", "Не генерувати, коли частота екрана нижча за поріг", {
             patch: (v) => ({ frame_generation_refresh_threshold: v ? 60 : 0 }),
@@ -1570,9 +1733,10 @@ function MakoSettings({
   );
 }
 
-function MakoTab() {
+function MakoTab({ st }: { st: Status }) {
   const appid = useSelected();
   const [info, setInfo] = useState<MakoInfo | null>(null);
+  const [infoErr, setInfoErr] = useState("");
   const [inst, setInst] = useState<MakoInstall | null>(null);
   const [profile, setProfile] = useState("mako");
   const [profLabel, setProfLabel] = useState("Default");
@@ -1603,8 +1767,15 @@ function MakoTab() {
       setResp(null);
     }
   };
+  const loadInfo = (force = false) =>
+    makoStatus(force)
+      .then((r) => {
+        setInfo(r);
+        setInfoErr("");
+      })
+      .catch((e) => setInfoErr(errText(e)));
   useEffect(() => {
-    makoStatus(false).then(setInfo).catch(() => setInfo(null));
+    loadInfo();
   }, []);
   useEffect(() => {
     loadCfg();
@@ -1651,31 +1822,39 @@ function MakoTab() {
       // Decky сам покаже вікно підтвердження, завантажить (перевірить sha256) і встановить
       await deckyBackend().call("utilities/install_plugin", info.url, MAKO, info.latest, info.sha256 || "", update ? 2 : 0);
     } catch (e) {
-      toaster.toast({ title: "MAKO", body: `Не вдалося: ${String(e)}` });
+      toastErr(e, "MAKO");
+    } finally {
+      setBusy("");
     }
-    setBusy("");
   };
 
   const toggleGame = async (on: boolean) => {
-    if (appid === null) return;
-    let launcher = MAKO_RUN;
+    if (appid === null || busy) return;
+    setBusy(on ? "Вмикаю MAKO…" : "Вимикаю MAKO…");
     try {
-      const lo = await makoCall<{ launch_option?: string }>("get_launch_option");
-      const m = (lo?.launch_option ?? "").match(/^(\S*mako-run)\b/);
-      if (m) launcher = m[1];                    // той самий запис, що ставить сам MAKO
-    } catch {
-      /* MAKO не відповів — стандартний шлях */
-    }
-    const cur = await readLaunchOptions(appid);
-    const ok = await writeOpts(appid, on ? addWrapper(cur, launcher) : removeFgLaunchers(cur));
-    if (ok) {
-      if (on) {
-        await setGameEnabled(appid, true);
-        await setSetting("fg_tool", "mako");
+      let launcher = MAKO_RUN;
+      try {
+        const lo = await makoCall<{ launch_option?: string }>("get_launch_option");
+        const m = (lo?.launch_option ?? "").match(/^(\S*mako-run)\b/);
+        if (m) launcher = m[1];                    // той самий запис, що ставить сам MAKO
+      } catch {
+        /* MAKO не відповів — стандартний шлях */
       }
-      toaster.toast({ title: "AutoFPS", body: on ? "MAKO + AutoFPS — з наступного запуску гри" : "MAKO для цієї гри вимкнено" });
+      const cur = await readLaunchOptions(appid);
+      const ok = await writeOpts(appid, on ? addWrapper(cur, launcher) : removeFgLaunchers(cur));
+      if (ok) {
+        if (on) {
+          await setGameEnabled(appid, true);
+          await setSetting("fg_tool", "mako");
+        }
+        toaster.toast({ title: "AutoFPS", body: on ? "MAKO + AutoFPS — з наступного запуску гри" : "MAKO для цієї гри вимкнено" });
+      }
+    } catch (e) {
+      toastErr(e);
+    } finally {
+      setBusy("");
+      reloadOpts();
     }
-    reloadOpts();
   };
 
   const notInstalled = info && !info.installed;
@@ -1685,16 +1864,29 @@ function MakoTab() {
       <PanelSection>
         <div style={C.card}>
           <div style={{ fontSize: "13px", fontWeight: 600 }}>
-            {notInstalled ? "MAKO не встановлено" : `MAKO ${info?.plugin ?? "…"}${info?.update ? ` · доступна ${info.latest}` : ""}`}
+            {notInstalled ? "MAKO не встановлено" : !info && infoErr ? "MAKO: стан не перевірено" : `MAKO ${info?.plugin ?? "…"}${info?.update ? ` · доступна ${info.latest}` : ""}`}
           </div>
           <div style={C.dim}>
             {notInstalled
               ? "Генерація кадрів MAKO для SteamOS: більше кадрів на екрані"
-              : rendererOld
-                ? `Рендерер ${inst?.installed_engine_version ?? "?"} — потрібно ${inst?.expected_engine_version}`
-                : info?.update ? "Налаштування й профілі збережуться" : `Рендерер ${inst?.installed_engine_version ?? info?.renderer ?? "?"} · актуальна версія`}
+              : !info && infoErr
+                ? `AutoFPS не зміг перевірити MAKO: ${infoErr}`
+                : !info
+                  ? "Перевіряю…"
+                  : rendererOld
+                    ? `Рендерер ${inst?.installed_engine_version ?? "?"} — потрібно ${inst?.expected_engine_version}`
+                    : info.update
+                      ? "Налаштування й профілі збережуться"
+                      : info.check_error
+                        ? `Нові версії не перевірено: ${info.check_error}`
+                        : `Рендерер ${inst?.installed_engine_version ?? info.renderer ?? "невідомий"} · актуальна версія`}
           </div>
         </div>
+        {!info && infoErr && (
+          <PanelSectionRow>
+            <ActionButton onClick={() => loadInfo(true)}>Повторити</ActionButton>
+          </PanelSectionRow>
+        )}
         {(notInstalled || info?.update) && info?.url && !info.sha256 && (
           <Note>GitHub не дав контрольну суму релізу, тому AutoFPS його не ставить — онови MAKO через магазин Decky</Note>
         )}
@@ -1713,12 +1905,13 @@ function MakoTab() {
                 setBusy("Встановлюю рендерер MAKO…");
                 try {
                   const r = await makoCall<{ success: boolean; message?: string; error?: string }>("install_mako");
-                  toaster.toast({ title: "MAKO", body: r.success ? r.message ?? "Рендерер встановлено" : `Не вдалося: ${r.error}` });
+                  toaster.toast({ title: "MAKO", body: r?.success ? r.message ?? "Рендерер встановлено" : `Не вдалося: ${r?.error ?? "MAKO не відповів"}` });
                 } catch (e) {
-                  toaster.toast({ title: "MAKO", body: String(e) });
+                  toastErr(e, "MAKO");
+                } finally {
+                  setBusy("");
+                  loadCfg();
                 }
-                setBusy("");
-                loadCfg();
               }}
             >
               {busy || "Встановити рендерер MAKO"}
@@ -1735,14 +1928,20 @@ function MakoTab() {
               label="MAKO + AutoFPS"
               description={hasMako(opts) ? "Параметри запуску: " + opts : "Додасть MAKO й AutoFPS у параметри запуску гри. З наступного запуску"}
               checked={hasMako(opts)}
-              disabled={!!notInstalled}
+              disabled={!!notInstalled || !!busy}
               onChange={toggleGame}
             />
           </PanelSectionRow>
         )}
+        {appid !== null && opts !== null && <MakoRunWarning appid={appid} opts={opts} reload={reloadOpts} />}
       </PanelSection>
 
-      {cfg && <MakoSettings cfg={cfg} resp={resp!} profile={profile} profLabel={profLabel} editMode={editMode} setEditMode={setEditMode} set={set} slide={slide} reload={loadCfg} />}
+      {cfg && (
+        <MakoSettings
+          cfg={cfg} resp={resp!} profile={profile} profLabel={profLabel} editMode={editMode} setEditMode={setEditMode}
+          set={set} slide={slide} reload={loadCfg} noDeck={st.settings.no_deck_mode ?? true} capByAutofps={st.limit_via === "mako"}
+        />
+      )}
       {err && !notInstalled && <Note>{err}</Note>}
     </>
   );
@@ -1779,9 +1978,9 @@ function GameResolution({ nativeH }: { nativeH: number }) {
         value={sel}
         onPick={async (v) => {
           try {
-            SteamClient.Apps.SetAppResolutionOverride(appid, v);
-            await setGameResolution(appid, v);
+            await Promise.resolve(SteamClient.Apps.SetAppResolutionOverride(appid, v));   // може бути проміс
             setRes(v);
+            await setGameResolution(appid, v);
           } catch (e) {
             toaster.toast({ title: "AutoFPS", body: `Steam не змінив роздільність: ${String(e)}` });
           }
@@ -1794,11 +1993,16 @@ function GameResolution({ nativeH }: { nativeH: number }) {
 
 function HealthPanel({ appid }: { appid: string | null }) {
   const [items, setItems] = useState<HealthItem[] | null>(null);
+  const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const run = async () => {
     setBusy(true);
     try {
-      setItems(await health(appid));
+      const r = await health(appid);
+      setItems(Array.isArray(r) ? r : []);
+      setErr("");
+    } catch (e) {
+      setErr(errText(e));                                // старі результати лишаються
     } finally {
       setBusy(false);
     }
@@ -1809,7 +2013,8 @@ function HealthPanel({ appid }: { appid: string | null }) {
   const bad = (items ?? []).filter((i) => i.level !== "ok");
   return (
     <PanelSection title="Самоперевірка">
-      {items && bad.length === 0 && <Note>✓ Усе гаразд ({items.length} перевірок)</Note>}
+      {err && <Note><span style={{ color: C.warn }}>Самоперевірка не вдалася: {err}</span></Note>}
+      {items && !err && bad.length === 0 && <Note>✓ Усе гаразд ({items.length} перевірок)</Note>}
       {bad.map((it) => (
         <div key={it.id} style={{ ...C.card, marginBottom: "6px" }}>
           <div style={{ fontSize: "13px", color: it.level === "error" ? "#ff6b6b" : C.warn }}>{it.title}</div>
@@ -1818,8 +2023,8 @@ function HealthPanel({ appid }: { appid: string | null }) {
             <ActionButton
               disabled={busy}
               onClick={async () => {
-                const r = await healthFix(it.fix!);
-                toaster.toast({ title: "AutoFPS", body: r.message });
+                const r = await safe(() => healthFix(it.fix!));
+                if (r) toaster.toast({ title: "AutoFPS", body: r.message });
                 run();
               }}
             >
@@ -1860,7 +2065,7 @@ function SoundSection() {
               setBusy(true);
               try {
                 const r = await setSpeakerBoost(Number(id));
-                setBoost(r.boost);
+                if (typeof r?.boost === "number") setBoost(r.boost);
                 toaster.toast({ title: "AutoFPS", body: r.ok ? (r.boost ? `Динаміки +${r.boost} дБ` : "Підсилення вимкнено") : `Не вдалося: ${r.error}` });
               } catch (e) {
                 toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e)}` });
@@ -1885,10 +2090,14 @@ function SoundSection() {
             disabled={busy}
             onChange={async (v: boolean) => {
               setBusy(true);
-              const r = await setSpeakersAwake(v);
-              if (r.ok) setAwake(!!r.on);
-              else toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${r.error}` });
-              setBusy(false);
+              try {
+                const r = must(await setSpeakersAwake(v));
+                setAwake(!!r.on);
+              } catch (e) {
+                toastErr(e);
+              } finally {
+                setBusy(false);
+              }
             }}
           />
         </PanelSectionRow>
@@ -1899,9 +2108,14 @@ function SoundSection() {
           description="Якщо звук хрипить чи зник (напр. після сну). Лише коли гра закрита"
           onClick={async () => {
             setBusy(true);
-            const r = await restartAudio();
-            toaster.toast({ title: "AutoFPS", body: r.ok ? "Звук перезапущено" : `Не вдалося: ${r.error}` });
-            setBusy(false);
+            try {
+              must(await restartAudio());
+              toaster.toast({ title: "AutoFPS", body: "Звук перезапущено" });
+            } catch (e) {
+              toastErr(e);
+            } finally {
+              setBusy(false);
+            }
           }}
         >
           Перезапустити звук
@@ -1913,18 +2127,20 @@ function SoundSection() {
 
 
 
-/** «Повернути всі ігри як було» — перед видаленням AutoFPS (два натискання). */
+/** «Повернути всі ігри як було» (два натискання): лише файли ігор; повне прибирання — «Підготувати до видалення». */
 function RevertAllButton() {
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [res, setRes] = useState<RevertResp | null>(null);
   const t = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(t.current), []);
   return (
+    <>
     <PanelSectionRow>
       <ActionButton
         danger
         disabled={busy}
-        description="Прибирає з усіх ігор те, що туди додав AutoFPS: FSR 4 Lite, твіки Unreal і Unity, пропуск заставок, 1440×900 тихого режиму. Графіка кожної гри стане оригінальною з її наступного запуску. Запущену гру пропускає. Налаштування AutoFPS лишаються"
+        description="Прибирає з усіх ігор те, що туди додав AutoFPS: FSR 4 Lite, твіки Unreal і Unity, пропуск заставок, 1440×900 тихого режиму. Графіка незапущених ігор стає оригінальною одразу, запущеної — після того, як її закриєш. Налаштування AutoFPS лишаються. Перед видаленням плагіна — краще «Підготувати до видалення» нижче"
         onClick={async () => {
           if (!armed) {
             setArmed(true);
@@ -1936,39 +2152,69 @@ function RevertAllButton() {
           setBusy(true);
           try {
             const r = await revertAll();
+            if (!r || typeof r !== "object") throw new Error("бекенд не відповів");
+            setRes(r);
             toaster.toast({
               title: "AutoFPS: ігри повернуто",
-              body: `Змін прибрано: ${r.done}.` + (r.skipped.length ? ` Пропущено: ${r.skipped.join(", ")}.` : "") +
-                (r.errors.length ? ` Помилки: ${r.errors.join("; ")}` : " Графіка — з наступного запуску кожної гри"),
+              body: `Змін прибрано: ${r.done ?? 0}.` + (r.skipped?.length ? ` Пропущено: ${r.skipped.length}.` : "") +
+                (r.errors?.length ? ` Помилок: ${r.errors.length} — подробиці у «Сервіс»` : ""),
             });
           } catch (e) {
-            toaster.toast({ title: "AutoFPS", body: `Не вдалося: ${String(e)}` });
+            toastErr(e);
           } finally {
             setBusy(false);
           }
         }}
       >
-        {busy ? "Повертаю…" : armed ? "⚠ Точно? Натисни ще раз" : "Повернути всі ігри як було (перед видаленням)"}
+        {busy ? "Повертаю…" : armed ? "⚠ Точно? Натисни ще раз" : "Повернути всі ігри як було"}
       </ActionButton>
     </PanelSectionRow>
+    {res && (
+      <div style={{ ...C.card, marginBottom: "6px" }} data-testid="revert-summary">
+        {(res.done_list ?? []).map((d, i) => (
+          <div key={`d${i}`} style={{ ...C.dim, color: C.ok }}>✓ {d}</div>
+        ))}
+        {!res.done_list?.length && <div style={C.dim}>Змін прибрано: {res.done ?? 0}</div>}
+        {(res.skipped ?? []).map((d, i) => (
+          <div key={`s${i}`} style={C.dim}>• Пропущено: {d}</div>
+        ))}
+        {(res.errors ?? []).map((d, i) => (
+          <div key={`e${i}`} style={{ ...C.dim, color: C.warn }}>⚠ {d}</div>
+        ))}
+      </div>
+    )}
+    </>
   );
 }
 
-function UpdatesSection() {
+function UpdatesSection({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<boolean> }) {
   const [info, setInfo] = useState<UpdInfo | null>(null);
   const [busy, setBusy] = useState("");
+  const [ver, setVer] = useState<PluginVer | null>(null);
+  useEffect(() => {
+    pluginVersion().then(setVer).catch(() => setVer(null));
+  }, []);
+  const test = st.settings.update_channel === "test";
   const check = async () => {
     setBusy("Перевіряю…");
     try {
       setInfo(await checkUpdates());
     } catch (e) {
-      toaster.toast({ title: "AutoFPS", body: `Не вдалося перевірити: ${String(e)}` });
+      toaster.toast({ title: "AutoFPS", body: `Не вдалося перевірити: ${errText(e)}` });
+    } finally {
+      setBusy("");
     }
-    setBusy("");
   };
   const deckyInstall = async (url: string, name: string, ver: string, sha: string) => {
-    // Decky сам покаже вікно підтвердження, завантажить (перевірить sha256) і встановить
-    await deckyBackend().call("utilities/install_plugin", url, name, ver, sha, 2);
+    setBusy(`Decky встановлює ${name}…`);
+    try {
+      // Decky сам покаже вікно підтвердження, завантажить (перевірить sha256) і встановить
+      await deckyBackend().call("utilities/install_plugin", url, name, ver, sha, 2);
+    } catch (e) {
+      toastErr(e);
+    } finally {
+      setBusy("");
+    }
   };
   const a = info?.autofps;
   const m = info?.mako;
@@ -1983,6 +2229,24 @@ function UpdatesSection() {
   );
   return (
     <PanelSection title="Оновлення">
+      <div style={C.card} data-testid="plugin-version">
+        <div style={{ fontSize: "13px", fontWeight: 700 }}>
+          AutoFPS {ver ? withBuild(ver.version, ver.build) : "…"}
+        </div>
+        <div style={C.dim}>{test ? "Отримую тестові збірки з main (можуть бути нестабільні)" : "Отримую лише стабільні релізи"}</div>
+      </div>
+      <AToggle
+        label="Тестові збірки"
+        description="Оновлюватися й на проміжні збірки з гілки main: нове раніше, але можливі помилки. Вимкнеш — лише стабільні релізи (зі збірки, новішої за стабільну, назад AutoFPS не відкочує)"
+        checked={test}
+        disabled={!!busy}
+        onChange={async (v) => {
+          if (await update("update_channel", v ? "test" : "stable")) {
+            setInfo(null);
+            setVer((x) => (x ? { ...x, channel: v ? "test" : "stable" } : x));
+          }
+        }}
+      />
       <PanelSectionRow>
         <ActionButton disabled={!!busy} onClick={check}>
           {busy || "Перевірити оновлення"}
@@ -1993,13 +2257,17 @@ function UpdatesSection() {
           {info.error && <Note>Не вдалося: {info.error}</Note>}
           {a && row("AutoFPS", withBuild(a.current, a.current_build), withBuild(a.latest, a.latest_build), a.update, a.error)}
           {m && row("MAKO", m.plugin, m.latest, !!m.update, m.check_error)}
-          {h && row("FSR 4 Lite + OptiScaler", h.installed ?? "не завантажено", h.latest, !!h.update, h.check_error)}
+          {h && row("FSR 4 Lite + OptiScaler", h.installed ? `${h.installed}${h.installed_verified === false ? " (не перевірена)" : ""}` : "не завантажено", h.latest, !!h.update, h.check_error)}
         </div>
       )}
       {a?.update && a.url && (
         <PanelSectionRow>
-          <ActionButton disabled={!!busy || !a.sha256} onClick={() => deckyInstall(a.url, "AutoFPS", a.latest!, a.sha256)}>
-            Оновити AutoFPS до {a.latest}
+          <ActionButton
+            disabled={!!busy || !a.sha256}
+            description={!a.sha256 ? "GitHub не дав контрольну суму — AutoFPS такий реліз не ставить" : a.prerelease ? "Тестова збірка" : undefined}
+            onClick={() => deckyInstall(a.url, "AutoFPS", withBuild(a.latest, a.latest_build) ?? a.latest!, a.sha256)}
+          >
+            Оновити AutoFPS до {withBuild(a.latest, a.latest_build)}
           </ActionButton>
         </PanelSectionRow>
       )}
@@ -2014,26 +2282,38 @@ function UpdatesSection() {
         <PanelSectionRow>
           <ActionButton
             disabled={!!busy}
+            danger={h.verified === false}
+            description={
+              h.verified === false
+                ? `AutoFPS ще не перевірив цю версію${h.verified_version ? ` (перевірена — ${h.verified_version})` : ""}: можливі падіння чи артефакти — оновлюй, лише якщо готовий перевірити сам`
+                : undefined
+            }
             onClick={async () => {
               setBusy("Завантажую FSR 4 Lite (~300 МБ)…");
-              const r = await hlxUpdate();
-              toaster.toast({ title: "AutoFPS", body: r.ok ? `FSR 4 Lite ${r.version}: ігри оновляться при наступному запуску` : `Не вдалося: ${r.error}` });
-              setBusy("");
+              try {
+                const r = must(await hlxUpdate());
+                toaster.toast({ title: "AutoFPS", body: `FSR 4 Lite ${r.version}: ігри оновляться при наступному запуску` });
+              } catch (e) {
+                toastErr(e);
+              } finally {
+                setBusy("");
+              }
               check();
             }}
           >
-            Оновити FSR 4 Lite до {h.latest}
+            {busy === "Завантажую FSR 4 Lite (~300 МБ)…" ? busy : `Оновити FSR 4 Lite до ${h.latest}`}
             {h.verified === false ? " (ще не перевірена AutoFPS)" : ""}
           </ActionButton>
         </PanelSectionRow>
       )}
-      {info && !a?.update && !m?.update && !h?.update && !info.error && <Note>✓ Усе актуальне</Note>}
+      {info && !a?.update && !m?.update && !h?.update && !info.error && !a?.error && <Note>✓ Усе актуальне</Note>}
+      {a && !a.latest && !a.error && <Note>Стабільних релізів AutoFPS на GitHub ще немає{test ? "" : " — увімкни «Тестові збірки», щоб отримувати збірки з main"}</Note>}
     </PanelSection>
   );
 }
 
 /** Режим: керування, живлення, тихий режим, енергія, телевізор, звук. */
-function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
+function ModeTab({ st, update }: { st: Status; update: Upd }) {
   const s = st.settings;
   const ac = !!st.power?.ac;
   const other: keyof Settings = ac ? "bat_mode" : "ac_mode";
@@ -2160,7 +2440,7 @@ function ModeTab({ st, update }: { st: Status; update: (k: keyof Settings, v: un
 }
 
 /** Графіка: загальні налаштування графіки ігор і вибрана гра. */
-function GfxTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
+function GfxTab({ st, update }: { st: Status; update: Upd }) {
   const s = st.settings;
   const sel = useSelected();     // гра, вибрана вище (GamePicker) — на неї й діють кнопки
   return (
@@ -2187,10 +2467,12 @@ function GfxTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unk
         <PanelSectionRow>
           <ActionButton
             description={`${sel !== null ? gameTitle(sel) : "Вибрана гра"}: графіка, яку змінював AutoFPS, і твіки Unreal / Unity — як до нього. З наступного запуску`}
-            onClick={async () => {
-              const ok = await restoreOriginal(sel !== null ? String(sel) : undefined);
-              toaster.toast({ title: "AutoFPS", body: ok ? "Оригінальні налаштування гри повернуться при наступному запуску" : "Цю гру ще не запускали з AutoFPS" });
-            }}
+            onClick={() =>
+              safe(async () => {
+                const ok = await restoreOriginal(sel !== null ? String(sel) : undefined);
+                toaster.toast({ title: "AutoFPS", body: ok ? "Оригінальні налаштування гри повернуться при наступному запуску" : "Цю гру ще не запускали з AutoFPS" });
+              })
+            }
           >
             Повернути оригінальну графіку гри
           </ActionButton>
@@ -2199,10 +2481,12 @@ function GfxTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unk
           <PanelSectionRow>
             <ActionButton
               description={`${gameTitle(sel)}: підбір графіки почнеться з нуля — від того, що зараз стоїть у меню гри. З наступного запуску`}
-              onClick={async () => {
-                const r = await retune(String(sel));
-                toaster.toast({ title: "AutoFPS", body: r.message });
-              }}
+              onClick={() =>
+                safe(async () => {
+                  const r = await retune(String(sel));
+                  toaster.toast({ title: "AutoFPS", body: r?.message ?? "Не вдалося" });
+                })
+              }
             >
               Підібрати графіку заново
             </ActionButton>
@@ -2214,11 +2498,10 @@ function GfxTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unk
 }
 
 /** Сервіс: оновлення, самоперевірка, прибирання, Xbox, діагностика, журнал дій. */
-function ServiceTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<void> }) {
-  void update;
+function ServiceTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<boolean> }) {
   return (
     <>
-      <UpdatesSection />
+      <UpdatesSection st={st} update={update} />
       <HealthPanel appid={st.appid ?? st.tune?.appid ?? null} />
       <CleanupSection gameRunning={!!st.appid} />
       <NexusSection />
@@ -2226,19 +2509,22 @@ function ServiceTab({ st, update }: { st: Status; update: (k: keyof Settings, v:
         <PanelSectionRow>
           <ActionButton
             description="Стан пристрою й журнали AutoFPS — у файл ~/autofps-diagnostics.txt, щоб надіслати разом з описом проблеми"
-            onClick={async () => {
-              const r = await collectDiagnostics();
-              toaster.toast({ title: "AutoFPS", body: r.ok ? `Збережено ${r.path}` : `Не вдалося: ${r.error}` });
-            }}
+            onClick={() =>
+              safe(async () => {
+                const r = must(await collectDiagnostics());
+                toaster.toast({ title: "AutoFPS", body: `Збережено ${r.path}` });
+              })
+            }
           >
             Зібрати діагностику
           </ActionButton>
         </PanelSectionRow>
         <RevertAllButton />
       </PanelSection>
-      {st.events.length > 0 && (
+      <UninstallSection gameRunning={!!st.appid} />
+      {(st.events?.length ?? 0) > 0 && (
         <PanelSection title="Останні дії">
-          {st.events.slice(0, 4).map((e, i) => (
+          {(st.events ?? []).slice(0, 4).map((e, i) => (
             <div key={`${e.t}-${i}`} style={{ padding: "2px 0 6px" }}>
               <div style={{ fontSize: "12px" }}>
                 {hhmm(e.t)} · {e.title.replace(/^AutoFPS:?\s*/, "")}
@@ -2348,8 +2634,56 @@ function useGamepadScroll(root: { current: HTMLDivElement | null }, ready: boole
 
 // ------------------------------------------------------------------ панель
 
+/** Скільки чекати бекенд, перш ніж сказати «не відповідає» (мс). */
+const BACKEND_TIMEOUT = 10000;
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = window.setTimeout(() => reject(new Error("бекенд не відповідає")), ms);
+    p.then(
+      (v) => {
+        window.clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        window.clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
+
+/** Відповідь get_status непридатна для меню → текст помилки (інакше ""). */
+function statusError(s: unknown): string {
+  if (!s || typeof s !== "object") return "бекенд не повернув стан";
+  const o = s as Partial<Status>;
+  if (o.error) return String(o.error);
+  if (!o.settings || typeof o.settings !== "object" || !o.device || typeof o.device !== "object") return "бекенд повернув неповний стан";
+  return "";
+}
+
+function BackendBanner({ err, down, onRetry }: { err: string; down: boolean; onRetry: () => void }) {
+  return (
+    <div style={{ ...C.card, borderLeft: `3px solid ${down ? "#ff6b6b" : C.warn}` }} data-testid="backend-banner">
+      <div style={{ fontSize: "13px", fontWeight: 700, color: down ? "#ff6b6b" : C.warn }}>
+        {down ? "Бекенд AutoFPS не відповідає" : "AutoFPS: помилка бекенда"}
+      </div>
+      <div style={C.dim}>
+        {down
+          ? "Перезапусти Decky: ⚙ Decky → Загальне → «Перезапустити Decky» (або перезавантаж консоль). Якщо не допоможе — збери діагностику й опиши проблему на GitHub"
+          : "Показую останній відомий стан."}
+        {err ? ` Причина: ${err}` : ""}
+      </div>
+      <ActionButton onClick={onRetry}>Повторити</ActionButton>
+    </div>
+  );
+}
+
 function Content() {
   const [st, setSt] = useState<Status | null>(null);
+  const [err, setErr] = useState("");
+  const [down, setDown] = useState(false);              // бекенд не відповідає довше за BACKEND_TIMEOUT
+  const [retry, setRetry] = useState(0);
   const [tab, setTabState] = useState(lastTab);
   const visible = useQuickAccessVisible();
   const rootRef = useRef<HTMLDivElement>(null);
@@ -2368,16 +2702,32 @@ function Content() {
   useEffect(() => {
     if (!visible) return; // меню закрите — нічого не опитуємо
     let alive = true;
+    let inflight = false;
+    let lastOk = Date.now();                             // від відкриття меню / останньої вдалої відповіді
     const poll = async () => {
+      if (inflight) return;                              // попередній запит ще висить — не множимо
+      inflight = true;
       try {
-        const s = await getStatus(runningAppId() ?? lastSelected);
-        const j = JSON.stringify(s);
-        if (alive && j !== lastJson.current) {
-          lastJson.current = j;
-          setSt(s);
+        const s = await withTimeout(getStatus(runningAppId() ?? lastSelected), BACKEND_TIMEOUT);
+        if (!alive) return;
+        const bad = statusError(s);
+        if (bad) {
+          setErr(bad);                                   // попередній стан лишається — меню не падає
+        } else {
+          lastOk = Date.now();
+          setErr("");
+          setDown(false);
+          const j = JSON.stringify(s);
+          if (j !== lastJson.current) {
+            lastJson.current = j;
+            setSt(s);
+          }
         }
-      } catch {
-        /* бекенд ще стартує */
+      } catch (e) {
+        if (alive) setErr(errText(e));
+      } finally {
+        inflight = false;
+        if (alive && Date.now() - lastOk >= BACKEND_TIMEOUT) setDown(true);
       }
     };
     poll();
@@ -2386,31 +2736,58 @@ function Content() {
       alive = false;
       clearInterval(id);
     };
-  }, [visible]);
+  }, [visible, retry]);
 
   useGamepadScroll(rootRef, !!st);
+  const again = () => {
+    setErr("");
+    setDown(false);
+    setRetry((n) => n + 1);
+  };
   if (!st) {
     return (
       <PanelSection>
-        <PanelSectionRow>
-          <Field label="Завантаження…" />
-        </PanelSectionRow>
+        {down ? (
+          <BackendBanner err={err} down onRetry={again} />
+        ) : err ? (
+          <BackendBanner err={err} down={false} onRetry={again} />
+        ) : (
+          <PanelSectionRow>
+            <Field label="Завантаження…" />
+          </PanelSectionRow>
+        )}
       </PanelSection>
     );
   }
-  const update = async (key: keyof Settings, value: unknown) => {
-    await setSetting(key, value);
+  const update = async (key: keyof Settings, value: unknown): Promise<boolean> => {
+    let ok = false;
+    try {
+      ok = (await setSetting(key, value)) !== false;
+    } catch (e) {
+      toastErr(e);
+      return false;
+    }
+    if (!ok) {
+      toaster.toast({ title: "AutoFPS", body: "Налаштування не збережено — бекенд його не прийняв" });
+      return false;
+    }
     setSt((cur) => (cur ? { ...cur, settings: { ...cur.settings, [key]: value } as Settings } : cur));
+    return true;
   };
   return (
     <div ref={rootRef} style={{ paddingBottom: "28px" }}>
+      {(err || down) && (
+        <PanelSection>
+          <BackendBanner err={err} down={down} onRetry={again} />
+        </PanelSection>
+      )}
       <PanelSection>
         <TabBar tab={tab} setTab={setTab} />
       </PanelSection>
       {tab === "game" && <GameTab st={st} update={update} />}
       {tab === "fsr" && <FsrTab />}
-      {tab === "mako" && <MakoTab />}
-      {(tab === "mode" || tab === "more") && <ModeTab st={st} update={update} />}
+      {tab === "mako" && <MakoTab st={st} />}
+      {tab === "mode" && <ModeTab st={st} update={update} />}
       {tab === "gfx" && <GfxTab st={st} update={update} />}
       {tab === "svc" && <ServiceTab st={st} update={update} />}
     </div>
@@ -2418,6 +2795,8 @@ function Content() {
 }
 
 export default definePlugin(() => {
+  life.alive = true;
+  life.prepared = false;
   // Сповіщення від бекенда показуємо навіть коли меню плагіна закрите
   const onToast = (title: string, body: string) => toaster.toast({ title, body });
   addEventListener<[string, string]>("autofps_toast", onToast);
@@ -2466,21 +2845,25 @@ export default definePlugin(() => {
     });
   const onMakoCapRestore = (data: { recs?: Record<string, CapRec> } | null) =>
     serial(async () => {
-      const recs = Object.values(data?.recs ?? {});
-      if (!recs.length) return;
       let ok = true;
-      for (const rec of recs) {
-        try {
-          const cfg = await makoCall<{ config?: Record<string, unknown> }>("get_profile_config", rec.profile, rec.mode);
-          // гравець сам змінив ліміт у MAKO — не чіпаємо
-          if (Number(cfg?.config?.base_fps_cap ?? 0) === Number(rec.ours)) {
-            await makoCall("update_profile_config_fields", rec.profile, { base_fps_cap: Number(rec.orig) || 0 }, rec.mode);
+      try {
+        const recs = Object.values(data?.recs ?? {});
+        if (!recs.length) return;
+        for (const rec of recs) {
+          try {
+            const cfg = await makoCall<{ config?: Record<string, unknown> }>("get_profile_config", rec.profile, rec.mode);
+            // гравець сам змінив ліміт у MAKO — не чіпаємо
+            if (Number(cfg?.config?.base_fps_cap ?? 0) === Number(rec.ours)) {
+              await makoCall("update_profile_config_fields", rec.profile, { base_fps_cap: Number(rec.orig) || 0 }, rec.mode);
+            }
+          } catch {
+            ok = false;                        // MAKO недоступний — спробуємо при наступному старті
           }
-        } catch {
-          ok = false;                        // MAKO недоступний — спробуємо при наступному старті
         }
+        if (ok) await makoCapCleared().catch(() => false);
+      } finally {
+        capRestored(ok);                       // «Підготувати до видалення» чекає саме на це
       }
-      if (ok) await makoCapCleared();
     });
   addEventListener<[{ appid: string; cap: number; ac: boolean }]>("autofps_mako_cap", onMakoCap);
   addEventListener<[{ recs?: Record<string, CapRec> } | null]>("autofps_mako_cap_restore", onMakoCapRestore);
@@ -2513,6 +2896,7 @@ export default definePlugin(() => {
   let seenSince: Record<number, number> = {};
   let lastRunning: number | null = null;
   const watch = window.setInterval(async () => {
+    if (!life.alive) return;
     const running = runningAppId();
     if (running !== lastRunning) {
       lastRunning = running;
@@ -2544,23 +2928,40 @@ export default definePlugin(() => {
   // Телевізор: у момент підключення — роздільність ігор 16:9, при відключенні — назад 16:10
   let dockKey: string | null = null;
   let tvSize: [number, number] | null = null;
+  let tvNative: [number, number] | null = null;          // рідна роздільність телевізора — до неї повертаємо
+  let tvSet = false;                                     // AutoFPS змінював внутрішню роздільність gamescope
   const applySystemRes = () => {
-    if (!tvSize) return;
+    if (!tvSize || !mayWrite()) return;
     try {
       SteamClient.System.DisplayManager?.SetGamescopeInternalResolution(tvSize[0], tvSize[1]);
+      tvSet = true;
     } catch {
       /* старий Steam без цієї функції */
     }
   };
-  const DOCK_PREV = "autofps_dock_prev";   // {appid: [було до ТВ, поставив AutoFPS]}
+  /** onDismount: внутрішня роздільність gamescope на телевізорі — знову рідна (не 1080p від AutoFPS). */
+  const resetSystemRes = () => {
+    if (!tvSet || !tvNative) return;
+    tvSet = false;
+    try {
+      SteamClient.System.DisplayManager?.SetGamescopeInternalResolution(tvNative[0], tvNative[1]);
+    } catch {
+      /* старий Steam без цієї функції */
+    }
+  };
+  // DOCK_PREV ({appid: [було до ТВ, поставив AutoFPS]}) — спільний з «Підготувати до видалення»
   const dockSync = async () => {
+    if (!mayWrite()) return;
     let d: DisplayState;
     try {
       d = await displayState();
     } catch {
       return;
     }
+    if (!mayWrite() || !d || typeof d !== "object") return;   // плагін вивантажили / бекенд дав не те
+    d = { ...d, games: d.games ?? {}, handheld: d.handheld ?? {} };
     tvSize = d.enabled && d.external && d.render ? d.render : null;
+    tvNative = d.external ? [d.external.w, d.external.h] : null;
     applySystemRes();
     const key = d.enabled && d.external ? `${d.external.connector}:${d.external.w}x${d.external.h}` : "";
     if (key === dockKey) return;
@@ -2584,6 +2985,7 @@ export default definePlugin(() => {
     };
     let n = 0;
     for (const [id, r0] of Object.entries(target)) {
+      if (!mayWrite()) return;                           // onDismount посеред циклу — далі не пишемо
       let r = r0;
       const ours = !!d.handheld[id] && d.handheld[id] !== "Default";   // роздільність, яку веде AutoFPS
       if (key) {
@@ -2631,7 +3033,7 @@ export default definePlugin(() => {
   // Тихий режим: вимогливі ігри — «Роздільність гри» 1440×900 (діє з наступного запуску)
   let quietBusy = false;
   const quietSync = async () => {
-    if (quietBusy) return;
+    if (quietBusy || !mayWrite()) return;
     quietBusy = true;
     try {
       const st = await quietResState();
@@ -2653,6 +3055,7 @@ export default definePlugin(() => {
       }
       const plan = planQuietRes(st.want, prev, cur);
       const failed: QuietOp[] = [];
+      if (!mayWrite()) return;
       for (const op of plan.ops) {
         try {
           // може повернути проміс — відхилений теж ловимо (гру видалено, Steam відмовив)
@@ -2706,6 +3109,13 @@ export default definePlugin(() => {
     content: <Content />,
     icon: <FaMagic />,
     onDismount() {
+      life.alive = false;                                // незавершені набір MAKO / ТВ / тихий режим більше не пишуть
+      resetSystemRes();
+      // ліміт справжніх кадрів, який AutoFPS поставив у MAKO, — назад (після перезапуску плагіна
+      // бекенд поставить його знову, якщо гра ще йде)
+      makoCapPending()
+        .then((r) => r && onMakoCapRestore(r))
+        .catch(() => undefined);
       removeEventListener("autofps_toast", onToast);
       removeEventListener("autofps_mako_cap", onMakoCap);
       removeEventListener("autofps_mako_cap_restore", onMakoCapRestore);

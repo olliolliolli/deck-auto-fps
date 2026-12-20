@@ -26,6 +26,9 @@ export function hasLsfg(options: string, launcher = ""): boolean {
   return LSFG_RE.test(` ${options} `);
 }
 
+/** Лише лаунчер MAKO (mako-run / mako-launch): MAKO видалено, а в параметрах запуску він лишився. */
+export const removeMakoRun = (o: string) => ` ${o} `.replace(/(\s)\S*mako-(?:run|launch)(?=\s)/g, "$1").replace(/\s+/g, " ").trim();
+
 const LSFG_RE_G = new RegExp(LSFG_RE.source, "g");
 /** Прибирає лаунчери генерації кадрів (Decky LSFG-VK, MAKO). */
 export function removeFgLaunchers(options: string): string {

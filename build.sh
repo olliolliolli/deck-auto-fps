@@ -7,7 +7,8 @@ if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install 
 npx tsc --noEmit -p .
 npm run build
 rm -rf out && mkdir -p out/AutoFPS
-cp -r dist plugin.json package.json main.py README.md LICENSE out/AutoFPS/
+cp -r dist plugin.json package.json main.py README.md LICENSE THIRD_PARTY_NOTICES.md out/AutoFPS/
+rm -f out/AutoFPS/dist/*.map            # карта коду для налагодження — у пакет не кладемо
 cp -r defaults/* out/AutoFPS/
 # номер збірки CI (BUILD=${{ github.run_number }}) — у package.json пакета: «Перевірити оновлення» порівнює й збірку
 if [ -n "${BUILD:-}" ]; then

@@ -5,7 +5,7 @@ export type Settings = {
   mode: string;
   bat_mode?: string;
   ac_mode?: string;
-  fg_tool?: "mako" | "none";
+  fg_tool?: "mako";
   auto_tdp?: "battery" | "always" | "off";
   autotune: boolean;
   no_deck_mode?: boolean;
@@ -21,6 +21,8 @@ export type Settings = {
   tv_max_height?: number;
   /** тихий режим (0.91): off | quiet | max_quiet */
   quiet?: "off" | "quiet" | "max_quiet";
+  /** оновлення AutoFPS (1.0): stable — лише стабільні релізи; test — ще й тестові збірки з main */
+  update_channel?: "stable" | "test";
 };
 
 export type Tune = {
@@ -33,9 +35,27 @@ export type Tune = {
   summary: string;
   bound?: "cpu" | "gpu" | null;
   gpu_load?: number | null;
+  target?: number | null;
+};
+
+export type Device = {
+  id: string;
+  label: string;
+  tiers: number[];
+  max_hz: number;
+  min_hz?: number;
+  quality_target: number;
+  /** рідна роздільність екрана; на невідомому пристрої може не прийти */
+  res?: [number, number];
+  vrr?: boolean;
+  /** зараз гра йде на телевізорі (профіль ТВ) */
+  tv?: boolean;
+  start_level?: number;
 };
 
 export type Status = {
+  /** get_status упав на бекенді — решти полів немає (1.0: меню не падає, показує плашку) */
+  error?: string;
   limit_live?: boolean | null;
   limit_note?: string;
   limit_via?: "mako" | "mango" | "gamescope" | null;
@@ -44,7 +64,7 @@ export type Status = {
   /** уроки падінь вибраної гри (0.92): що AutoFPS вимкнув сам */
   lessons?: { appid: string; items: { var: string; label: string; why: string; state: string }[] } | null;
   fg_launchers?: { mako?: string };
-  device: { id: string; label: string; tiers: number[]; max_hz: number; quality_target: number; res: [number, number]; vrr?: boolean };
+  device: Device;
   settings: Settings;
   appid: string | null;
   phase: string;
@@ -52,6 +72,11 @@ export type Status = {
   mult: number;
   out: number;
   fps_now: number | null;
+  mango_cap?: number;
+  native_p10?: number;
+  launch_option?: string;
+  lsfg_launcher?: string;
+  game_update?: unknown;
   message: string;
   tune: Tune | null;
   events: { t: number; title: string; body: string }[];
@@ -64,8 +89,14 @@ export type Status = {
     telemetry?: { temp: number | null; watts: number | null };
     hot?: boolean;
     mode: string;
+    kind?: string;
+    levels?: number;
+    level_i?: number | null;
+    tdp_error?: string;
+    gpu?: { available: boolean; state: string; clock: number | null; min: number | null; max: number | null; error: string };
   };
   graphics_target?: number;
+  graphics_target_why?: string;
   /** плавність кадрів за останні ~2 хв чистої гри (0.90) */
   smooth?: { avg: number; low1: number; stutters_min: number; verdict: "good" | "mid" | "bad" | null; secs: number } | null;
   /** порада про генерацію кадрів MAKO (0.90) */

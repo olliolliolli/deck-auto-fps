@@ -5,7 +5,7 @@
   "api_version": 1,
   "publish": {
     "tags": ["performance", "fps", "frame generation"],
-    "description": "Автоматично підбирає стабільний FPS і графіку гри, FSR 4 Lite (HLX), керування MAKO. Steam Deck і Lenovo Legion Go S.",
+    "description": "Автоматично підбирає стабільний ліміт FPS, живлення й графіку гри; тихий режим; FSR 4 Lite (HelixSR); керування MAKO. Основний пристрій — Lenovo Legion Go S. / Automatic stable FPS limit, power and game graphics tuning, quiet mode, FSR 4 Lite (HelixSR) and MAKO frame generation control for SteamOS handhelds (Lenovo Legion Go S first). Ukrainian UI.",
     "image": ""
   }
 }
