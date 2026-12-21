@@ -57,6 +57,22 @@ button.DialogButton:has(> div > img.afps-logo)>div{justify-content:center!import
 button.DialogButton:has(> div > img.afps-logo)>div>div:not([style]){display:none!important}
 img.afps-logo{display:block;width:100%;height:48px;object-fit:cover;border-radius:4px}`;
 
+const AFPS_PANEL = `
+.afps-panel [class*="PanelSectionTitle"] {
+  color: ${C.label.color};
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 700;
+  letter-spacing: .035em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.afps-panel :is(input,textarea,[role="slider"],[tabindex]):is(.gpfocus,:focus-visible):not(button) {
+  outline: 2px solid white;
+  outline-offset: -2px;
+  box-shadow: ${C.focus};
+}`;
+
 const LogoButton = () => (
   <>
     <style>{AFPS_BTN}</style>
@@ -175,7 +191,7 @@ function NexusSection() {
   return (
     <PanelSection title={`Xbox / Game Pass · ${ALL}`}>
       <div style={C.card}>
-        <div style={{ fontSize: "13px", fontWeight: 600 }}>
+        <div style={C.heading}>
           {nx?.installed ? `Nexus Launcher${nx.version ? " " + nx.version : ""}` : "Nexus Launcher не встановлено"}
         </div>
         <div style={C.dim}>
@@ -395,15 +411,15 @@ function GameCard({ appid, running, enabled }: { appid: number | null; running: 
   if (appid === null) return <div style={{ ...C.card, ...C.dim }}>Вибери гру нижче</div>;
   const img = gameImage(appid);
   return (
-    <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+    <div style={{ ...C.card, display: "flex", gap: "8px", alignItems: "center", marginTop: "8px", padding: "8px" }}>
       {img ? (
         <img
           src={img}
           onError={(e) => ((e.target as HTMLImageElement).style.visibility = "hidden")}
-          style={{ width: "92px", height: "43px", objectFit: "cover", borderRadius: "6px", background: "#1b1838" }}
+          style={{ width: "84px", height: "40px", flexShrink: 0, objectFit: "cover", borderRadius: "6px", background: "#1b1838" }}
         />
       ) : (
-        <div style={{ width: "92px", height: "43px", borderRadius: "6px", background: "linear-gradient(135deg,#3a2f7a,#1b1838)" }} />
+        <div style={{ width: "84px", height: "40px", flexShrink: 0, borderRadius: "6px", background: "linear-gradient(135deg,#3a2f7a,#1b1838)" }} />
       )}
       <div style={{ minWidth: 0 }}>
         <div style={{ fontSize: "15px", fontWeight: 700, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
@@ -525,8 +541,8 @@ function EnergySection({ st }: { st: Status }) {
   return (
     <PanelSection title={live?.soc != null ? "Енергія · зараз" : "Енергія · остання гра"}>
       <div style={C.card}>
-        <div style={{ display: "flex", justifyContent: "space-between", fontSize: "13px" }}>
-          <span>{total != null ? `Система ${total.toFixed(1)} Вт` : "Від зарядки — лише APU"}</span>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: "2px 8px" }}>
+          <span style={C.metric}>{total != null ? `Система ${total.toFixed(1)} Вт` : "Від зарядки — лише APU"}</span>
           <span style={C.dim}>APU {e.soc?.toFixed(1)} Вт</span>
         </div>
         <div style={{ display: "flex", height: "8px", borderRadius: "4px", overflow: "hidden", margin: "6px 0" }}>
@@ -655,14 +671,14 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
   const rows = [TABS.slice(0, 3), TABS.slice(3)];
   return (
     <Focusable
-      style={{ display: "flex", flexDirection: "column", gap: "6px" }}
+      style={{ ...C.card, display: "flex", flexDirection: "column", gap: "4px", padding: "4px" }}
       flow-children="vertical"
     >
       {rows.map((row, ri) => (
         // вгору / вниз між рядами — на вкладку над / під поточною, а не на першу в ряду
         <Focusable
           key={ri}
-          style={{ display: "flex", gap: "4px", padding: "4px", background: "rgba(124,92,255,0.07)", border: "1px solid rgba(140,110,255,0.14)", borderRadius: "12px" }}
+          style={{ display: "flex", gap: "4px" }}
           flow-children="horizontal"
           navEntryPreferPosition={NavEntryPositionPreferences.MAINTAIN_X}
         >
@@ -673,23 +689,26 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
               style={{
                 flex: 1,
                 minWidth: 0,
-                padding: "7px 2px",
+                padding: "8px 2px",
+                lineHeight: "16px",
                 fontSize: "12px",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                gap: "5px",
+                gap: "4px",
                 whiteSpace: "nowrap",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 fontWeight: 700,
-                borderRadius: "9px",
+                borderRadius: "8px",
                 background: tab === t.id ? C.grad : "transparent",
                 boxShadow: tab === t.id ? C.glow : "none",
-                color: tab === t.id ? "#fff" : "#b3b0d6",
+                color: tab === t.id ? "#fff" : C.dim.color,
               }}
             >
-              <t.Icon size={12} />
+              <span style={{ display: "flex", justifyContent: "center", alignItems: "center", flex: "0 0 16px", height: "16px" }}>
+                <t.Icon size={14} />
+              </span>
               {t.label}
             </FButton>
           ))}
@@ -1239,7 +1258,7 @@ function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, val
             <FButton
               onClick={() => toggleAutofps(false)}
               disabled={busy}
-              style={{ marginTop: "8px", width: "100%", padding: "6px 0", background: "transparent", color: "#a6a8c8", fontSize: "12px" }}
+              style={{ marginTop: "8px", width: "100%", padding: "6px 0", background: "transparent", color: C.dim.color, fontSize: "12px" }}
             >
               Вимкнути AutoFPS у цій грі
             </FButton>
@@ -1381,7 +1400,7 @@ function FsrTab({ st: status, update }: { st: Status; update: (key: keyof Settin
       <PanelSection title="FSR 4 для цієї гри">
         <GameLine />
         <div style={C.card}>
-          <div style={{ fontSize: "13px", fontWeight: 600 }}>{appid === null ? "Вибери гру" : title}</div>
+          <div style={C.heading}>{appid === null ? "Вибери гру" : title}</div>
           {appid !== null && <div style={{ ...C.dim, whiteSpace: "pre-line" }}>{desc || (loadErr && !g ? loadErr : "")}</div>}
         </div>
         {appid !== null && loadErr && !g && (
@@ -2059,7 +2078,7 @@ function MakoTab({ st }: { st: Status }) {
     <>
       <PanelSection title={`Плагін MAKO · ${ALL}`}>
         <div style={C.card}>
-          <div style={{ fontSize: "13px", fontWeight: 600 }}>
+          <div style={C.heading}>
             {notInstalled ? "MAKO не встановлено" : !info && infoErr ? "MAKO: стан не перевірено" : `MAKO ${info?.plugin ?? "…"}${info?.update ? ` · доступна ${info.latest}` : ""}`}
           </div>
           <div style={C.dim}>
@@ -2778,10 +2797,17 @@ function EventLog({ events }: { events: Status["events"] }) {
       {list.map((e, i) => (
         <div
           key={`${e.t}-${i}`}
-          style={{ padding: "4px 0 6px", ...(e.crash ? { borderLeft: `3px solid ${C.warn}`, paddingLeft: "6px" } : {}) }}
+          style={{
+            ...C.dim,
+            marginBottom: "4px",
+            padding: "6px 8px",
+            borderRadius: "8px",
+            borderLeft: `3px solid ${e.crash ? C.warn : C.edge}`,
+            background: e.crash ? "rgba(255,181,71,0.09)" : "rgba(15,16,32,0.48)",
+          }}
         >
-          <div style={{ fontSize: "12px", fontWeight: e.crash ? 700 : 400 }}>
-            {hhmm(e.t)} · {e.title.replace(/^AutoFPS:?\s*/, "")}
+          <div style={{ color: C.text, fontSize: "13px", fontWeight: e.crash ? 700 : 600, marginBottom: "2px" }}>
+            <span style={{ color: e.crash ? C.warn : C.label.color, fontVariantNumeric: "tabular-nums" }}>{hhmm(e.t)}</span> · {e.title.replace(/^AutoFPS:?\s*/, "")}
           </div>
           <div style={C.dim}>{e.body}</div>
         </div>
@@ -3050,7 +3076,8 @@ function Content() {
     return true;
   };
   return (
-    <div ref={rootRef} style={{ paddingBottom: "28px" }}>
+    <div ref={rootRef} className="afps-panel" style={{ paddingBottom: "28px" }}>
+      <style>{AFPS_PANEL}</style>
       {(err || down) && (
         <PanelSection>
           <BackendBanner err={err} down={down} onRetry={again} />
