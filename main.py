@@ -5309,6 +5309,35 @@ class Plugin:
         у порядку натискань (відкладене «Повернути оригінал» не скасує пізніше «Підібрати заново»)."""
         return self._modify_tune_key(self._tune_key(appid), fn)
 
+    def _modify_tune_sync(self, appid, fn, tries=3, pause=1.0):
+        """Зміна запису гри, від якої залежать інші дії (економ радника, рев'ю-4 №3): True — ЛИШЕ коли справді
+        записано. Без черги відкладених змін: замок зайнятий — кілька спроб тут же (у потоці io), далі False;
+        для гри вже чекають відкладені зміни — False одразу (не випереджаємо їх). Викликати не з циклу подій."""
+        key = self._tune_key(appid)
+        st = self._tune_queue()
+        with st["lock"]:
+            if key in st["q"]:
+                return False
+        for i in range(max(1, tries)):
+            try:
+                with _tune_lock():
+                    tune = _load_json(TUNE_FILE, {})
+                    entry = tune.get(key)
+                    if not entry:
+                        return False
+                    fn(entry)
+                    _save_json(TUNE_FILE, tune)
+                    return True
+            except C.LockTimeout as e:
+                if i + 1 >= tries:
+                    decky.logger.warning(f"tune.json ({key}): замок зайнятий ({e}) — зміну не записано")
+                    return False
+                time.sleep(pause)
+            except OSError as e:
+                decky.logger.warning(f"tune.json ({key}): не записано ({e!r})")
+                return False
+        return False
+
     def _modify_tune_key(self, key, fn):
         """_modify_tune за повним ключем запису (appid:пристрій) — і для «Повернути все» (рев'ю-3 №3: та сама черга)."""
         st = self._tune_queue()
@@ -8916,13 +8945,8 @@ class Plugin:
                              f"−{res['dw']:.1f} Вт ({res['w']:.0f} Вт), +{res['dm']} хв від батареї. "
                              "Не подобається картинка — AutoFPS → Гра → «Як було»")
             elif res:
-                try:
-                    self._eco_revert(appid)
-                except RuntimeError as e:
-                    decky.logger.warning(f"радник: економ {appid} не повернуто — {e}")
                 gs.setdefault("st", {})["_toast_t"] = time.time()
-                self._notify("AutoFPS: економ не дав ефекту",
-                             f"Споживання майже те саме ({res['w']:.0f} Вт) — повернув графіку і живлення як було")
+                self._eco_revert_bg(appid, res)     # рев'ю-4 №4: запис tune.json — у потоці io, не в циклі подій
         eco = (self.games.get(appid) or {}).get("eco") or {}
         if eco.get("state") == "kept" and eco.get("result"):
             r_ = eco["result"]
@@ -8959,8 +8983,8 @@ class Plugin:
         1.0.2 (рев'ю-3 №6): графіку не записано — живлення й економ не чіпаємо (без хибного «успіху»)."""
         e = e if e is not None else self._tune_entry(appid)
         old, new = self._eco_plan(e, act)
-        if tune_ok is None:
-            tune_ok = self._modify_tune(appid, lambda x: x.update(level=new, eco_min=new))   # ціль не перебиває
+        if tune_ok is None:   # рев'ю-4 №3: лише фактичний запис (не «прийнято в чергу»)
+            tune_ok = self._modify_tune_sync(appid, lambda x: x.update(level=new, eco_min=new))   # ціль не перебиває
         if not tune_ok:
             raise RuntimeError("графіку гри не вдалося записати — спробуй пізніше")
         g = self.games.setdefault(appid, {})
@@ -8996,13 +9020,41 @@ class Plugin:
             return "Економ не був увімкнений"
         frm = int(eco.get("from_level") or 0)
         if tune_ok is None:
-            tune_ok = self._modify_tune(appid, self._eco_back(frm))
+            tune_ok = self._modify_tune_sync(appid, self._eco_back(frm))
         if not tune_ok:
             raise RuntimeError("графіку гри не вдалося повернути — спробуй пізніше")
         g.pop("eco", None)
         g.setdefault("tdp", {}).update(eco.get("from_tdp") or {})
         self._save_games_bg()
         return f"Повернуто: сходинка графіки {frm + 1} і колишнє живлення — з наступного запуску"
+
+    def _eco_revert_bg(self, appid, res):
+        """Автоматичне повернення пробного економу після сесії (рев'ю-4 №4, №5): tune.json — у потоці io; живлення,
+        економ і повідомлення «повернув» — лише після фактичного запису (у циклі подій). Не вдалося — економ
+        лишається (кнопка «Як було»), лише запис у журнал."""
+        eco = (self.games.get(appid) or {}).get("eco")
+        if not eco:
+            return
+        back, t, w = self._eco_back(int(eco.get("from_level") or 0)), eco.get("t"), res.get("w", 0)
+
+        def done(ok):
+            cur = (self.games.get(appid) or {}).get("eco")
+            if not ok:
+                decky.logger.warning(f"радник: економ {appid} не повернуто — графіку не вдалося записати")
+                self._notify("AutoFPS: економ не дав ефекту",
+                             f"Споживання майже те саме ({w:.0f} Вт), але графіку повернути не вдалося — "
+                             "AutoFPS → Гра → «Як було»")
+                return
+            if not cur or cur.get("t") != t:
+                return                           # економ відтоді змінили — не чіпаємо
+            self._eco_revert(appid, tune_ok=True)
+            self._notify("AutoFPS: економ не дав ефекту",
+                         f"Споживання майже те саме ({w:.0f} Вт) — повернув графіку і живлення як було")
+
+        def job():
+            ok = self._modify_tune_sync(appid, back)
+            self._on_loop(lambda: done(ok))
+        self._run_io(job)
 
     async def advice(self, appid=None):
         appid = str(appid or self._last_app() or "")
@@ -9033,14 +9085,15 @@ class Plugin:
             if kind == "eco_trial":
                 te = await self._in_io(lambda: self._tune_entry(appid)) or {}
                 _old, new = self._eco_plan(te, it["action"])
-                ok = await self._in_io(lambda: self._modify_tune(appid, lambda x: x.update(level=new, eco_min=new)))
+                ok = await self._in_io(lambda: self._modify_tune_sync(appid, lambda x: x.update(level=new,
+                                                                                                eco_min=new)))
                 msg = self._eco_trial(appid, it["action"], te, tune_ok=ok)
             elif kind == "eco_revert":
                 eco = (self.games.get(appid) or {}).get("eco")
                 ok = None
                 if eco:
                     back = self._eco_back(int(eco.get("from_level") or 0))
-                    ok = await self._in_io(lambda: self._modify_tune(appid, back))
+                    ok = await self._in_io(lambda: self._modify_tune_sync(appid, back))
                 msg = self._eco_revert(appid, tune_ok=ok)
             elif kind == "mem_drop":
                 if not await self._in_io(lambda: self._modify_tune(

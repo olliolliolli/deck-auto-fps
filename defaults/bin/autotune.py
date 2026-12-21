@@ -934,6 +934,7 @@ class UnrealAdapter:
             return None
         best = None
         self._sav_errors = []                # кандидати, які не прочиталися (рев'ю-2 №2: відкат — не «успіх»)
+        self._sav_cands = []                 # усі придатні кандидати (рев'ю-4 №1: міграція старих записів)
         extra = [p for p in (getattr(self, "entry", None) or {}).get("settings_sources", [])
                  if os.path.isfile(p)]       # знайдені плагіном під час гри (будь-яка назва)
         for p in glob.glob(os.path.join(root, "**", "*.sav"), recursive=True) + extra:
@@ -950,57 +951,42 @@ class UnrealAdapter:
                 continue
             n = sum(1 for k in st if G._norm(G.leaf_name(k)) in G.UE_GROUPS
                     or G._norm(G.leaf_name(k)) + "quality" in G.UE_GROUPS)
+            if n >= 3:
+                self._sav_cands.append(p)
             if n >= 3 and (best is None or n > best[0]):
                 best = (n, p)
         return best[1] if best else None
 
-    def _sync_sav(self, cfg, values):
+    def _legacy_sav_match(self, cfg, entry):
+        """Старий запис (до 1.0.2: sav_original без sav_path, рев'ю-4 №1): шлях сейву, лише якщо відповідність
+        надійна — кандидат рівно один (і жоден не відмовив у читанні), у ньому всі ключі збереженого оригіналу, а
+        значення — або ще оригінальні, або саме ті, що ставив AutoFPS (applied_values). Інакше None: чужий оригінал
+        у знайдений сейв не пишемо."""
         import generic_settings as G
-        entry = getattr(self, "entry", None)
-        rest = values is getattr(self, "_original", None)
-        sav = None
-        kpath = str((entry or {}).get("sav_path") or "")
-        if rest:
-            # 1.0.2 (рев'ю-2 №2, №3; рев'ю-3 №1): відкат — ЛИШЕ сейв, який ми змінили (точний шлях у tune.json /
-            # restore_left), без повторного пошуку: інший сейв не отримає чужий оригінал. Відомий сейв недоступний —
-            # виняток (лишається в restore_left); видалений (тека на місці, файлу немає) — повертати нікуди
-            mine = list(dict.fromkeys(str(p) for p in [kpath] + list((entry or {}).get("restore_left") or [])
-                                      if p and str(p).lower().endswith(".sav")))
-            if not any(self._restore_wants(p, self.SAV_TAG) for p in mine or [""]):
-                return                       # сейв минулого разу вже повернуто — не чіпаємо
-            if mine:
-                sav = next((p for p in mine if self._restore_wants(p, self.SAV_TAG)), mine[0])
-                self._sav_path = sav
-                if not os.path.isfile(sav):
-                    if _confirmed_gone(sav):
-                        return
-                    raise OSError("сейв налаштувань недоступний — оригінал у нього не повернуто")
-            else:
-                sav = self.settings_sav(cfg)     # старий запис без шляху сейву — як до 1.0.2
-                if not sav:
-                    if (entry or {}).get("sav_original") and getattr(self, "_sav_errors", None):
-                        self._sav_path = self._sav_errors[0]
-                        raise OSError("сейв налаштувань не прочитався — оригінал у нього не повернуто")
-                    return
-        else:
-            # підбір: той самий сейв, що й минулого разу (оригінал sav_original — саме його); іншого — лише коли
-            # відомого вже немає, і тоді з чистим оригіналом
-            sav = kpath if kpath and os.path.isfile(kpath) else self.settings_sav(cfg)
-            if not sav:
-                return
-            if entry is not None and kpath and sav != kpath:
-                entry.pop("sav_original", None)
-                entry.pop("sav_max", None)
-        self._sav_path = sav
-        fmt = G.GvasFmt(sav)
-        cur = dict(fmt.items())
-        st = G.GenericAdapter._settings_of(fmt)
-        if entry is not None and not rest:
-            entry["sav_path"] = sav          # точний шлях сейву — для відкату й захисту його резервної копії
-        orig = entry.setdefault("sav_original", {}) if entry is not None else {}
-        seen = entry.setdefault("sav_max", {}) if entry is not None else {}
+        orig = entry.get("sav_original") or {}
+        best = self.settings_sav(cfg)
+        if not best or getattr(self, "_sav_errors", None) or len(getattr(self, "_sav_cands", []) or []) != 1:
+            return None
+        try:
+            fmt = G.GvasFmt(best)
+            cur = dict(fmt.items())
+            st = G.GenericAdapter._settings_of(fmt)
+        except Exception:  # noqa: BLE001
+            return None
+        if not orig or any(k not in cur for k in orig):
+            return None
+        applied = entry.get("applied_values") or {}
+        planned = self._sav_plan(st, cur, applied, {}, dict(entry.get("sav_max") or {}), False) if applied else {}
+        for k in orig:
+            v = G._core(cur[k])
+            if v != G._core(orig[k]) and (k not in planned or v != G._core(planned[k])):
+                return None
+        return best
+
+    def _sav_plan(self, st, cur, values, orig, seen, restore):
+        """Значення сейву для values (restore — оригінал orig). orig / seen доповнюються поточними значеннями."""
+        import generic_settings as G
         out = {}
-        restore = "sg.ResolutionQuality" not in values or values is getattr(self, "_original", None)
         for k, (sc, _tier, known) in st.items():
             v = G._core(cur[k])
             orig.setdefault(k, cur[k])
@@ -1023,6 +1009,79 @@ class UnrealAdapter:
                 top = max([sc.index(x) for x in (v, seen.get(k)) if x in sc] or [0])
                 idx = min(idx, top)
             out[k] = G._cased(sc[max(0, min(len(sc) - 1, idx))], cur[k])
+        return out
+
+    def _sync_sav(self, cfg, values):
+        import generic_settings as G
+        entry = getattr(self, "entry", None)
+        rest = values is getattr(self, "_original", None)
+        sav = None
+        kpath = str((entry or {}).get("sav_path") or "")
+        if rest:
+            # 1.0.2 (рев'ю-2 №2, №3; рев'ю-3 №1): відкат — ЛИШЕ сейв, який ми змінили (точний шлях у tune.json /
+            # restore_left), без повторного пошуку: інший сейв не отримає чужий оригінал. Відомий сейв недоступний —
+            # виняток (лишається в restore_left); видалений (тека на місці, файлу немає) — повертати нікуди
+            mine = list(dict.fromkeys(str(p) for p in [kpath] + list((entry or {}).get("restore_left") or [])
+                                      if p and str(p).lower().endswith(".sav")))
+            if not any(self._restore_wants(p, self.SAV_TAG) for p in mine or [""]):
+                return                       # сейв минулого разу вже повернуто — не чіпаємо
+            if mine:
+                sav = next((p for p in mine if self._restore_wants(p, self.SAV_TAG)), mine[0])
+                self._sav_path = sav
+                if not os.path.isfile(sav):
+                    if _confirmed_gone(sav):
+                        return
+                    raise OSError("сейв налаштувань недоступний — оригінал у нього не повернуто")
+            elif (entry or {}).get("sav_original"):
+                # старий запис без шляху сейву (до 1.0.2, рев'ю-4 №1): оригінал — лише в надійно той самий сейв
+                sav = self._legacy_sav_match(cfg, entry)
+                if not sav:
+                    if not getattr(self, "_sav_cands", None) and not getattr(self, "_sav_errors", None):
+                        return                   # сейву налаштувань немає зовсім — повертати нікуди
+                    print("сейв налаштувань: запис зі старої версії без шляху сейву, а який із сейвів той самий — "
+                          "напевно не відомо; оригінал у знайдений сейв не пишу (лишається в tune.json)")
+                    raise OSError("невідомо, в який сейв повертати оригінал (запис старої версії)")
+                entry["sav_path"] = sav          # відповідність надійна — прив'язати
+            else:
+                sav = self.settings_sav(cfg)     # оригіналу сейву немає (сейв не змінювали) — як до 1.0.2
+                if not sav:
+                    return
+        else:
+            # підбір: той самий сейв, що й минулого разу (оригінал sav_original — саме його). Рев'ю-4 №2: відомий
+            # тимчасово недоступний — цього разу сейв не чіпаємо (шлях і оригінал лишаються); інший — лише коли
+            # відомий справді видалено, і тоді з чистим оригіналом
+            if kpath and not os.path.isfile(kpath) and not _confirmed_gone(kpath):
+                print(f"сейв налаштувань {os.path.basename(kpath)} зараз недоступний — цього разу не чіпаю")
+                return
+            if kpath and os.path.isfile(kpath):
+                sav = kpath
+            elif not kpath and (entry or {}).get("sav_original"):
+                # старий запис без шляху (рев'ю-4 №1): чужий оригінал до знайденого сейву не прив'язуємо
+                sav = self._legacy_sav_match(cfg, entry)
+                if not sav:
+                    sav = self.settings_sav(cfg)
+                    if sav:
+                        entry["sav_original_legacy"] = entry.pop("sav_original")   # не губимо, але й не застосовуємо
+                        entry.pop("sav_max", None)
+                        print("сейв налаштувань: оригінал зі старої версії не збігається з жодним сейвом напевно — "
+                              "зберіг окремо (sav_original_legacy), для цього сейву — новий оригінал")
+            else:
+                sav = self.settings_sav(cfg)
+            if not sav:
+                return
+            if entry is not None and kpath and sav != kpath:
+                entry.pop("sav_original", None)
+                entry.pop("sav_max", None)
+        self._sav_path = sav
+        fmt = G.GvasFmt(sav)
+        cur = dict(fmt.items())
+        st = G.GenericAdapter._settings_of(fmt)
+        if entry is not None and not rest:
+            entry["sav_path"] = sav          # точний шлях сейву — для відкату й захисту його резервної копії
+        orig = entry.setdefault("sav_original", {}) if entry is not None else {}
+        seen = entry.setdefault("sav_max", {}) if entry is not None else {}
+        restore = "sg.ResolutionQuality" not in values or values is getattr(self, "_original", None)
+        out = self._sav_plan(st, cur, values, orig, seen, restore)
         changed = {k: v for k, v in out.items() if str(cur.get(k)) != str(v)}
         if changed:
             backup_once(sav)

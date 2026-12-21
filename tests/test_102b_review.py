@@ -122,7 +122,9 @@ class KnownFilesRestore(R.TmpCase):
                 mock.patch.object(AT.UnrealAdapter, "locate", lambda self: cfg):   # «/» і на Windows
             ok, _why = AT.restore_now("7", entry, R.DEV, log=quiet)
         self.assertFalse(ok)
-        self.assertEqual([R.fwd(x) for x in entry["restore_left"]], [sav2])
+        # рев'ю-4 №1: шлях сейву старого запису не довірений — у restore_left мітка, не знайдений кандидат
+        self.assertEqual(entry["restore_left"], [AT.UnrealAdapter.SAV_TAG])
+        self.assertTrue(os.path.isfile(sav2))
 
     def test_overlay_no_longer_detected_still_restored(self):
         entry, cfg, _eng, _sav = self.game()
@@ -728,7 +730,7 @@ class R3EcoNoFalseSuccess(R.TmpCase):
             return fn()
         p._in_io = in_io
         p._tune_entry = lambda a=None: {"level": 2, "steps": 8}
-        p._modify_tune = lambda a, fn: False                         # запис не вдався
+        p._modify_tune_sync = lambda a, fn: False                    # запис не вдався
         p._save_games_bg = quiet
         return p, adv
 
@@ -749,6 +751,175 @@ class R3EcoNoFalseSuccess(R.TmpCase):
             r = asyncio.run(p.advice_apply("5", "eco_kept"))
         self.assertFalse(r["ok"])
         self.assertEqual(p.games["5"].get("eco"), eco)              # колишня сходинка й живлення не загубились
+
+
+# ------------------------------------------------------------------ четверте коло (Codex, коміт 2e1e1f2)
+
+class R4Fmt(FakeGvas):
+    VALS = [("ShadowQuality", "Low")]
+    written = []
+
+    def write(self, changed):
+        R4Fmt.written.append((self.path, dict(changed)))
+
+
+class R4LegacySav(R.TmpCase):
+    """Рев'ю-4 №1: старий sav_original без sav_path — чужий оригінал у знайдений сейв не пишемо."""
+    def setUp(self):
+        super().setUp()
+        R4Fmt.written = []
+
+    def game(self, cands):
+        entry, cfg, eng = R.RestoreNow.unreal_game(self)
+        b = R.fwd(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(cfg))), "SaveGames",
+                               "B_Settings.sav"))
+        wb(b, b"GVAS-B")
+        entry.update(sav_original={"ShadowQuality": "High"})          # оригінал A — зі старої версії
+
+        def settings_sav(self, cfg):
+            self._sav_errors, self._sav_cands = [], list(cands(b))
+            return b
+        return entry, cfg, b, settings_sav
+
+    def test_restore_mismatch_not_applied(self):
+        entry, _cfg, b, ss = self.game(lambda b: [b])
+        R4Fmt.VALS = [("ShadowQuality", "Medium")]                    # ні оригінал A, ні те, що ставив AutoFPS
+        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT.UnrealAdapter, "settings_sav", ss), \
+                mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):
+            ok, _why = AT.restore_now("7", entry, R.DEV, log=quiet)
+        self.assertFalse(ok)
+        self.assertEqual(R4Fmt.written, [])                           # B не змінено
+        self.assertEqual(entry["sav_original"], {"ShadowQuality": "High"})   # оригінал не загублено
+        self.assertEqual(entry["restore_left"], [AT.UnrealAdapter.SAV_TAG])
+        self.assertNotIn("sav_path", entry)
+
+    def test_restore_two_candidates_not_applied(self):
+        entry, _cfg, b, ss = self.game(lambda b: [b, b + "2"])
+        R4Fmt.VALS = [("ShadowQuality", "High")]
+        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT.UnrealAdapter, "settings_sav", ss), \
+                mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):
+            ok, _why = AT.restore_now("7", entry, R.DEV, log=quiet)
+        self.assertFalse(ok)
+        self.assertEqual(R4Fmt.written, [])
+
+    def test_reliable_single_match_migrated(self):
+        """Один кандидат, у ньому саме те, що ставив AutoFPS (sg.ShadowQuality=0 → Low) — прив'язати й повернути."""
+        entry, _cfg, b, ss = self.game(lambda b: [b])
+        R4Fmt.VALS = [("ShadowQuality", "Low")]
+        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT.UnrealAdapter, "settings_sav", ss), \
+                mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):
+            ok, why = AT.restore_now("7", entry, R.DEV, log=quiet)
+        self.assertTrue(ok, why)
+        self.assertEqual(R4Fmt.written, [(b, {"ShadowQuality": "High"})])
+
+    def test_tuning_mismatch_keeps_legacy_apart(self):
+        entry, cfg, b, ss = self.game(lambda b: [b])
+        R4Fmt.VALS = [("ShadowQuality", "Medium")]
+        ad = AT.UnrealAdapter(entry["install"], AT._compat_of("7", entry), R.DEV)
+        ad.entry = entry
+        with mock.patch.object(AT.UnrealAdapter, "settings_sav", ss), mock.patch.object(G, "GvasFmt", R4Fmt), \
+                mock.patch.object(AT, "backup_once", quiet):
+            ad._sync_sav(cfg, {"sg.ShadowQuality": "0", "sg.ResolutionQuality": "100"})
+        self.assertEqual(entry["sav_original_legacy"], {"ShadowQuality": "High"})   # не загублено
+        self.assertEqual(entry["sav_original"], {"ShadowQuality": "Medium"})        # для B — свій оригінал
+        self.assertEqual(entry["sav_path"], b)
+
+
+class R4UnavailableDuringTuning(R.TmpCase):
+    """Рев'ю-4 №2: відомий сейв тимчасово недоступний під час підбору — шлях і оригінал лишаються."""
+    def test_keeps_path_and_original(self):
+        R4Fmt.written = []
+        entry, cfg, eng = R.RestoreNow.unreal_game(self)
+        a = self.p("card", "SaveGames", "A_Settings.sav")             # тека зникла (карта пам'яті)
+        entry.update(sav_path=a, sav_original={"ShadowQuality": "High"})
+        ad = AT.UnrealAdapter(entry["install"], AT._compat_of("7", entry), R.DEV)
+        ad.entry = entry
+        with mock.patch.object(AT.UnrealAdapter, "settings_sav", lambda self, cfg: self.p_b), \
+                mock.patch.object(AT.UnrealAdapter, "p_b", self.p("b.sav"), create=True), \
+                mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):
+            ad._sync_sav(cfg, {"sg.ShadowQuality": "0", "sg.ResolutionQuality": "100"})
+        self.assertEqual(entry["sav_path"], a)
+        self.assertEqual(entry["sav_original"], {"ShadowQuality": "High"})
+        self.assertEqual(R4Fmt.written, [])
+
+
+class R4EcoDeferredFailure(R.TmpCase):
+    """Рев'ю-4 №3: tune.json зайнятий, спроби вичерпано — живлення, економ і порада не змінюються (не «прийнято
+    в чергу» = успіх)."""
+    def plugin(self, items):
+        adv, tune = self.p("advice.json"), self.p("tune.json")
+        C.save_json(adv, {"games": {"5": {"items": items}}})
+        C.save_json(tune, {"5:legion_go_s": {"level": 2, "steps": 8}})
+        p = T.bare()
+
+        async def in_io(fn):
+            return fn()
+        p._in_io = in_io
+        p._save_games_bg = quiet
+        p.loop, p.io = mock.Mock(), object()                         # відкладений повтор був би можливий
+        pts = [mock.patch.object(main.Plugin, "ADVICE_FILE", adv), mock.patch.object(main, "TUNE_FILE", tune),
+               mock.patch.object(main, "_tune_lock", side_effect=C.LockTimeout("обгортка")),
+               mock.patch.object(main.time, "sleep", quiet)]
+        for pt in pts:
+            pt.start()
+            self.addCleanup(pt.stop)
+        return p, adv, tune
+
+    def test_trial_lock_exhausted(self):
+        p, adv, tune = self.plugin([{"id": "eco", "sig": "s", "action": {"kind": "eco_trial", "steps": 1}}])
+        p._tune_entry = lambda a=None: {"level": 2, "steps": 8}
+        p.games["5"] = {"tdp": {"x:bat:full": 15}}
+        r = asyncio.run(p.advice_apply("5", "eco"))
+        self.assertFalse(r["ok"])
+        self.assertEqual(p.games["5"], {"tdp": {"x:bat:full": 15}})
+        self.assertEqual(len(C.load_json(adv, {})["games"]["5"]["items"]), 1)
+        self.assertEqual(p._tune_queue()["q"], {})                  # нічого не відкладено «на потім»
+        self.assertEqual(C.load_json(tune, {})["5:legion_go_s"]["level"], 2)
+
+    def test_revert_lock_exhausted(self):
+        p, adv, _tune = self.plugin([{"id": "eco_kept", "sig": "s", "action": {"kind": "eco_revert"}}])
+        eco = {"state": "kept", "from_level": 1, "from_tdp": {"x:bat:full": 15}}
+        p.games["5"] = {"eco": dict(eco)}
+        r = asyncio.run(p.advice_apply("5", "eco_kept"))
+        self.assertFalse(r["ok"])
+        self.assertEqual(p.games["5"].get("eco"), eco)
+        self.assertEqual(len(C.load_json(adv, {})["games"]["5"]["items"]), 1)
+
+
+class R4AutoEcoRevert(R.TmpCase):
+    """Рев'ю-4 №4, №5: автоматичне повернення економу після сесії — запис у потоці io; «повернув» — лише після успіху."""
+    def plugin(self, ok):
+        p = T.bare()
+        p.games["5"] = {"eco": {"state": "trial", "from_level": 1, "t": 7, "from_tdp": {"x:bat:full": 15}}}
+        p._save_games_bg = quiet
+        p.notes, p.jobs = [], []
+        p._notify = lambda title, body, toast=False: p.notes.append(body)
+        p._run_io = p.jobs.append
+        p._modify_tune_sync = lambda a, fn: ok
+        return p
+
+    def test_not_on_loop_and_success_message_after_write(self):
+        p = self.plugin(True)
+        p._eco_revert_bg("5", {"w": 12.0})
+        self.assertEqual(p.notes, [])                                # нічого не записано в циклі подій
+        self.assertIn("eco", p.games["5"])
+        p.jobs[0]()                                                  # потік io
+        self.assertNotIn("eco", p.games["5"])
+        self.assertEqual(p.games["5"]["tdp"], {"x:bat:full": 15})
+        self.assertTrue(any("повернув графіку" in n for n in p.notes))
+
+    def test_failure_no_success_message(self):
+        p = self.plugin(False)
+        p._eco_revert_bg("5", {"w": 12.0})
+        p.jobs[0]()
+        self.assertIn("eco", p.games["5"])                           # економ лишається — «Як було»
+        self.assertFalse(any("повернув графіку" in n for n in p.notes))
+
+    def test_advisor_finish_uses_background(self):
+        import inspect
+        src = inspect.getsource(main.Plugin._advisor_finish)
+        self.assertIn("_eco_revert_bg(", src)
+        self.assertNotIn("self._eco_revert(appid)", src)
 
 
 if __name__ == "__main__":
