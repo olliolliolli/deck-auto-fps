@@ -245,11 +245,13 @@ class E_RoughExcuse(Base):
         p = self.rc()
         p.sfg = 0
         p.reader = types.SimpleNamespace(spikes=20, spikes_mem=18)
+        # 1.0.6: причина — за класами недавніх ривків (у момент ривка), а не за лічильником усієї сесії
+        p.spike_log = [(time.time() - 30, "mem")] * 18 + [(time.time() - 30, "unknown")] * 2
         self.assertIn("пам'ять", p._rough_excuse(self.st(35, 27), 40, 37))
 
     def test_gtt_full(self):
         p = self.rc()
-        p.sfg, p.gtt_peak = 0, 0.91
+        p.sfg, p.gtt_peak, p.gtt_frac = 0, 0.91, 0.91      # 1.0.6: GTT зараз (кільцевий буфер), не лише пік сесії
         self.assertIn("GTT 91%", p._rough_excuse(self.st(35, 27), 40, 37))
 
     def test_stellar_blade_still_rough(self):

@@ -1,0 +1,315 @@
+"""1.0.6 «важкі UE5 та AAA»: по тесту на кожен пункт — через справжні шляхи коду.
+№1 причина ривка в момент ривка (LogReader → _spike_tick): пам'ять / спад частоти GPU / упор у потужність / підвантаження /
+   невідомо; _rough_excuse не пояснює пізніших ривків старим піком GTT; домінантна причина — на картці.
+№2 пропуск слабкої проміжної сходинки (autotune.decide) лише за суворих умов і з відкатом; умови пише _record_tune.
+№3 адаптивна нижча ціль (лише з дозволу гравця): _manual_meas → _low_tick, підтвердження, гістерезис, варіанти.
+№4 історія GTT (_gtt_tick), дія mem_drop за часом до 90 %, «далі знижувати марно»."""
+import time
+import unittest
+from unittest import mock
+
+import _home  # noqa: E402  тимчасова домашня тека — до імпорту модулів плагіна
+_home.isolate()
+import test_096 as T  # noqa: E402  заглушка decky, main, тимчасові файли (Base)
+
+main, C, AT = T.main, T.C, T.AT
+KEY, APP = T.KEY, T.APP
+COLS = "fps,frametime,cpu_load,gpu_load,cpu_temp,gpu_core_clock,ram_used,swap_used"
+
+
+def quiet(*_a, **_k):
+    return None
+
+
+def reader():
+    r = main.LogReader()
+    r.cols = {c: i for i, c in enumerate(COLS.split(","))}
+    return r
+
+
+def row(r, ft, gpu=95, clk=2000, swap=1.0, n=0):
+    r._row([str(round(1000 / ft, 1)), str(ft), "50", str(gpu), "60", str(clk), str(4 + n * 0.001), str(swap)], [])
+
+
+def plugin():
+    p = main.Plugin.__new__(main.Plugin)
+    p._reset_game_state()
+    p.reader = reader()
+    p.appid, p.base, p.sfg = APP, 40, 0
+    p.gtt_frac, p.energy_last, p.gpu_hw = 0.5, {}, []
+    return p
+
+
+def play(p, now, spike_ft=80, spike_gpu=95, spike_clk=2000, spike_swap=1.0):
+    for i in range(20):                                          # жива гра 40 FPS
+        row(p.reader, 25.0, n=i)
+    row(p.reader, spike_ft, gpu=spike_gpu, clk=spike_clk, swap=spike_swap, n=99)
+    p._spike_tick(now)
+
+
+class SpikeCause(unittest.TestCase):
+    def last(self, p):
+        return p.spike_log[-1][1]
+
+    def test_memory_swap_growing(self):
+        p = plugin()
+        play(p, 1000.0, spike_swap=1.3)                          # підкачка росте саме зараз
+        self.assertEqual(self.last(p), "mem")
+
+    def test_gpu_clock_drop(self):
+        p = plugin()
+        p.gpu_hw = [(990.0 + i, 2000.0, 3000.0, 95.0) for i in range(8)]
+        play(p, 1000.0, spike_clk=1500)
+        self.assertEqual(self.last(p), "clock")
+
+    def test_power_limit(self):
+        p = plugin()
+        p.energy_last = {"throttle": "power", "t": 995.0}
+        play(p, 1000.0)
+        self.assertEqual(self.last(p), "power")
+
+    def test_loading_and_unknown(self):
+        p = plugin()
+        play(p, 1000.0, spike_gpu=30)
+        self.assertEqual(self.last(p), "load")
+        play(p, 1001.0)
+        self.assertEqual(self.last(p), "unknown")              # доказів немає — невідомо
+        self.assertEqual(p.spike_cls, {"load": 1, "unknown": 1})
+
+    def test_old_gtt_peak_does_not_excuse_later_spikes(self):
+        p = plugin()
+        p.gtt_peak, p.gtt_frac = 0.95, 0.50                      # пік був давно, зараз 50 %
+        p._spike_tick(time.time())                               # кільцевий буфер: GTT зараз
+        p.spike_log = [(time.time() - 20, "unknown")] * 8
+        st = {"avg": 35.0, "low1": 27.0, "events": 0, "events_mem": 0}
+        self.assertIsNone(p._rough_excuse(st, 40, 37))           # раніше — «пам'ять (GTT 95%)»
+        p.gtt_frac = 0.91
+        p.ctx_ring = []
+        p._spike_tick(time.time())
+        self.assertIn("GTT 91%", p._rough_excuse(st, 40, 37))
+
+    def test_dominant_cause_on_card(self):
+        p = plugin()
+        p.gpu_hw = [(990.0 + i, 2000.0, 3000.0, 95.0) for i in range(8)]
+        for i in range(6):
+            play(p, 1000.0 + i, spike_clk=1500)
+        play(p, 1010.0)
+        p.mem_next, p.arb = False, None
+        p._gtt = lambda: None
+        sm = p._last_game_sum({"fps_avg": 38.0, "target": 40})
+        self.assertEqual(sm["spikes"], "Ривки (7): переважно спад частоти GPU — 6 з 7")
+        p2 = plugin()
+        play(p2, 1000.0)
+        p2._gtt, p2.mem_next, p2.arb = (lambda: None), False, None
+        self.assertIsNone(p2._last_game_sum({"fps_avg": 38.0})["spikes"])   # 1 ривок — без висновку
+
+
+# ------------------------------------------------------------------ №2 пропуск слабкої сходинки
+
+LADDER = [{"sg.PostProcessQuality": "3", "sg.GlobalIlluminationQuality": "3", "sg.ReflectionQuality": "3"},
+          {"sg.PostProcessQuality": "2", "sg.GlobalIlluminationQuality": "3", "sg.ReflectionQuality": "3"},
+          {"sg.PostProcessQuality": "2", "sg.GlobalIlluminationQuality": "1", "sg.ReflectionQuality": "1"},
+          {"sg.PostProcessQuality": "1", "sg.GlobalIlluminationQuality": "0", "sg.ReflectionQuality": "0"}]
+
+
+def skip_entry(**last):
+    # прогноз запасу ≈39 (за ним — лише наступна сходинка), а виміряно 30 (дефіцит 25 %, як Romeo: 45 проти 36,8)
+    lst = dict({"level": 0, "p10": 39.0, "capped": False, "target": 40, "src": "m1", "m": 30.0, "held": 0.0,
+                "cs": 300, "gpu": 96, "pw_top": True, "gtt": 0.5, "hot": False, "res_chg": False}, **last)
+    return {"level": 0, "history": [], "bound": "gpu", "ladder_vals": AT.pack_ladder(LADDER), "last": lst}
+
+
+class SkipWeakStep(unittest.TestCase):
+    def test_romeo_postprocess_only_step_skipped(self):
+        e = skip_entry()
+        lvl, note = AT.decide(e, 40, 4)
+        self.assertEqual(lvl, 2)                                 # 0 → 1 лише PostProcess — одразу 2
+        self.assertEqual(e["skip_from"]["from"], 0)
+        self.assertIn("майже не легша", note)
+
+    def test_strict_conditions(self):
+        for bad in ({"pw_top": False}, {"pw_top": None}, {"gtt": 0.9}, {"hot": True}, {"res_chg": True},
+                    {"lim": True}, {"m": 36.0}, {"cs": 60}):
+            e = skip_entry(**bad)
+            e.pop("bound") if "gpu" in bad else None
+            lvl, _ = AT.decide(e, 40, 4)
+            self.assertLessEqual(lvl, 1, bad)
+        e = skip_entry(gpu=70)
+        e.pop("bound")
+        self.assertEqual(AT.decide(e, 40, 4)[0], 1)              # упор у GPU не підтверджено
+
+    def test_strong_step_not_skipped(self):
+        e = skip_entry(level=1)
+        e["level"] = 1                                           # 1 → 2: GI і відображення — справжня сходинка
+        self.assertEqual(AT.decide(e, 40, 4)[0], 2)
+        self.assertNotIn("skip_from", e)
+
+    def test_rollback_when_jump_did_not_help(self):
+        e = skip_entry()
+        AT.decide(e, 40, 4)
+        e["last"] = {"level": 2, "p10": 31.0, "capped": False, "target": 40, "src": "m1", "m": 30.5, "held": 0.0,
+                     "cs": 300}
+        lvl, note = AT.decide(e, 40, 4)
+        self.assertEqual(lvl, 0)                                 # графіка тут не допомагає — назад
+        self.assertTrue(e["converged"] and e["no_skip"])
+        self.assertIn("не додав FPS", note)
+
+    def test_jump_helped_keeps_going(self):
+        e = skip_entry()
+        AT.decide(e, 40, 4)
+        e["last"] = {"level": 2, "p10": 40.0, "capped": False, "target": 40, "src": "m1", "m": 39.5, "held": 0.9,
+                     "cs": 300}
+        lvl, _ = AT.decide(e, 40, 4)
+        self.assertGreaterEqual(lvl, 2)
+        self.assertNotIn("skip_from", e)
+
+
+class SkipConditionsRecorded(T.Base):
+    def test_record_tune_writes_conditions(self):
+        p = self.plugin()
+        p.tuning, p.tdp_state, p.quiet_next = True, "max", "res"
+        p.pw = mock.Mock(available=True, key=lambda i: "p:performance:n")
+        p.tdp_cur = 4
+        p._tdp_top = lambda: 4
+        p.ctx_ring = [{"t": time.time(), "gtt": 0.62, "psi": None, "pwr": False}]
+        self.put({"applied_level": 1, "level": 1, "steps": 4, "engine": "unreal", "history": []})
+        p._record_tune(36.0)
+        last = self.tune()[KEY]["last"]
+        self.assertEqual((last["pw_top"], last["gtt"], last["hot"], last["res_chg"]), (True, 0.62, False, True))
+
+
+# ------------------------------------------------------------------ №3 адаптивна нижча ціль
+
+class LowTarget(unittest.TestCase):
+    def plugin(self, floor=35):
+        p = plugin()
+        p.settings = dict(main.DEFAULT_SETTINGS, quality_target="40")
+        p.device = {"id": "legion_go_s", "max_hz": 120, "vrr_range": [48, 120], "quality_target": 40,
+                    "tiers": [30, 40, 60]}
+        p.games = {APP: {"low_floor": floor}} if floor else {APP: {}}
+        p.phase, p.tdp_state, p.tuning, p.hot, p.hung = "manual", "off", False, False, False
+        p._just_resumed = lambda now: False
+        p._vrr = lambda: False
+        p._qgame = lambda: None
+        p._tune_entry = lambda a=None: {"applied_level": 3, "steps": 4, "converged": True}
+        p._smooth = lambda since=0.0, span=None, now=None: {"secs": 120, "avg": 36.0, "low1": 33.0, "stutters_min": 0.2}
+        p._save_games_bg = quiet
+        return p
+
+    def play(self, p, fps, n=12, t0=1000.0, gpu=95.0):
+        t = t0
+        for _ in range(n):
+            p.samples = [(t + i, fps, gpu) for i in range(11)]
+            p._manual_meas(t + 10.5)
+            p._low_tick(t + 10.5, 40)
+            t += 11.0
+        return t
+
+    def test_steps_down_then_confirms(self):
+        p = self.plugin()
+        t = self.play(p, 36.5)                                   # 40 стійко не тримається
+        self.assertEqual(p.low_trial["to"], 36)
+        self.assertEqual(p._low_base(40), 36)                    # ручна гілка поставить 36
+        p.base = 36
+        with mock.patch.object(C, "smooth_verdict", lambda *a, **k: "good"):
+            self.play(p, 36.0, t0=t)
+        self.assertEqual(p.games[APP]["low_base"], 36)          # 36 тримається рівно — запам'ятав
+        self.assertIn("Ліміт 36 замість 40", p.low_note)
+
+    def test_without_permission_unchanged(self):
+        p = self.plugin(floor=None)
+        self.play(p, 30.0)
+        self.assertIsNone(p.low_trial)
+        self.assertEqual(p._low_base(40), 40)
+
+    def test_not_before_corrections_exhausted(self):
+        p = self.plugin()
+        p._tune_entry = lambda a=None: {"applied_level": 1, "steps": 4}   # графіку ще підбирають
+        self.play(p, 30.0)
+        self.assertIsNone(p.low_trial)
+        p2 = self.plugin()
+        p2.tdp_state, p2.tdp_cur, p2._tdp_top = "settled", 2, (lambda: 4)   # живлення не на стелі
+        self.play(p2, 30.0)
+        self.assertIsNone(p2.low_trial)
+
+    def test_floor_respected(self):
+        p = self.plugin(floor=36)
+        t = self.play(p, 30.0)
+        self.assertEqual(p.low_trial["to"], 36)
+        p.base = 36
+        self.play(p, 30.0, t0=t)                                 # і 36 не тримається — нижче межі не йде
+        self.assertEqual(p.low_trial["to"], 36)
+
+    def test_up_again_with_headroom(self):
+        p = self.plugin()
+        p.games[APP]["low_base"] = 36
+        p.base = 36
+        p._mode = lambda: "40"
+        self.play(p, 36.0, n=31, gpu=60.0)                       # 36 з GPU 60 % — запас ≈50 FPS
+        p._low_session_end()
+        self.assertNotIn("low_base", p.games[APP])
+        self.assertIn("знову ліміт 40", p.low_note)
+
+    def test_options_and_callable(self):
+        import asyncio
+        p = self.plugin()
+        p.sfg = 2
+        self.assertEqual(p._low_opts(40), [36, 35, 32, 30])       # з MAKO ×2 — вихід 72 / 70 / 64 / 60 у межах VRR
+        self.assertEqual(p._low_opts(30), [])
+        self.assertEqual(p._low_opts(36), [35, 32, 30])
+        self.assertTrue(asyncio.run(p.set_game_low_floor(APP, 32)))
+        self.assertEqual(p.games[APP]["low_floor"], 32)
+        self.assertFalse(asyncio.run(p.set_game_low_floor(APP, 33)))
+        self.assertTrue(asyncio.run(p.set_game_low_floor(APP, None)))
+        self.assertNotIn("low_floor", p.games[APP])
+
+
+# ------------------------------------------------------------------ №4 відеопам'ять
+
+class GttHistory(unittest.TestCase):
+    def test_gtt_tick_history(self):
+        p = plugin()
+        p._gtt_forecast = quiet
+        p._gtt_claim = lambda: False
+        seq = [(0, 0.60), (60, 0.70), (120, 0.81), (180, 0.86), (200, 0.87), (220, 0.88), (240, 0.91), (248, 0.915),
+               (256, 0.92), (264, 0.92), (272, 0.925), (280, 0.93), (288, 0.93), (296, 0.93), (300, 0.93), (306, 0.96)]
+        for live, frac in seq:
+            p.live_sm_s = float(live)
+            with mock.patch.object(main.Plugin, "_gtt", classmethod(lambda cls: (int(frac * 8e9), int(8e9)))):
+                p._gtt_tick(1000.0 + live)
+        s = p._gtt_session()
+        self.assertEqual(s["at"], {"60": 0.7, "180": 0.86, "300": 0.93})
+        self.assertEqual(s["hi90_s"], 66)                        # 240 → 306 с вище 90 %
+        self.assertEqual(s["reach"], {"0.8": 120, "0.9": 240, "0.95": 306})
+        self.assertGreater(s["rate_pm"], 0)
+
+    def test_mem_drop_effective_by_time_to_90(self):
+        self.assertTrue(main.Plugin._mem_later({"to90": 180}, 480, 900))     # з 3 до 8 хв — діє, хоч пік той самий
+        self.assertTrue(main.Plugin._mem_later({"to90": 180}, None, 600))    # не дійшла за довшу гру
+        self.assertFalse(main.Plugin._mem_later({"to90": 180}, 200, 900))
+        self.assertFalse(main.Plugin._mem_later({"to90": None}, None, 900))
+
+
+class MemExhausted(T.Base):
+    def test_no_pointless_drop(self):
+        p = self.plugin()
+        self.put({"engine": "unreal", "mem_drop": 1, "applied_level": 2,
+                  "applied_values": {"sg.TextureQuality": "1", "sg.ShadowQuality": "2"},
+                  "original": {"sg.TextureQuality": "3"}})
+        p._gtt_hits_add = quiet
+        p._gtt_mark(APP, int(7.9e9), int(8e9))
+        e = self.tune()[KEY]
+        self.assertEqual(e["mem_drop"], 1)                       # текстури вже «середні» — не знижуємо марно
+        self.assertEqual(e["mem_exhausted"]["why"], "floor")
+        self.assertIn("безпечного мінімуму", " ".join(ev["body"] for ev in p.events))
+
+    def test_not_applied_detected(self):
+        e = {"mem_drop": 2, "applied_values": {"sg.TextureQuality": "3"}, "original": {"sg.TextureQuality": "3"}}
+        self.assertEqual(main.Plugin._mem_state(e), "not_applied")
+        self.assertIsNone(main.Plugin._mem_state({"mem_drop": 1, "applied_values": {"sg.TextureQuality": "2"},
+                                                  "original": {"sg.TextureQuality": "3"}}))
+        self.assertEqual(main.Plugin._mem_state({"mem_noop": True}), "noop")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -153,6 +153,9 @@ export type LastGame = {
   why?: string[];
   /** 1.0.5: вибір живлення / турбо CPU (скільки ват заощаджено або чому турбо вимкнено) */
   power?: string | null;
+  /** 1.0.6: домінантна причина ривків і адаптивна нижча ціль */
+  spikes?: string | null;
+  low?: string | null;
 };
 
 export type GameLimit = {
@@ -167,6 +170,10 @@ export type GameLimit = {
   /** що діє зараз (за поточним джерелом живлення) і звідки */
   now: string;
   src: "game" | "all";
+  /** 1.0.6: «дозволити нижче до N» (лише фіксований ліміт гри); збережена нижча ціль; варіанти нижньої межі */
+  low_floor?: number | null;
+  low_base?: number | null;
+  low_opts?: number[];
 };
 
 export type Energy = {
