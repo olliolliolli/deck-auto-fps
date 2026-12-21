@@ -36,6 +36,18 @@ fi
 #     Вичерпано — решта кроків пропускається, гра стартує як є (у журнал)
 BUDGET_S="${AUTOFPS_BUDGET_S:-25}"
 BUDGET_T0=$SECONDS
+# --- 1.0.4: час етапів запуску в мс — без окремого процесу для вимірювання (EPOCHREALTIME bash 5; запас — date):
+#     у wrapper.log рядок «launch_ms total=… check=… rules=… cap=… tune=… res=… ue=… intro=… hlx=… other=…»
+_now_ms() {
+  local t="${EPOCHREALTIME:-}"
+  t="${t/[.,]/}"
+  # лише цифри — інакше арифметика bash могла б обірвати обгортку; запас — секунди bash (без зовнішніх команд)
+  if [[ "$t" =~ ^[0-9]{1,18}$ ]]; then _MS=$(( 10#$t / 1000 )); else _MS=$(( SECONDS * 1000 )); fi
+}
+_now_ms; LMS_T0=$_MS; LMS_MARK=$_MS; LMS=""; LMS_SUM=0
+_lms_mark() { _now_ms; LMS_MARK=$_MS; }
+_lms() { _now_ms; local d=$(( _MS - LMS_MARK )); LMS="$LMS $1=$d"; LMS_SUM=$(( LMS_SUM + d )); LMS_MARK=$_MS; }
+_lms_line() { _now_ms; local tot=$(( _MS - LMS_T0 )); echo "launch_ms total=$tot$LMS other=$(( tot - LMS_SUM ))"; }
 # budget <таймаут кроку, с> <назва> [мінімум, с]: друкує таймаут з урахуванням залишку бюджету;
 # код 1 — залишку менше за мінімум (типово 1 с), крок пропускаємо
 budget() {
@@ -100,6 +112,7 @@ if [ "${#APPID}" -ge 10 ] && [ "$APPID" -ge 2147483648 ] 2>/dev/null; then SKIP_
 NEXUS_ID=""; SKIP_FSR=0
 case "$*" in *xodus-nexus/shortcuts/launch-game*)
   NEXUS_ID="$(printf '%s\n' "$@" | grep -m1 -xE '[a-f0-9]{16}')" ;; esac
+_lms_mark
 if [ -n "$NEXUS_ID" ] && [ -f "$DIR/nexus.py" ]; then
   NX_LAUNCH="$(printf '%s\n' "$@" | grep -m1 'xodus-nexus/shortcuts/launch-game')"
   NX=""; _t="$(budget 5 nexus)" && NX="$(timeout "$_t" python3 "$DIR/nexus.py" info "$NEXUS_ID" "$NX_LAUNCH" 2>/dev/null)"
@@ -112,8 +125,10 @@ if [ -n "$NEXUS_ID" ] && [ -f "$DIR/nexus.py" ]; then
     log "Nexus (Game Pass): гра з античитом або ще не встановлена — файли гри не чіпаю"
   fi
 fi
+_lms nexus
 [ "$SKIP_GAME" = 0 ] && [ -z "$NEXUS_ID" ] && [ -f "$DIR/gamecheck.py" ] && _t="$(budget 5 gamecheck)" \
   && timeout "$_t" python3 "$DIR/gamecheck.py" "$APPID" "$@" >>"$LOG" 2>&1
+_lms check
 
 # --- чи активна генерація кадрів MAKO — потрібно ще ДО підбору графіки: ціль графіки =
 #     ліміт ÷ множник саме цього запуску. mako-run ставить ENABLE_MAKO=1, якщо шар увімкнено
@@ -141,6 +156,7 @@ fi
 #     (гра закривалась з ним), додаткові аргументи запуску (Cyberpunk: --launcher-skip). Відповідь —
 #     лише рядки MAKO=off <чому> / ARG=<аргумент> / NOTE=<текст>; будь-яка помилка = правил немає.
 #     MAKO=off діє і в безпечному режимі (гра падала з MAKO), аргументи — лише в звичайному
+_lms_mark
 ER_ARGS=()
 if [ -f "$DIR/engine_rules.py" ] && _t="$(budget 5 "правила рушіїв")"; then
   _mk=0; [ "$ENABLE_MAKO" = "1" ] && [ "$DISABLE_MAKO" != "1" ] && _mk=1
@@ -176,10 +192,12 @@ export AUTOFPS_EXT_FG AUTOFPS_FG_TOOL
 # --- 1.0.2: стартовий ліміт MangoHud — одразу, як відомо MAKO (множник цього запуску), до підбору графіки, твіків
 #     і FSR 4: раніше вичерпаний ними бюджет запуску лишав гру з MAKO без ліміту MangoHud до наступного запуску.
 #     Сам mangohud_limit.conf, як і раніше, пишемо перед запуском гри
+_lms rules
 START_CAP=""
 if [ "$MODE" != "safe" ] && [ ! -f "$CFG/no_mangohud_$APPID" ] && _t="$(budget 5 "ліміт MangoHud")"; then
   START_CAP="$(timeout "$_t" python3 "$DIR/autofps_common.py" start_cap "$APPID" "${AUTOFPS_EXT_FG:-0}" 2>/dev/null | tr -cd '0-9')"
 fi
+_lms cap
 
 # --- Battle.net буває лише в одному екземплярі: якщо він уже працює (запущений без MAKO), гра
 #     стартує з ним і не отримає шар MAKO — попереджаємо (плагін покаже тост)
@@ -205,6 +223,7 @@ fi
 
 # --- автопідбір графіки (не в безпечному режимі: зміни конфігів теж можуть бути причиною)
 rm -f "$CACHE/tuning_now" 2>/dev/null
+_lms_mark
 if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/autotune.py" ] && _t="$(budget 15 "підбір графіки")"; then
   # у безпечному режимі autotune лише повертає оригінальні налаштування гри (якщо ми їх міняли)
   AUTOFPS_SAFE=$([ "$MODE" = "safe" ] && echo 1 || echo 0) AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" \
@@ -212,25 +231,30 @@ if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/autotune.py" ] && _t="$(budget 15 "під�
     || log "autotune завершився з помилкою (ігнорую)"
 fi
 TUNING="$(cat "$CACHE/tuning_now" 2>/dev/null)"
+_lms tune
 # --- роздільність, збережена в самій грі, під поточний екран (консоль 16:10 / телевізор 16:9)
 if [ "$SKIP_GAME" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/res_fix.py" ] && _t="$(budget 10 "роздільність гри")"; then
   AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout "$_t" python3 "${J[@]}" "$DIR/res_fix.py" "$APPID" "$@" >>"$LOG" 2>&1     || log "res_fix завершився з помилкою (ігнорую)"
 fi
+_lms res
 # --- Unreal Engine 5: твік Engine.ini (кеш шейдерів, рівніший кадр, дешевші важкі ефекти)
 if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/ue_tweaks.py" ] && _t="$(budget 20 "твік Unreal")"; then
   if [ "$MODE" != "safe" ]; then UE_CMD=apply; else UE_CMD=remove; fi
   AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout "$_t" python3 "${J[@]}" "$DIR/ue_tweaks.py" "$UE_CMD" "$APPID" "$@" >>"$LOG" 2>&1 \
     || log "ue_tweaks завершився з помилкою (ігнорую)"
 fi
+_lms ue
 # --- пропуск вступних заставок (перемикач у меню; у безпечному режимі — повернути як було)
 if [ "$SKIP_GAME" = 0 ] && [ -f "$DIR/intro.py" ] && _t="$(budget 15 "пропуск заставок")"; then
   if [ "$MODE" != "safe" ]; then IN_CMD=apply; else IN_CMD=remove; fi
   AUTOFPS_INSTALL="$NX_INSTALL" AUTOFPS_COMPAT="$NX_COMPAT" timeout "$_t" python3 "${J[@]}" "$DIR/intro.py" "$IN_CMD" "$APPID" "$@" >>"$LOG" 2>&1 || log "intro завершився з помилкою (ігнорую)"
 fi
+_lms intro
 
 # --- FSR 4 Lite (HLX): перевірити файли в грі (після оновлення гри / HLX ставиться знову) і сказати
 #     Wine брати підмінну бібліотеку з теки гри. Старий OptiScaler AutoFPS прибрано в 0.87
 OPTI_DLL=""; OPTI_METHOD=""; OPTI_LL=0
+_lms_mark
 # FSR 4 Lite копіює файли в теку гри — не починаємо, якщо лишилось < 5 с (обірваний крок гірший за пропущений)
 if [ "$SKIP_GAME" = 0 ] && [ "$SKIP_FSR" = 0 ] && [ "$MODE" != "safe" ] && [ -f "$DIR/hlx.py" ] \
     && _t="$(budget 120 "FSR 4 Lite" 5)"; then
@@ -240,6 +264,7 @@ if [ "$SKIP_GAME" = 0 ] && [ "$SKIP_FSR" = 0 ] && [ "$MODE" != "safe" ] && [ -f 
   OPTI_METHOD="$(echo "$OPTI_OUT" | sed -n 's/^METHOD=//p')"
   OPTI_LL="$(echo "$OPTI_OUT" | sed -n 's/^LL=//p' | tr -cd '0-9')"
 fi
+_lms hlx
 # --- звук: більший буфер PulseAudio для ігор з тріском (Stellar Blade при стрільбі). Значення —
 #     ~/.config/autofps/audio/<appid> (мс, 0 — не чіпати), інакше список KNOWN з audio.py
 AUDIO_MS=""
@@ -256,7 +281,9 @@ if [ "$SKIP_GAME" = 0 ] && [ "$SKIP_FSR" = 0 ] && [ "$MODE" = "safe" ] && [ -f "
     && _t="$(budget 60 "FSR 4 Lite (безпечний режим)" 5)"; then
   # безпечний режим: HLX FSR 4 / REFramework прибрати з теки гри (Proton вантажить їх і без override);
   # гра лишається «увімкненою» — повернеться, коли режим знову стане звичайним
+  _lms_mark
   AUTOFPS_INSTALL="$NX_INSTALL" timeout "$_t" python3 "$DIR/hlx.py" suspend "$APPID" >>"$LOG" 2>&1 || log "hlx suspend: помилка (ігнорую)"
+  _lms hlx_off
 fi
 if [ -n "$OPTI_DLL" ]; then
   export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}${OPTI_DLL}=n,b"
@@ -321,6 +348,7 @@ fi
 EXT_FG="$AUTOFPS_EXT_FG"
 WANT=0; FG_WANT=0
 log "mangohud=$USE_MANGO, генерація кадрів MAKO: $EXT_FG (кроки до старту: $(( SECONDS - BUDGET_T0 )) с)"
+log "$(_lms_line)"
 
 # 1.0: атомарно — плагін читає current.json щосекунди й не має бачити недописаний файл
 printf '{"appid":"%s","pid":%d,"started":%d,"mode":"%s","mangohud":%d,"fg":%d,"fg_want":%d,"opti":"%s","opti_method":"%s","ext_fg":%d,"fg_tool":"%s","ll":%d,"session":"%s"}\n' \

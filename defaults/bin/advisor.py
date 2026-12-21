@@ -49,15 +49,36 @@ class SessAgg:
         self.t0 = t0 or time.time()
         self.bins = {}
         self.n_bat = self.n_ac = self.n_ac_dis = 0
-        self.thr = {"power": 0, "hot": 0}
+        self.thr = {"power": 0, "hot": 0, "hot_flag": 0}   # 1.0.4: hot — підтверджено температурою
         self.mako = []
         self.prev = None
         self.bl_pairs = []
         self.charge = []
+        # 1.0.4: і від мережі (вати лише коли відомі); у пам'яті — лише суми, кількості й максимуми (без кадрів).
+        # FPS сесії — з тих самих чистих 10-с вікон, що й підбір графіки (main.sess_meas), а не з цих зразків
+        self.perf = {"temp_sum": 0.0, "temp_n": 0, "temp_max": None, "soc_sum": 0.0, "soc_n": 0,
+                     "power": 0, "hot": 0, "hot_flag": 0, "top_n": 0, "top_fps": 0.0}
+
+    def _add_perf(self, s):
+        p = self.perf
+        if s.get("temp") is not None:
+            t = float(s["temp"])
+            p["temp_sum"] += t
+            p["temp_n"] += 1
+            p["temp_max"] = t if p["temp_max"] is None else max(p["temp_max"], t)
+        if s.get("soc") is not None:
+            p["soc_sum"] += float(s["soc"])
+            p["soc_n"] += 1
+        if s.get("throttle") in ("power", "hot", "hot_flag"):
+            p[s["throttle"]] += 1
+        if s.get("top") and s.get("fps") is not None:      # на найпотужнішій сходинці живлення пристрою
+            p["top_n"] += 1
+            p["top_fps"] += float(s["fps"])
 
     def add(self, s, now=None):
-        """s: prof, ac, dis, sys, soc, gfx, cpu, misc, rest, fps, gpu, br, throttle, charge_w."""
+        """s: prof, ac, dis, sys, soc, gfx, cpu, misc, rest, fps, gpu, br, throttle, charge_w, temp."""
         now = now or time.time()
+        self._add_perf(s)
         if s.get("ac"):
             self.n_ac += 1
             if s.get("dis"):
@@ -83,6 +104,40 @@ class SessAgg:
     def add_mako(self, share):
         if share is not None and 0 <= share <= 1:
             self.mako.append(share)
+
+    def perf_summary(self, target=None, smooth=None, windows=None):
+        """1.0.4: агрегати продуктивності сесії (батарея й мережа). windows — виміряний FPS чистих 10-с вікон (як у
+        підборі графіки; None — вікно впритул у власний ліміт, нижчий за ціль): clean_s, fps_avg / fps_p10,
+        held_pct (частка вікон ≥ 95 % цілі), limited_s; fps_low1 / stutters_min — з плавності кадрів (за smooth_s
+        останніх секунд); температура APU, секунди упору в ліміт потужності, середні вати APU, гра на стелі живлення."""
+        p = self.perf
+        win = list(windows or [])
+        fps = sorted(float(x) for x in win if x is not None)
+        out = {"clean_s": len(win) * 10, "limited_s": sum(1 for x in win if x is None) * 10}
+        if fps:
+            out["fps_avg"] = round(sum(fps) / len(fps), 1)
+            out["fps_p10"] = round(fps[int(0.10 * (len(fps) - 1))], 1)
+            if target:
+                out["held_pct"] = round(100.0 * sum(1 for x in fps if x >= target * 0.95) / len(fps))
+        sm = smooth or {}
+        if sm.get("low1") is not None:
+            out["fps_low1"] = round(float(sm["low1"]), 1)
+        if sm.get("stutters_min") is not None:
+            out["stutters_min"] = round(float(sm["stutters_min"]), 1)
+        if sm.get("secs") is not None:
+            out["smooth_s"] = int(sm["secs"])
+        if p["temp_n"]:
+            out["temp_avg"] = round(p["temp_sum"] / p["temp_n"])
+            out["temp_max"] = round(p["temp_max"])
+        if p["soc_n"]:
+            out["soc_w"] = round(p["soc_sum"] / p["soc_n"], 2)
+        out["top_s"] = p["top_n"] * SAMPLE_S
+        if p["top_n"]:
+            out["top_fps"] = round(p["top_fps"] / p["top_n"], 1)
+        out["power_limited_s"] = p["power"] * SAMPLE_S
+        out["hot_s"] = p["hot"] * SAMPLE_S
+        out["hot_flag_s"] = p["hot_flag"] * SAMPLE_S
+        return out
 
     def finalize(self, info, now=None):
         """info: base, mult, mode, tune{level,steps,bound,user_level,mem_drop,engine,converged},

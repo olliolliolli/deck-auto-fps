@@ -2025,7 +2025,7 @@ def ineffective_retest(entry):
     entry["ineffective_runs"] = int(entry.get("ineffective_runs") or 0) + 1
     if entry["ineffective_runs"] < INEFFECTIVE_RETEST:
         return False
-    for k in ("ineffective", "ineffective_runs", "converged", "history", "failed", "ok", "rough", "last"):
+    for k in ("ineffective", "ineffective_runs", "converged", "history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "last"):
         entry.pop(k, None)
     return True
 
@@ -2107,7 +2107,7 @@ def quiet_plan(value, target, lvl, steps, hist=None, native=True, res_ok=False, 
     return "lower_gfx"
 
 
-SIG_STATE = ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "start_scaled",
+SIG_STATE = ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "ineffective", "last", "start_scaled",
              "quiet_fail", "ladder_vals", "level", "failed_sus", "drift")
 SIG_ARCHIVE_N = 3
 
@@ -2360,6 +2360,66 @@ def sus_expire(entry, now=None):
     return gone
 
 
+# 1.0.4: «сходинка тримає ціль» — лише за ВИМІРЯНИМ FPS гри (кадри / час у чистих 10-с вікнах), а не за прогнозом
+# запасу (оцінка за навантаженням GPU, коли гра впирається в ліміт: Romeo — прогноз 45, а справді 36,8 при цілі 40).
+# Прогноз (p10 у history) — лише для вибору наступної проби й пояснень
+MEAS_OK_AVG = 0.97       # середній виміряний FPS ≥ стільки від цілі…
+MEAS_OK_HELD = 0.85      # …і щонайменше стільки чистих вікон тримають ≥ 95 % цілі
+MEAS_FAIL_AVG = 0.95     # середній виміряний нижче цього — «не тягне»
+MEAS_MIN_S = 120         # вердикт за виміряним — від стількох секунд чистої гри на сходинці…
+MEAS_MAX_RECS = 5        # …набраних з останніх (до стількох) замірів тієї самої цілі (короткі сесії складаються)
+EDGE_MAX = 3             # «на межі» стільки замірів поспіль — далі явне рішення: лишаємо сходинку (не знижуємо)
+LIMITED_PARK = 3         # гра стільки замірів поспіль впирається у власний ліміт FPS, нижчий за ціль графіки, —
+PARK_RUNS, PARK_DAYS = 10, 14   # …підбір на паузі (не «тримає ціль»): до зміни цілі / ліміту або через стільки запусків / днів
+
+
+def _meas_recs(recs, target):
+    """Заміри нового формату (src, 1.0.4) цієї сходинки, придатні для вердикту утримання: з виміряним FPS і тією самою
+    ціллю (held рахується від цілі; старі p10 — лише для прогнозу). Від найновішого, поки не набереться MEAS_MIN_S
+    секунд чистої гри (щонайбільше MEAS_MAX_RECS)."""
+    out, cs = [], 0
+    for h in reversed([h for h in recs or [] if isinstance(h, dict)]):
+        if h.get("m") is None or h.get("lim") or not h.get("src") or h.get("tg") is None \
+                or float(h["tg"]) != float(target):
+            continue                                   # held — від цілі: лише заміри 1.0.4 з тією самою ціллю
+        out.append(h)
+        cs += max(0, int(h.get("cs") or 0))
+        if cs >= MEAS_MIN_S or len(out) >= MEAS_MAX_RECS:
+            break
+    return list(reversed(out)), cs
+
+
+def measured_verdict(recs, target):
+    """Вердикт сходинки за виміряним FPS гри: ok | fail | edge (на межі) | few (замало чистої гри) | limited (гра
+    впиралась у ВЛАСНИЙ ліміт FPS, нижчий за ціль графіки — це не «не тягне») | None — заміри старого формату (до
+    1.0.4: як раніше, за p10). recs — заміри цієї сходинки (history)."""
+    recs = [h for h in recs or [] if isinstance(h, dict)]
+    if not target or not any(h.get("src") for h in recs):
+        return None
+    use, cs = _meas_recs(recs, target)
+    if not use:
+        return "limited" if any(h.get("lim") for h in recs) else "few"
+    if cs < MEAS_MIN_S:
+        return "limited" if recs[-1].get("lim") else "few"
+    w = [max(1, int(h.get("cs") or 0)) for h in use]
+    m = sum(float(h["m"]) * x for h, x in zip(use, w)) / sum(w)
+    held = sum(float(h.get("held") or 0) * x for h, x in zip(use, w)) / sum(w)
+    if m >= target * MEAS_OK_AVG and held >= MEAS_OK_HELD:
+        return "ok"
+    if m < target * MEAS_FAIL_AVG:
+        return "fail"
+    return "edge"
+
+
+def measured_fps(recs, target=None):
+    """Виміряний FPS сходинки (зважено за чистими секундами замірів, що йдуть у вердикт) або None."""
+    use, _cs = _meas_recs(recs, target) if target else ([h for h in recs or [] if h.get("m") is not None][-2:], 0)
+    if not use:
+        return None
+    w = [max(1, int(h.get("cs") or 0)) for h in use]
+    return sum(float(h["m"]) * x for h, x in zip(use, w)) / sum(w)
+
+
 def decide(entry, target, n, floor=0, quiet=False):
     """Повертає (нова_сходинка, пояснення). Змінює entry на місці.
     quiet — тихий режим (0.91): сходинки з quiet_fail (на стелі тихого живлення не тримали ціль або
@@ -2385,15 +2445,29 @@ def decide(entry, target, n, floor=0, quiet=False):
                          "термін підозри минув")
     if entry.get("converged") or entry.get("ineffective"):
         return lvl, entry.get("decision_note") or entry.get("note", "")
+    pk = entry.get("parked") if isinstance(entry.get("parked"), dict) else None
+    if pk:
+        # 1.0.4: підбір на паузі (гра впиралась у власний нижчий ліміт) — до зміни цілі або нового заміру без такого
+        # ліміту (його приносить last), або через PARK_RUNS запусків / PARK_DAYS днів — контрольна перевірка
+        due = C.mark_due(pk, int(entry.get("runs") or 0), int(time.time()), PARK_RUNS, PARK_DAYS)
+        if float(pk.get("target") or 0) == float(target) and not due and not (last and not last.get("lim")):
+            if last:
+                entry["last"] = last                   # замір лишається до перевірки
+            return lvl, pk.get("note") or "Підбір графіки на паузі: ліміт FPS нижчий за ціль графіки"
+        entry.pop("parked", None)
+        entry.pop("limited_n", None)
     hist = entry.setdefault("history", [])
     if last and isinstance(last.get("c"), dict):
         entry["cond"] = last["c"]                  # умови останнього заміру — для прогнозу при старті
     cond = entry.get("cond")
     if last and last.get("level") == lvl:
         rec = {"level": lvl, "p10": round(float(last["p10"]), 1)}
-        for k in ("c", "gpu", "capped"):           # 0.95: умови заміру (MAKO, роздільність, тихий режим…)
+        # 0.95: умови заміру (MAKO, роздільність, тихий режим…); 1.0.4: виміряне (m, held, cs) окремо від прогнозу
+        for k in ("c", "gpu", "capped", "m", "held", "cs", "src", "lim", "cap"):
             if last.get(k) is not None:
                 rec[k] = last[k]
+        if last.get("src") and last.get("target") is not None:
+            rec["tg"] = last["target"]                 # 1.0.4: ціль, від якої рахується held
         hist.append(rec)
         del hist[:-24]
     # модель «FPS від сходинки» — лише за тих самих умов (старі заміри без умов — сумісні)
@@ -2421,10 +2495,43 @@ def decide(entry, target, n, floor=0, quiet=False):
     failed = set(entry.get("failed", []))
     ok = set(entry.get("ok", []))
     r = p10 / target
-    if r >= 0.97:
+    here_recs = [h for h in hist if int(h["level"]) == lvl]
+    mv = measured_verdict(here_recs, target)
+    shown = measured_fps(here_recs, target) if mv in ("ok", "fail", "edge") else None
+    fresh = bool(last and last.get("level") == lvl)    # у цьому рішенні є новий замір сходинки
+    edges = entry.get("edge_n") if isinstance(entry.get("edge_n"), dict) else {}
+    if edges.get("tg") is not None and float(edges["tg"]) != float(target):
+        edges = {}                                     # ціль змінилась — перевірки «на межі» з початку
+    if mv is None:                                     # заміри до 1.0.4 — як раніше, за прогнозом
+        if r >= 0.97:
+            ok.add(lvl)
+        elif r < 0.95:
+            failed.add(lvl)                            # між 0.95 і 0.97 — на межі: ще не вирок
+    elif mv == "ok":
         ok.add(lvl)
-    elif r < 0.95:
-        failed.add(lvl)                                # між 0.95 і 0.97 — на межі: ще не вирок
+        failed.discard(lvl)                            # виміряне підтвердило — стара позначка «не тягне» застаріла
+    elif mv == "fail":
+        failed.add(lvl)
+        ok.discard(lvl)                                # прогноз обіцяв запас, а виміряне не тримає ціль
+    else:
+        ok.discard(lvl)                                # «тримає» — лише за виміряним; на межі / замало — ще ні
+        # рев'ю-2: прогноз за навантаженням GPU — не вирок («не тягне» / «недосяжна») ні при замалій грі, ні при
+        # власному ліміті нижче цілі; лише підказка для наступної проби
+    if mv == "edge" and fresh:
+        edges[str(lvl)] = int(edges.get(str(lvl)) or 0) + 1
+    elif mv != "edge":
+        edges.pop(str(lvl), None)
+    if any(k != "tg" for k in edges):
+        edges["tg"] = target
+        entry["edge_n"] = edges
+    else:
+        entry.pop("edge_n", None)
+    edge_final = mv == "edge" and int(edges.get(str(lvl)) or 0) >= EDGE_MAX
+    if shown is not None:
+        entry["measured"] = {"level": lvl, "fps": round(shown, 1), "est": round(p10, 1), "verdict": mv}
+    else:
+        entry.pop("measured", None)                    # не від цієї сходинки / ще не виміряно
+    p10_txt = shown if shown is not None else p10    # у поясненнях — виміряне, коли є
     # плавність (0.90): середнє тягне, а кадри нерівні (1% low нижче порогу / часті ривки) — сходинка
     # теж «не тягне»; ривки через підкачку плагін у вирок не бере
     rough = set(int(x) for x in entry.get("rough", []))
@@ -2456,6 +2563,44 @@ def decide(entry, target, n, floor=0, quiet=False):
         want = min(n - 1, lvl + 1)
     if want < lvl and lvl <= floor:
         want = lvl                                  # уже на налаштуваннях гравця — вище не йдемо
+    if want < lvl and mv in ("few", "limited", "edge"):
+        want = lvl                                  # 1.0.4: вище за якістю — лише з вердиктом за виміряним
+    indep = lvl in failed or lvl in qf or lvl in rough     # незалежний підтверджений негативний сигнал
+    if mv == "limited" and not indep:
+        # рев'ю-2: власний ліміт нижчий за ціль — сходинку не змінюємо в жоден бік (ні через failed, ні через прогноз);
+        # кілька таких замірів поспіль — підбір на паузі (без converged: «тримає 40» за грою на 30 не підтверджуємо)
+        cap = next((h.get("cap") for h in reversed(here_recs) if h.get("cap")), None)
+        ln = entry.get("limited_n") if isinstance(entry.get("limited_n"), dict) else {}
+        if fresh:
+            ln = {"n": int(ln.get("n") or 0) + 1 if float(ln.get("target") or 0) == float(target) else 1,
+                  "target": target}
+        entry["limited_n"] = ln
+        if int(ln.get("n") or 0) >= LIMITED_PARK:
+            note = (f"Підбір графіки на паузі: ліміт FPS ({cap:.0f}) нижчий за ціль графіки {target}, гра впирається в нього"
+                    if cap else f"Підбір графіки на паузі: ліміт FPS нижчий за ціль графіки {target}") + \
+                " — продовжу, коли ліміт або ціль зміняться"
+            # позначка з терміном (як autofps_common.mark_*): t — коли, s — на якому запуску, n — скільки разів
+            entry["parked"] = {"target": target, "cap": cap, "note": note, "t": int(time.time()),
+                               "s": int(entry.get("runs") or 0), "n": 1}
+            return lvl, note
+        return lvl, (f"Сходинка {lvl + 1}/{n}: ліміт FPS нижчий за ціль графіки {target} — графіку не змінюю, "
+                     "вимірюю, коли ліміт дозволить")
+    if mv != "limited":
+        entry.pop("limited_n", None)
+    if want == lvl and lvl not in failed and lvl not in qf and lvl not in rough:
+        # 1.0.4: «Готово» — лише з вердиктом за виміряним; замало гри / власний ліміт нижчий за ціль / на межі —
+        # та сама сходинка ще раз (без converged)
+        if mv == "few":
+            return lvl, f"Сходинка {lvl + 1}/{n}: замало чистої гри для висновку — вимірюю далі"
+        if mv == "limited":
+            return lvl, (f"Сходинка {lvl + 1}/{n}: ліміт FPS нижчий за ціль графіки {target} — графіку не змінюю, "
+                         "вимірюю, коли ліміт дозволить")
+        if mv == "edge" and not edge_final:
+            return lvl, (f"Сходинка {lvl + 1}/{n}: ≈{p10_txt:.0f} FPS при цілі {target} — на межі, перевіряю ще раз")
+        if edge_final:
+            entry["converged"] = True
+            return lvl, (f"Готово: сходинка {lvl + 1}/{n} — на межі цілі {target} (≈{p10_txt:.0f} FPS), "
+                         "графіку не знижую")
     if want == lvl:
         entry["converged"] = True
         if lvl in qf:
@@ -2465,14 +2610,14 @@ def decide(entry, target, n, floor=0, quiet=False):
             return lvl, (f"Навіть на мінімумі кадри нерівні при цілі {target}{low}. "
                          "Знизь ліміт FPS або вимкни генерацію кадрів (вкладка MAKO)")
         if lvl in failed:
-            return lvl, (f"Навіть на мінімумі ≈{p10:.0f} FPS — ціль {target} недосяжна. "
+            return lvl, (f"Навіть на мінімумі ≈{p10_txt:.0f} FPS — ціль {target} недосяжна. "
                          "Знизь ліміт FPS або ввімкни генерацію кадрів")
-        return lvl, f"Готово: сходинка {lvl + 1}/{n}, ≈{p10:.0f} FPS при цілі {target}"
+        return lvl, f"Готово: сходинка {lvl + 1}/{n}, ≈{p10_txt:.0f} FPS при цілі {target}"
     if want in ok and want == lo:
         entry["converged"] = True
         return want, f"Готово: сходинка {want + 1}/{n} — вища не тягне {target} FPS"
     verb = "підвищую якість" if want < lvl else "знижую"
-    return want, f"≈{p10:.0f} FPS на сходинці {lvl + 1} при цілі {target}{low}: {verb} до сходинки {want + 1}/{n}"
+    return want, f"≈{p10_txt:.0f} FPS на сходинці {lvl + 1} при цілі {target}{low}: {verb} до сходинки {want + 1}/{n}"
 
 
 def _mem_limited_generic(values, drop, adapter):
@@ -2994,7 +3139,7 @@ def run(appid, args, device=None, log=print):
                     H.set_ratio(str(appid), 0)
             except Exception as e:  # noqa: BLE001
                 log(f"opti ratio → {adapter.engine}: {e!r}")
-        for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "original", "applied_values",
+        for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "ineffective", "last", "original", "applied_values",
                   "applied_level", "start_scaled", "summary", "ladder_sig", "bound", "bound_vote",
                   "cpu_tried", "decision_note", "user_level", "write_failures", "pre_preset",
                   "restore_original"):
@@ -3162,7 +3307,7 @@ def run(appid, args, device=None, log=print):
             # 1.0.2: знизив у меню (напр. текстури 0 через нестачу відеопам'яті) — теж нова стеля, нижча
             raised, lowered = user_ceiling_levels(entry, adapter.read(cfg), applied)
             if raised or lowered:
-                for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last",
+                for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "ineffective", "last",
                           "start_scaled", "track", "native_result", "lowres_done"):
                     entry.pop(k, None)
                 manual_note = ("Ти підвищив графіку в меню — це нова стеля, підбираю від неї. " if raised else
@@ -3217,7 +3362,7 @@ def run(appid, args, device=None, log=print):
         entry.pop("eng_gain", None)
     allow_low = bool(settings.get("lowres_for_quality", False))   # як у DEFAULT_SETTINGS main.py
     if not allow_low and entry.get("track") == "lowres":
-        for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "track",
+        for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "ineffective", "last", "track",
                   "native_result", "lowres_done"):
             entry.pop(k, None)
     if entry.get("target") != target:
@@ -3319,7 +3464,7 @@ def run(appid, args, device=None, log=print):
         if r_nat >= min_gain and adapter.res_scale(nat) >= scale + 15:
             entry["native_result"] = {"level": level, "rank": r_nat,
                                       "res": adapter.res_scale(nat), "note": note}
-            for k in ("history", "failed", "ok", "rough", "converged", "last"):
+            for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "last"):
                 entry.pop(k, None)
             track = entry["track"] = "lowres"
             ladder = build_ladder(adapter, entry["original"], scale, device, rules)
@@ -3452,7 +3597,7 @@ def tuning_now(appid, device=None):
     e = C.load_json(C.TUNE_FILE, {}).get(f"{appid}:{device['id']}") or {}
     return bool(e.get("applied_level") is not None and not e.get("converged")
                 and not e.get("ineffective") and not e.get("disabled")
-                and not e.get("user_override"))
+                and not e.get("user_override") and not e.get("parked"))   # 1.0.4: на паузі — не крок підбору
 
 
 def main():
