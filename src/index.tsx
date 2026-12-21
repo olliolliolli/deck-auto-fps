@@ -12,7 +12,7 @@ import {
 } from "@decky/ui";
 import { addEventListener, callable, definePlugin, removeEventListener, toaster } from "@decky/api";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { FaCloud, FaCog, FaDesktop, FaGamepad, FaLayerGroup, FaLeaf, FaMagic, FaRocket, FaTachometerAlt } from "react-icons/fa";
+import { FaCloud, FaCog, FaDesktop, FaGamepad, FaLayerGroup, FaLeaf, FaMagic, FaTachometerAlt } from "react-icons/fa";
 import {
   addWrapper,
   hasWrapper,
@@ -39,6 +39,30 @@ import { ActionButton, AToggle, BigButton, Check, FButton, FooterNote, Label, Mo
 import { appliedQuietRes, planQuietRes, QUIET_PREV, settleQuietRes, type QuietOp } from "./quietRes";
 import { errText, must, safe, toastErr, useAct } from "./ui/act";
 import { capRestored, life, mayWrite } from "./lifecycle";
+import iconUrl from "../assets/icon.png";
+import plateUrl from "../assets/plate.jpg";
+
+/** Кнопка плагіна в списку Decky: плашка AutoFPS на всю кнопку, фіолетова рамка й фокус.
+ *  Лише CSS, обмежений нашою кнопкою (:has(img.afps-logo)); назву Decky ховаємо (div без style),
+ *  значок оновлення (div зі style) лишається. overflow кнопки не чіпаємо: значок виступає за край. */
+const AFPS_BTN = `
+button.DialogButton:has(> div > img.afps-logo){padding:3px!important;border-radius:6px!important;
+  background:linear-gradient(180deg,#1d1840,#0f0c22)!important;
+  box-shadow:inset 0 0 0 1px rgba(140,110,255,.35),0 0 6px rgba(110,80,255,.3)!important}
+button.DialogButton.gpfocus:has(> div > img.afps-logo),
+button.DialogButton:active:has(> div > img.afps-logo){
+  background:linear-gradient(135deg,#4f6bff,#9a4dff)!important;
+  box-shadow:0 0 0 2px #ffffff,0 0 14px 3px rgba(150,110,255,.75)!important}
+button.DialogButton:has(> div > img.afps-logo)>div{justify-content:center!important}
+button.DialogButton:has(> div > img.afps-logo)>div>div:not([style]){display:none!important}
+img.afps-logo{display:block;width:100%;height:48px;object-fit:cover;border-radius:4px}`;
+
+const LogoButton = () => (
+  <>
+    <style>{AFPS_BTN}</style>
+    <img className="afps-logo" src={plateUrl} alt="AutoFPS" draggable={false} />
+  </>
+);
 
 declare const SteamClient: any;
 
@@ -3324,20 +3348,12 @@ export default definePlugin(() => {
     name: "AutoFPS",
     titleView: (
       <div className={staticClasses.Title} style={{ display: "flex", alignItems: "center", gap: "10px", flex: 1, minWidth: 0, paddingTop: 0 }}>
-        <div
-          style={{
-            width: "30px",
-            height: "30px",
-            borderRadius: "9px",
-            background: C.grad,
-            boxShadow: C.glow,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <FaRocket size={15} color="#fff" />
-        </div>
+        <img
+          src={iconUrl}
+          alt=""
+          draggable={false}
+          style={{ width: "30px", height: "30px", flex: "0 0 auto", borderRadius: "8px", boxShadow: C.glow }}
+        />
         <div style={{ flex: 1, fontWeight: 700 }}>AutoFPS</div>
         <FButton
           onClick={() => openTab("mode")}
@@ -3348,7 +3364,7 @@ export default definePlugin(() => {
       </div>
     ),
     content: <Content />,
-    icon: <FaRocket />,
+    icon: <LogoButton />,
     onDismount() {
       life.alive = false;                                // незавершені набір MAKO / ТВ / тихий режим більше не пишуть
       resetSystemRes();
