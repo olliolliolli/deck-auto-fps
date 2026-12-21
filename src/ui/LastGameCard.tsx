@@ -30,7 +30,7 @@ export function lastGameRows(lg: LastGame): [string, string][] {
 export function LastGameCard({ lg }: { lg: LastGame | null | undefined }) {
   if (!lg) return null;
   const rows = lastGameRows(lg);
-  if (!rows.length && !(lg.why || []).length) return null;
+  if (!rows.length && !(lg.why || []).length && !lg.power) return null;
   const mins = lg.dur ? Math.max(1, Math.round(lg.dur / 60)) : null;
   const miss = lg.fps != null && !!lg.target && lg.fps < lg.target * 0.95;
   return (
@@ -48,6 +48,11 @@ export function LastGameCard({ lg }: { lg: LastGame | null | undefined }) {
           {t}
         </div>
       ))}
+      {lg.power && (
+        <div style={{ ...C.dim, marginTop: "4px" }} data-testid="last-game-power">
+          {lg.power}
+        </div>
+      )}
     </div>
   );
 }

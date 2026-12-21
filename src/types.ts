@@ -151,6 +151,8 @@ export type LastGame = {
   render?: string | null;
   /** 1–2 рядки пояснення */
   why?: string[];
+  /** 1.0.5: вибір живлення / турбо CPU (скільки ват заощаджено або чому турбо вимкнено) */
+  power?: string | null;
 };
 
 export type GameLimit = {
