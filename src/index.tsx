@@ -339,7 +339,7 @@ const hlxEnable = callable<[appid: number, risk?: boolean], { ok: boolean; error
 const hlxDisable = callable<[appid: number], { ok: boolean; error?: string }>("hlx_disable");
 const hlxUpdate = callable<[], { ok: boolean; error?: string; version?: string }>("hlx_update");
 const hlxSetLl = callable<[appid: number, on: boolean], { ok: boolean; error?: string; ll?: boolean; base?: number | null }>("hlx_set_ll");
-const hlxSetMode = callable<[appid: number, mode: string | null], { ok: boolean; error?: string; ratio_mode?: string }>("hlx_set_mode");
+const hlxSetMode = callable<[appid: number, mode: string | null], { ok: boolean; error?: string; ratio_mode?: string; next_launch?: boolean }>("hlx_set_mode");
 /** Режим апскейлера (як пресет DLSS / FSR у меню гри) — примусово через OptiScaler. */
 const UPSCALE: { data: string; label: string }[] = [
   { data: "game", label: "Як вибрала гра" },
@@ -1432,8 +1432,13 @@ function FsrTab({ st: status, update }: { st: Status; update: (key: keyof Settin
               value={g.ratio_mode || "all"}
               onPick={(m) =>
                 run("…", async () => {
-                  must(await hlxSetMode(appid, m === "all" ? null : m));
-                  toaster.toast({ title: "AutoFPS", body: "Режим апскейлера — з наступного запуску гри" });
+                  const r = must(await hlxSetMode(appid, m === "all" ? null : m));
+                  toaster.toast({
+                    title: "AutoFPS",
+                    body: r.next_launch
+                      ? "Збережено. Гра зараз працює з попереднім режимом — новий діятиме, коли перезапустиш гру"
+                      : "Режим апскейлера — з наступного запуску гри",
+                  });
                 })
               }
             />

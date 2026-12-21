@@ -74,6 +74,14 @@ class Upscale(unittest.TestCase):
         self.assertFalse(hlx._sync_mode("1", hlx.load_game("1")))
         self.assertEqual(hlx.load_game("1")["ratio"], 1.7)
 
+    def test_running_game_only_remembers(self):
+        g = hlx.set_mode("1", "quality", apply=False)        # гра запущена — ini не чіпаємо
+        self.assertEqual(g["ratio_mode"], "quality")
+        self.assertIn("UpscaleRatioOverrideEnabled=auto", self.text())
+        g = hlx.load_game("1")
+        self.assertTrue(hlx._sync_mode("1", g))              # наступний запуск (ensure) — застосовано
+        self.assertIn("UpscaleRatioOverrideValue=1.50", self.text())
+
     def test_direct_route_untouched(self):
         hlx.save_game("2", {"enabled": True, "route": "direct", "install": self.g, "dir": self.g, "files": []})
         self.assertFalse(hlx._sync_mode("2", hlx.load_game("2")))
