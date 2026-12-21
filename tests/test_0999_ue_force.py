@@ -125,8 +125,8 @@ class NoGameUserSettings(Base):
         for st in AT.unpack_ladder(e["ladder_vals"]):
             self.assertTrue(all(int(v) <= 1 for v in st.values()))
             self.assertGreaterEqual(int(st["sg.ShadowQuality"]), 1)
-        self.assertIn("Гра тримає графіку у власному сейві — AutoFPS задає її командами рушія в Engine.ini",
-                      e["note"])
+        self.assertIn("налаштування гри невідомі — AutoFPS стартує із «Середньо» і задає графіку командами рушія "
+                      "в Engine.ini", e["note"])
         self.assertNotIn("зіграйте раз", e["note"])
         # сейв гри (Steam Cloud) не чіпали
         with open(self.sav, "rb") as f:

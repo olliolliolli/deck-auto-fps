@@ -173,6 +173,14 @@ if [ -n "$LSFGVK_PROFILE$LSFGVK_CONFIG$LSFG_PROCESS" ] || [ "$ENABLE_LSFG" = "1"
 fi
 export AUTOFPS_EXT_FG AUTOFPS_FG_TOOL
 
+# --- 1.0.2: стартовий ліміт MangoHud — одразу, як відомо MAKO (множник цього запуску), до підбору графіки, твіків
+#     і FSR 4: раніше вичерпаний ними бюджет запуску лишав гру з MAKO без ліміту MangoHud до наступного запуску.
+#     Сам mangohud_limit.conf, як і раніше, пишемо перед запуском гри
+START_CAP=""
+if [ "$MODE" != "safe" ] && [ ! -f "$CFG/no_mangohud_$APPID" ] && _t="$(budget 5 "ліміт MangoHud")"; then
+  START_CAP="$(timeout "$_t" python3 "$DIR/autofps_common.py" start_cap "$APPID" "${AUTOFPS_EXT_FG:-0}" 2>/dev/null | tr -cd '0-9')"
+fi
+
 # --- Battle.net буває лише в одному екземплярі: якщо він уже працює (запущений без MAKO), гра
 #     стартує з ним і не отримає шар MAKO — попереджаємо (плагін покаже тост)
 rm -f "$CACHE/launcher_warn.json" 2>/dev/null
@@ -297,9 +305,7 @@ elif [ "$MODE" != "safe" ]; then
     #   (MangoHud стежить за файлом); fps_limit=0 — без обмеження
     #   Значення — одразу ліміт цього запуску: зміна файлу посеред гри змушує MangoHud перечитати
     #   налаштування й перезапустити журнал, і на цьому гра падала (Stellar Blade, Indiana Jones)
-    START_CAP=""
-    _t="$(budget 5 "ліміт MangoHud")" \
-      && START_CAP="$(timeout "$_t" python3 "$DIR/autofps_common.py" start_cap "$APPID" "${AUTOFPS_EXT_FG:-0}" 2>/dev/null | tr -cd '0-9')"
+    # START_CAP обчислено на початку (одразу після MAKO) — тут лише обмежувач OptiScaler і запис
     [ "${OPTI_LL:-0}" != 0 ] && [ "${OPTI_LL:-0}" = "${START_CAP:-0}" ] && START_CAP=0   # ліміт тримає OptiScaler
     printf 'fps_limit=%03d\n' "$((10#${START_CAP:-0}))" >"$CACHE/mangohud_limit.conf" 2>/dev/null
     log "ліміт MangoHud на старт: ${START_CAP:-0}"

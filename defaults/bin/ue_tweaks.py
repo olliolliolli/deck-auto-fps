@@ -136,7 +136,14 @@ def engine_ini(install, compat):
     return T.UnrealForceAdapter(install, compat, {}).locate()
 
 
-def _strip_block(lines, begin=BEGIN, end=END):
+def _strip_block(lines, begin=BEGIN, end=END, path=""):
+    """Рядки без нашого блоку. 1.0.2: маркери непарні — C.BlockDamaged (файл не змінюємо: без кінцевого маркера
+    решта Engine.ini гравця зникла б разом з блоком)."""
+    try:
+        C.check_block(lines, begin, end, path)
+    except C.BlockDamaged as e:
+        print(f"увага: {e}")
+        raise
     out, skip = [], False
     for ln in lines:
         s = ln.strip()
@@ -180,7 +187,7 @@ def remove_from(path, begin=BEGIN, end=END, keep_lock=False):
         return False
     was = _locked(path)
     lines, fmt = _read(path)
-    new = _strip_block(lines, begin, end)
+    new = _strip_block(lines, begin, end, path)
     if new == lines:
         if not keep_lock:
             C.unlock_files([path])
@@ -195,7 +202,7 @@ def apply_to(path, tweaks=None, begin=BEGIN, end=END, lock=True):
     if os.path.isfile(path):
         lines, fmt = _read(path)
     nl = "\n"                                # CRLF файлу повертає формат при записі
-    lines = _strip_block(lines, begin, end)
+    lines = _strip_block(lines, begin, end, path)
     if lines and not lines[-1].endswith(("\n", "\r")):
         lines[-1] += nl
     own = {ln.split("=", 1)[0].strip().lower() for ln in lines if "=" in ln and not ln.lstrip().startswith(";")}
@@ -268,7 +275,10 @@ def crash_check(appid, started, log=print, ended=None):
     d = find_crash(path, started, ended)
     if not d:
         return False
-    remove_from(path, keep_lock=_keep_lock(appid, path=path))
+    try:
+        remove_from(path, keep_lock=_keep_lock(appid, path=path))
+    except C.BlockDamaged as ex:          # 1.0.2: файл не чіпаємо, але твік для гри однаково вимикаємо
+        log(f"UE5 твік: {ex}")
     e.update(applied=False, crashed=int(time.time()), crash_dir=os.path.basename(d))
     state[str(appid)] = e
     C.save_json(STATE_FILE, state)

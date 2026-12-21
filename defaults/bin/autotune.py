@@ -16,6 +16,7 @@ AutoFPS autotune — автоматичне налаштування графі�
      в межах норми — готово. Зміни без ефекту → припиняємо (CPU-обмеження).
 """
 import glob
+import json
 import os
 import time
 import re
@@ -262,11 +263,18 @@ def write_force_block(path, block):
     """Наш блок у Engine.ini (block=None — прибрати). Блоки твіку UE5 і «чистої картинки» та рядки гри не
     чіпаємо. З блоком файл «лише для читання» (NG2B видаляла/переписувала Engine.ini); без блоку — з правом
     запису. Engine.ini, який створили ми і в якому після прибирання лишився порожній [SystemSettings], —
-    видаляємо. Повертає True, якщо файл змінено."""
+    видаляємо. Повертає True, якщо файл змінено.
+    1.0.2: маркери нашого блоку непарні (гра / хмара Steam переписала частину файлу) — C.BlockDamaged, файл не
+    змінюється (без кінцевого маркера прибирання відкинуло б усі рядки гравця нижче)."""
     lines, fmt = [], None
     exists = os.path.isfile(path)
     if exists:
         lines, fmt = S.read_lines(path)
+    try:
+        C.check_block(lines, FORCE_BEGIN, FORCE_END, path)
+    except C.BlockDamaged as e:
+        print(f"увага: {e}")
+        raise
     out, skip = [], False
     for ln in lines:
         st = ln.strip()
@@ -287,7 +295,9 @@ def write_force_block(path, block):
         else:
             out[sec + 1:sec + 1] = list(block)
     if out == lines:
-        return False
+        if block and exists:
+            C.lock_files([path])              # 1.0.2: блок той самий — «лише читання» лишається (на старті підбору
+        return False                          # перелік entry["locked"], де є й Engine.ini, розблоковано)
     if exists:
         C.unlock_files([path])                # Engine.ini тримаємо «лише для читання»
         if not any(ln.strip() == FORCE_BEGIN for ln in lines):
@@ -301,6 +311,20 @@ def write_force_block(path, block):
     if block:
         C.lock_files([path])
     return True
+
+
+def force_locked_engine_ini(adapter, cfg):
+    """Engine.ini, який write_force_block лишив «лише читання» (у ньому наш блок графіки), або None (1.0.2)."""
+    eng = getattr(adapter, "engine", "")
+    if not cfg or eng not in ("unreal", "unreal_force"):
+        return None
+    path = cfg if eng == "unreal_force" else os.path.join(os.path.dirname(cfg), "Engine.ini")
+    try:
+        if os.path.isfile(path) and not (os.stat(path).st_mode & 0o200) and read_force_block(path):
+            return path
+    except OSError:
+        pass
+    return None
 
 
 def ue_ladder(lowres=None, bound=None):
@@ -471,7 +495,72 @@ def changed_by_user(applied, current):
     return False
 
 
+def user_changed_key(applied, k, v):
+    """Значення k у файлі — рішення гравця (не те, що ми записали минулого разу). Нашого запису ключа немає —
+    теж гравець (1.0.2: лише такі зниження стають новою стелею)."""
+    if not applied or k not in applied:
+        return True
+    return changed_by_user({k: applied[k]}, {k: v})
+
+
+def user_ceiling_levels(entry, current, applied):
+    """Стеля з меню гри для ceiling_from_user (RE Engine): кожне значення гравця вище за стелю — нова стеля;
+    1.0.2 (рев'ю №5) — і нижче (лише змінене гравцем, не наше записане). Повертає (підвищені, знижені)."""
+    raised, lowered = [], []
+    for k, v in current.items():
+        a, b = _level_num(v), _level_num(entry["original"].get(k, "-1"))
+        if a is None or b is None or a == b:
+            continue
+        if a < b and not user_changed_key(applied, k, v):
+            continue                             # наше ж записане значення — не рішення гравця
+        keep_restore_original(entry)
+        entry["original"][k] = v
+        (raised if a > b else lowered).append(k)
+    return raised, lowered
+
+
+def user_ceiling_rules(entry, current, applied, rules):
+    """Те саме для правила never-above-user (ключі never_raise): вище за стелю — нова стеля, нижче (змінене
+    гравцем) — теж (1.0.2). Повертає (підвищені, знижені)."""
+    raised, lowered = [], []
+    for k, v in current.items():
+        o = entry["original"].get(k)
+        if o is None or not rules._never_raise(k):
+            continue
+        if _rule_higher(v, o):
+            raised.append(k)
+        elif _rule_higher(o, v) and user_changed_key(applied, k, v):
+            lowered.append(k)
+        else:
+            continue
+        keep_restore_original(entry)
+        entry["original"][k] = v
+    return raised, lowered
+
+
+def keep_restore_original(entry):
+    """Перед зміною стелі (entry["original"]) — зберегти незмінний оригінал для відкату (1.0.2, разово)."""
+    if "restore_original" not in entry:
+        src = entry.get("pre_preset") or entry.get("original") or {}
+        entry["restore_original"] = json.loads(json.dumps(src))
+
+
 BAK = ".autofps.bak"
+
+
+class RestoreIncomplete(RuntimeError):
+    """1.0.2: оригінал повернуто не в усі файли (Engine.ini, сейв налаштувань, накладки). files — невідновлені:
+    їхні резервні копії не видаляємо, restore_pending лишається."""
+
+    def __init__(self, files):
+        self.files = [str(p) for p in files or []]
+        super().__init__("не повернуто: " + ", ".join(os.path.basename(p) or p for p in self.files))
+
+
+def restore_source(entry):
+    """Що повертати («Повернути оригінал», безпечний режим): незмінний оригінал гравця (restore_original, 1.0.2) —
+    окремо від стелі підбору entry["original"], яку гравець міняє в меню гри; для старих записів — як до 1.0.2."""
+    return entry.get("restore_original") or entry.get("pre_preset") or entry.get("original") or {}
 
 
 def backups_file():
@@ -686,18 +775,23 @@ class UnrealAdapter:
                 changes.setdefault(where[k[2:]], {})[k[2:]] = self._enum_text(k[2:], v)
         new = patch_ini(lines, changes)
         S.write_lines(cfg, new, fmt)
+        # 1.0.2: під час повернення оригіналу (restore) збій будь-якого з додаткових файлів — не «успіх»:
+        # RestoreIncomplete з переліком невідновлених файлів (їхні резервні копії лишаються, restore_pending теж)
+        failed = []
         try:
             self._force_engine_ini(cfg, values)
         except Exception as e:  # noqa: BLE001
             print(f"engine.ini force: {e!r}")
+            failed.append(os.path.join(os.path.dirname(cfg), "Engine.ini"))
+        self._sav_path = None
         try:
             self._sync_sav(cfg, values)
         except Exception as e:  # noqa: BLE001 — сейв лише доповнення до ini
             print(f"sav sync: {e!r}")
-        try:
-            self._sync_overlays(cfg, values)
-        except Exception as e:  # noqa: BLE001
-            print(f"overlay sync: {e!r}")
+            failed.append(self._sav_path or "сейв налаштувань")
+        failed += self._sync_overlays(cfg, values)
+        if failed and values is getattr(self, "_original", None):
+            raise RestoreIncomplete(failed)
 
     # --- «накладки»: власні ini гри з [ScalabilityGroups] поза Saved/Config, які гра читає ПІСЛЯ
     # GameUserSettings.ini і перекриває ними наші значення (Hellraiser: Revival —
@@ -738,28 +832,40 @@ class UnrealAdapter:
         return out
 
     def _sync_overlays(self, cfg, values):
+        """Накладки — кожна окремо; повертає список тих, які записати не вдалося (1.0.2: для строгого відкату)."""
         entry = getattr(self, "entry", None)
         origs = entry.setdefault("overlay_original", {}) if entry is not None else {}
         restore = values is getattr(self, "_original", None)
-        for p in self.overlays(cfg):
-            sec = self.sg_section(p) or self.SECTION
-            cur = read_ini_section(p, sec)
-            orig = origs.setdefault(p, {k: v for k, v in cur.items() if k.startswith("sg.")})
-            src = orig if restore else values
-            want = {k: str(src[k]) for k in cur if k.startswith("sg.") and k in src}
-            if not restore and "sg.ResolutionQuality" in want and "sg.ResolutionQuality" in orig:
-                try:   # роздільність — не вища за ту, що стояла в накладці
-                    want["sg.ResolutionQuality"] = str(min(int(float(want["sg.ResolutionQuality"])),
-                                                           int(float(orig["sg.ResolutionQuality"]))))
-                except ValueError:
-                    pass
-            changed = {k: v for k, v in want.items() if str(cur.get(k)) != v}
-            if not changed:
-                continue
-            backup_once(p)
-            lines, fmt = S.read_lines(p)
-            S.write_lines(p, patch_ini(lines, {sec: changed}), fmt)
-            print(f"накладка {os.path.basename(p)}: {len(changed)} значень")
+        try:
+            paths = self.overlays(cfg)
+        except Exception as e:  # noqa: BLE001
+            print(f"overlay sync: {e!r}")
+            return [p for p in origs if os.path.isfile(p)] or ["накладки налаштувань"]
+        failed = []
+        for p in paths:
+            try:
+                sec = self.sg_section(p) or self.SECTION
+                cur = read_ini_section(p, sec)
+                orig = origs.setdefault(p, {k: v for k, v in cur.items() if k.startswith("sg.")})
+                src = orig if restore else values
+                want = {k: str(src[k]) for k in cur if k.startswith("sg.") and k in src}
+                if not restore and "sg.ResolutionQuality" in want and "sg.ResolutionQuality" in orig:
+                    try:   # роздільність — не вища за ту, що стояла в накладці
+                        want["sg.ResolutionQuality"] = str(min(int(float(want["sg.ResolutionQuality"])),
+                                                               int(float(orig["sg.ResolutionQuality"]))))
+                    except ValueError:
+                        pass
+                changed = {k: v for k, v in want.items() if str(cur.get(k)) != v}
+                if not changed:
+                    continue
+                backup_once(p)
+                lines, fmt = S.read_lines(p)
+                S.write_lines(p, patch_ini(lines, {sec: changed}), fmt)
+                print(f"накладка {os.path.basename(p)}: {len(changed)} значень")
+            except Exception as e:  # noqa: BLE001
+                print(f"overlay sync {os.path.basename(p)}: {e!r}")
+                failed.append(p)
+        return failed
 
     # --- графіка в сейві (Saved/SaveGames/*.sav, GVAS): Oblivion Remastered та інші
     def settings_sav(self, cfg):
@@ -793,6 +899,7 @@ class UnrealAdapter:
         sav = self.settings_sav(cfg)
         if not sav:
             return
+        self._sav_path = sav
         fmt = G.GvasFmt(sav)
         cur = dict(fmt.items())
         st = G.GenericAdapter._settings_of(fmt)
@@ -837,8 +944,12 @@ class UnrealAdapter:
     def restore(self, cfg, original):
         self._original = original
         self.force_ok = False                # оригінал гри — блок примусової графіки в Engine.ini геть
-        self.write(cfg, original)
         drop = [k for k in UE_KEYS if k not in original]
+        try:
+            self.write(cfg, original)
+        except RestoreIncomplete:
+            _drop_lines(cfg, lambda s: s.split("=", 1)[0].strip() in drop)   # основний файл — до кінця
+            raise
         _drop_lines(cfg, lambda s: s.split("=", 1)[0].strip() in drop)
 
     def comparable(self, values):
@@ -862,13 +973,20 @@ class UnrealForceAdapter:
     Romeo is a Dead Man (SevGame, UE 5.6): Saved Games/…/SevSaveSetting.sav, заголовок RSV2, Steam Cloud.
     Сейв не чіпаємо; графіку задаємо лише блоком команд рушія в AppData/Local/<Проєкт>/Saved/Config/Windows/
     Engine.ini [SystemSettings] (пріоритет вищий за сейв гри; UE читає цей файл, навіть коли гра його не створює).
-    Налаштування гравця невідомі — стеля «Високо» (sg 2; Epic = 3 на 780M не ставимо), від неї лише вниз."""
+    Налаштування гравця невідомі — стеля «Високо» (sg 2; Epic = 3 на 780M не ставимо), на портативних — «Середньо»
+    (sg 1, 1.0.1), від неї лише вниз."""
     engine = "unreal_force"
     lowres_supported = False
     force_only = True
     CEIL = 2
     CEIL_HANDHELD = 1
-    NOTE = "Гра тримає графіку у власному сейві — AutoFPS задає її командами рушія в Engine.ini"
+
+    @property
+    def NOTE(self):
+        # 1.0.2 (рев'ю №7): чесно, що налаштування з меню гри невідомі і з якого рівня стартує AutoFPS
+        lvl = "«Середньо»" if (self.device or {}).get("id") in HANDHELDS else "«Високо»"
+        return (f"Гра тримає графіку у власному сейві: налаштування гри невідомі — AutoFPS стартує із {lvl} "
+                "і задає графіку командами рушія в Engine.ini")
 
     def __init__(self, install, compat, device):
         self.install, self.compat, self.device = install, compat, device
@@ -1767,20 +1885,30 @@ RENDER_KEYS = ("sg.ResolutionQuality", "scale")    # масштаб рендер
 QUIET_RES_GAIN = 1.5   # 1200p → 900p (56 % пікселів): ≈ +50 % FPS у грі з упором у GPU (обережна оцінка)
 
 
-def clamp_render(ladder, out_h, min_h=None):
+def clamp_render(ladder, out_h, min_h=None, ceiling=None):
     """Тихий режим, вихід 1440×900: масштаб рендеру не нижче min_h (720p → 80 %). Однакові сусідні
-    сходинки після обрізання — одна (інакше підбір «знижував» би, нічого не змінюючи)."""
+    сходинки після обрізання — одна (інакше підбір «знижував» би, нічого не змінюючи).
+    1.0.2: ceiling — налаштування гравця (original): підлога не вища за його масштаб (60 % лишається 60 %,
+    а не 80 % — графіка ніколи не вища, ніж у гравця)."""
     min_h = min_h or C.QUIET_MIN_RENDER_H
     if not out_h or out_h <= min_h:
         return ladder
     lo = int(-(-min_h * 100 // out_h))                   # ceil(720 · 100 / 900) = 80
+    floors = {}
+    for k in RENDER_KEYS:
+        try:
+            cap = float((ceiling or {}).get(k))
+        except (TypeError, ValueError):
+            cap = None
+        floors[k] = min(lo, int(cap)) if cap is not None and cap > 0 else lo
     out = []
     for st in ladder:
         st = dict(st)
         for k in RENDER_KEYS:
+            fl = floors[k]
             try:
-                if k in st and st[k] is not None and float(st[k]) < lo:
-                    st[k] = str(lo) if isinstance(st[k], str) else lo
+                if k in st and st[k] is not None and float(st[k]) < fl:
+                    st[k] = str(fl) if isinstance(st[k], str) else fl
             except (TypeError, ValueError):
                 pass
         if not out or out[-1] != st:
@@ -1946,7 +2074,7 @@ def build_ladder(adapter, original, lowres, device, rules=None):
     (трасування вимкнене, налаштування не вище, ніж у гравця)."""
     ladder = adapter.ladder(original, lowres)
     if device.get("quiet_res"):
-        ladder = clamp_render(ladder, int(device["res"][1]))
+        ladder = clamp_render(ladder, int(device["res"][1]), ceiling=original)
     if rules is not None and ladder:
         try:
             ladder = rules.clamp_ladder(ladder, original) or ladder
@@ -2501,27 +2629,64 @@ def restore_now(appid, entry, device=None, log=print):
     C.unlock_files(entry.pop("locked", []))
     files = _game_files(adapter, cfg, entry)
     C.unlock_files([p for p in files if os.path.isfile(p)])
-    original = entry.get("pre_preset") or entry.get("original") or {}
     try:
-        adapter.restore(cfg, original)
+        failed = restore_files(adapter, cfg, entry, log)
     except Exception as e:  # noqa: BLE001
-        bak = cfg + BAK
-        if os.path.basename(cfg).lower() != "user.reg" and os.path.isfile(bak):
-            # повернути значення не вдалося — копія файлу до першого запису AutoFPS
-            S.copy_atomic(bak, cfg)
-            log(f"{appid}: оригінал повернуто з резервної копії ({e!r})")
-        else:
-            return False, f"не вдалося записати файл налаштувань ({e})"
+        return False, f"не вдалося записати файл налаштувань ({e})"
     C.unlock_files([p for p in files if os.path.isfile(p)])
+    if failed:
+        return False, _mark_partial(entry, failed, files)
     _mark_restored(entry)
     drop_backups(files)
     log(f"{appid}: оригінальні налаштування графіки повернуто одразу")
     return True, ""
 
 
+def restore_files(adapter, cfg, entry, log=print):
+    """Строге повернення оригіналу (1.0.2). [] — повернуто все; інакше — невідновлені файли (резервні копії
+    лишаються, restore_pending теж). Основний файл не записався — копія з резервної (*.autofps.bak), а решта
+    змінених нами файлів (Engine.ini з блоком, сейв, накладки з копією) — невідновлені. Без копії (чи блок
+    у файлі пошкоджений) — виняток: не повернуто нічого."""
+    try:
+        adapter.restore(cfg, restore_source(entry))
+        return []
+    except RestoreIncomplete as e:
+        log(f"оригінал повернуто не повністю — {e}")
+        return list(e.files)
+    except Exception as e:  # noqa: BLE001
+        bak = cfg + BAK
+        if isinstance(e, C.BlockDamaged) or os.path.basename(cfg).lower() == "user.reg" or not os.path.isfile(bak):
+            raise
+        S.copy_atomic(bak, cfg)              # копія файлу до першого запису AutoFPS
+        log(f"оригінал повернуто з резервної копії ({e!r})")
+        rest = []
+        for p in _game_files(adapter, cfg, entry)[1:]:
+            if os.path.basename(p).lower() == "engine.ini":
+                try:
+                    dirty = bool(read_force_block(p))
+                except Exception:  # noqa: BLE001
+                    dirty = True
+            else:
+                dirty = os.path.isfile(p + BAK)
+            if dirty and p not in rest:
+                rest.append(p)
+        return rest
+
+
+def _mark_partial(entry, failed, files, drop=True):
+    """Оригінал повернуто не в усі файли: restore_pending лишається (повторимо з наступного запуску), applied_values —
+    теж; резервні копії прибираємо лише для повернутих файлів (drop). Повертає причину українською."""
+    left = [str(p) for p in failed]
+    entry.update(restore_pending=True, restore_left=left,
+                 note="Оригінал повернуто не повністю — решту поверну з наступного запуску")
+    if drop:
+        drop_backups([p for p in files if p not in left])
+    return "не вдалося повернути " + ", ".join(os.path.basename(p) or p for p in left)
+
+
 def _mark_restored(entry):
     entry.update(restore_pending=False, disabled=True, note="Повернуто оригінальні налаштування гри")
-    for k in ("applied_values", "applied_level", "rule_lock", "locked"):
+    for k in ("applied_values", "applied_level", "rule_lock", "locked", "restore_left"):
         entry.pop(k, None)
 
 
@@ -2558,18 +2723,31 @@ def run(appid, args, device=None, log=print):
     if entry.get("engine") == "unreal_force" and getattr(adapter, "engine", "") != "unreal_force":
         # команди рушія в Engine.ini більше не діють (гра створила GameUserSettings.ini або урок після падіння /
         # правило їх вимкнули) — наш блок і «лише читання» прибрати
+        # 1.0.2: двоетапно — спершу прибрати й перевірити старий блок; не вдалося — адаптер і стан не міняємо
+        # (старий шлях config лишається, force_migrate — ознака незавершеного переходу), повторимо наступного запуску
         cfg0 = str(entry.get("config") or "")
-        C.unlock_files(entry.pop("locked", []))
+        locked0 = entry.pop("locked", [])
+        C.unlock_files(locked0)
         try:
             if cfg0 and write_force_block(cfg0, None):
                 log(f"{appid}: команди графіки в Engine.ini прибрано")
+            if cfg0 and read_force_block(cfg0):
+                raise RuntimeError("блок AutoFPS досі в Engine.ini")
         except Exception as e:  # noqa: BLE001
-            log(f"engine.ini force: {e!r}")
+            log(f"engine.ini force: {e!r} — перехід на інший спосіб графіки відкладено до наступного запуску")
+            entry["force_migrate"] = getattr(adapter, "engine", "") or "unknown"
+            if locked0:
+                entry["locked"] = locked0        # перелік лишається — вимкнення підбору / гри їх розблокує
+            entry["note"] = ("Не вдалося прибрати старі команди графіки з Engine.ini — спробую наступного запуску "
+                             "(підбір графіки цього запуску пропущено)")
+            C.save_json(C.TUNE_FILE, tune)
+            return
+        entry.pop("force_migrate", None)
         entry.pop("force_ini", None)
     if not adapter:
         # «unknown» не остаточне: на кожному запуску пробуємо знову (файл міг з'явитися)
         if entry.get("engine") in ("opti_ratio", "unreal_force"):
-            for k in ("applied_level", "applied_values", "converged", "summary", "original"):
+            for k in ("applied_level", "applied_values", "converged", "summary", "original", "restore_original"):
                 entry.pop(k, None)
         entry["engine"] = "unknown"
         entry["checked_at"] = int(time.time())
@@ -2591,7 +2769,8 @@ def run(appid, args, device=None, log=print):
                 log(f"opti ratio → {adapter.engine}: {e!r}")
         for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "original", "applied_values",
                   "applied_level", "start_scaled", "summary", "ladder_sig", "bound", "bound_vote",
-                  "cpu_tried", "decision_note", "user_level", "write_failures", "pre_preset"):
+                  "cpu_tried", "decision_note", "user_level", "write_failures", "pre_preset",
+                  "restore_original"):
             entry.pop(k, None)
     entry["engine"] = adapter.engine
     if entry.pop("reason", None):
@@ -2657,7 +2836,7 @@ def run(appid, args, device=None, log=print):
         if adapter.engine == "opti_ratio":
             entry["original"] = {"ratio": "1.50"}
         elif getattr(adapter, "force_only", False):
-            entry["original"] = adapter.ceiling()    # налаштування гравця в сейві невідомі — стеля «Високо»
+            entry["original"] = adapter.ceiling()    # налаштування гравця невідомі — стеля (портативні: «Середньо»)
         # перший підбір гри з перевіреним набором — старт з нього (стеля), а не з налаштувань гри за
         # замовчуванням; оригінал гравця зберігаємо для «Повернути оригінальні налаштування»
         pre = (C.game_preset(appid).get("graphics") or {})
@@ -2688,21 +2867,41 @@ def run(appid, args, device=None, log=print):
         # безпечний режим (гра падала на старті): наші зміни графіки теж під підозрою —
         # повертаємо оригінал гри; підбір продовжиться, коли гру знову ввімкнуть у повний режим
         if entry.get("applied_values"):
-            adapter.restore(cfg, entry.get("pre_preset") or entry["original"])
-            entry.pop("applied_values", None)
-            entry["note"] = "Безпечний режим: повернуто оригінальні налаштування гри"
-            log("безпечний режим — повернуто оригінальні налаштування")
+            adapter.force_ok = False
+            try:
+                failed = restore_files(adapter, cfg, entry, log)
+            except Exception as e:  # noqa: BLE001
+                failed = [f"{cfg} ({e!r})"]
+            if failed:
+                # 1.0.2: не все повернулось — applied_values лишаються, наступний безпечний запуск спробує знову
+                entry["note"] = "Безпечний режим: оригінал повернуто не повністю — спробую наступного запуску"
+                log(f"безпечний режим — оригінал повернуто не повністю: {failed}")
+            else:
+                entry.pop("applied_values", None)
+                entry["note"] = "Безпечний режим: повернуто оригінальні налаштування гри"
+                log("безпечний режим — повернуто оригінальні налаштування")
         entry.pop("applied_level", None)
         C.save_json(C.TUNE_FILE, tune)
         return
     if entry.get("restore_pending"):
         adapter.force_ok = False             # повернення: блок примусової графіки в Engine.ini — геть
-        adapter.restore(cfg, entry.get("pre_preset") or entry["original"])
+        files = _game_files(adapter, cfg, entry)
+        try:
+            failed = restore_files(adapter, cfg, entry, log)
+        except Exception as e:  # noqa: BLE001
+            log(f"{appid}: оригінал не повернуто ({e!r}) — спробую наступного запуску")
+            C.save_json(C.TUNE_FILE, tune)
+            return
+        if failed:
+            log(f"{appid}: {_mark_partial(entry, failed, files)} — спробую наступного запуску")
+            C.save_json(C.TUNE_FILE, tune)
+            return
         entry.update(restore_pending=False, disabled=True,
                      note="Повернуто оригінальні налаштування гри")
         entry.pop("applied_values", None)
         entry.pop("applied_level", None)
-        drop_backups(_game_files(adapter, cfg, entry))   # оригінал повернуто — резервні копії вже ні до чого
+        entry.pop("restore_left", None)
+        drop_backups(files)                  # оригінал повернуто — резервні копії вже ні до чого
         C.save_json(C.TUNE_FILE, tune)
         return
     if entry.get("disabled"):
@@ -2723,32 +2922,31 @@ def run(appid, args, device=None, log=print):
         elif getattr(adapter, "ceiling_from_user", False):
             # RE Engine: максимуми невідомі, стеля — те, що ставив користувач. Підвищив у меню →
             # це нова стеля; підбір починається заново від неї (а не повертає стару низьку).
-            raised = False
-            for k, v in adapter.read(cfg).items():
-                a, b = _level_num(v), _level_num(entry["original"].get(k, "-1"))
-                if a is not None and b is not None and a > b:
-                    entry["original"][k] = v
-                    raised = True
-            if raised:
+            # 1.0.2: знизив у меню (напр. текстури 0 через нестачу відеопам'яті) — теж нова стеля, нижча
+            raised, lowered = user_ceiling_levels(entry, adapter.read(cfg), applied)
+            if raised or lowered:
                 for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last",
                           "start_scaled", "track", "native_result", "lowres_done"):
                     entry.pop(k, None)
-                manual_note = "Ти підвищив графіку в меню — це нова стеля, підбираю від неї. "
+                manual_note = ("Ти підвищив графіку в меню — це нова стеля, підбираю від неї. " if raised else
+                               "Ти знизив графіку в меню — це нова стеля, вище не підніму. ")
+                if lowered:
+                    log(f"{appid}: гравець знизив у меню {', '.join(lowered[:6])} — нова стеля")
             else:
                 manual_note = "Графіку змінено в меню гри — повертаю підібрану. "
         elif rules is not None and rules.never_raise:
             # never-above-user (0.92): стеля — налаштування гравця. Підвищив у меню гри → це нова стеля
             # (інакше original, знятий один раз, назавжди тримав би графіку на старому рівні)
-            raised = []
-            for k, v in adapter.read(cfg).items():
-                o = entry["original"].get(k)
-                if o is not None and rules._never_raise(k) and _rule_higher(v, o):
-                    entry["original"][k] = v
-                    raised.append(k)
-            if raised:
+            # 1.0.2: знизив у меню нижче за стелю — теж нова стеля (інакше наступний запуск повернув би вище)
+            raised, lowered = user_ceiling_rules(entry, adapter.read(cfg), applied, rules)
+            if raised or lowered:
                 entry.pop("converged", None)
-                manual_note = "Ти підвищив графіку в меню — це нова стеля, підбираю від неї. "
-                log(f"{appid}: гравець підвищив у меню {', '.join(raised[:6])} — нова стеля")
+                manual_note = ("Ти підвищив графіку в меню — це нова стеля, підбираю від неї. " if raised else
+                               "Ти знизив графіку в меню — це нова стеля, вище не підніму. ")
+                if raised:
+                    log(f"{appid}: гравець підвищив у меню {', '.join(raised[:6])} — нова стеля")
+                if lowered:
+                    log(f"{appid}: гравець знизив у меню {', '.join(lowered[:6])} — нова стеля")
                 user_raised = True
             else:
                 manual_note = "Графіку змінено в меню гри — повертаю підібрану. "
@@ -2953,12 +3151,21 @@ def run(appid, args, device=None, log=print):
         entry["write_failures"] = int(entry.get("write_failures", 0)) + 1
         log(f"{appid}: записані налаштування не збереглися у файлі (раз {entry['write_failures']})")
         if entry["write_failures"] >= 2:
-            adapter.restore(cfg, entry.get("pre_preset") or entry["original"])
+            files = _game_files(adapter, cfg, entry)
+            try:
+                failed = restore_files(adapter, cfg, entry, log)
+            except Exception as e:  # noqa: BLE001
+                failed = [cfg]
+                log(f"{appid}: оригінал не повернуто ({e!r})")
             entry.update(disabled=True, reason="write_failed",
                          note="Не вдається записати налаштування графіки в цю гру — повернуто "
                               "оригінал, підбір графіки вимкнено (FPS підбирається як і раніше)")
-            entry.pop("applied_values", None)
             entry.pop("applied_level", None)
+            if failed:
+                # 1.0.2: оригінал повернуто не скрізь — повторимо з наступного запуску (restore_pending)
+                _mark_partial(entry, failed, files, drop=False)
+            else:
+                entry.pop("applied_values", None)
             C.save_json(C.TUNE_FILE, tune)
             return
     else:
@@ -2976,6 +3183,11 @@ def run(appid, args, device=None, log=print):
             if rule_lock:
                 entry["rule_lock"] = True        # плагін на старті не знімає «лише читання» (main)
             log(f"{appid}: лише читання — " + ", ".join(os.path.basename(p) for p in locked))
+    # 1.0.2: Engine.ini з блоком графіки write_force_block робить «лише читання» сам (force_default — у всіх іграх
+    # Unreal, навіть без force_ini) — і його в перелік: вимкнення підбору / гри знімає «лише читання» з усього
+    eng = force_locked_engine_ini(adapter, cfg)
+    if eng and eng not in (entry.get("locked") or []):
+        entry["locked"] = list(entry.get("locked") or []) + [eng]
     if getattr(adapter, "force_only", False):
         note = f"{adapter.NOTE}. {note}"
     elif adapter.comparable(values) == adapter.comparable(entry["original"]):
@@ -3011,6 +3223,9 @@ def main():
     try:
         with C.tune_lock(C.TUNE_FILE, timeout=5.0):   # плагін не перетре tune.json посеред підбору (0.95)
             run(sys.argv[1], sys.argv[2:])
+    except C.LockTimeout as e:
+        # 1.0.2: без замка не пишемо (старий знімок перетер би новіші зміни плагіна) — підбір цього запуску пропущено
+        print(f"autotune: tune.json зайнятий ({e}) — підбір графіки цього запуску пропущено")
     except Exception as e:  # гру запускаємо за будь-яких умов
         print(f"autotune error: {e!r}")
     try:

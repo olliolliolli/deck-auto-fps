@@ -64,16 +64,21 @@ def check(appid, args, log=print):
         return None
     log(f"гру оновлено: збірка {old} → {build}")
     # графіку перевіряємо заново на поточній сходинці (оновлення могло змінити продуктивність)
-    tune = C.load_json(C.TUNE_FILE, {})
     touched = 0
-    for key, e in tune.items():
-        if key.split(":")[0] == appid and isinstance(e, dict):
-            for k in ("converged", "ineffective", "last"):
-                e.pop(k, None)
-            e["note"] = "Гру оновлено — перевіряю графіку заново"
-            touched += 1
-    if touched:
-        C.save_json(C.TUNE_FILE, tune)
+    try:
+        with C.tune_lock(C.TUNE_FILE, timeout=3.0):   # 1.0.2: load → modify → save лише під замком
+            tune = C.load_json(C.TUNE_FILE, {})
+            for key, e in tune.items():
+                if key.split(":")[0] == appid and isinstance(e, dict):
+                    for k in ("converged", "ineffective", "last"):
+                        e.pop(k, None)
+                    e["note"] = "Гру оновлено — перевіряю графіку заново"
+                    touched += 1
+            if touched:
+                C.save_json(C.TUNE_FILE, tune)
+    except C.LockTimeout as e:
+        touched = 0
+        log(f"гру оновлено, але tune.json зайнятий ({e}) — графіку заново цього разу не позначаю")
     note = {"appid": appid, "old": old, "new": build, "t": int(time.time()),
             "manifest_updated": updated, "retune": bool(touched)}
     os.makedirs(C.CACHE_DIR, exist_ok=True)
