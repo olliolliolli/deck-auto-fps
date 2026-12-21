@@ -65,9 +65,14 @@ class ForceIni(unittest.TestCase):
         self.assertEqual(A.ue_cvars({"sg.ShadowQuality": "2"})["r.Shadow.CSM.MaxCascades"], "4")
 
     def test_off_without_flag(self):
+        # 0.99.11: блок — основний шлях для всіх ігор Unreal; вимикає його лише урок / правило (force_ok)
         self.a.entry = {"original": self.orig}
+        self.a.force_ok = False
         self.a.write(self.gus, {"sg.ShadowQuality": "0"})
         self.assertNotIn("sg.ShadowQuality", self.eng_text())
+        self.a.force_ok = True
+        self.a.write(self.gus, {"sg.ShadowQuality": "0"})
+        self.assertIn("sg.ShadowQuality", self.eng_text())
 
 
 if __name__ == "__main__":

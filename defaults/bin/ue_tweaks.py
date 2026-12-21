@@ -127,9 +127,13 @@ def prune_ue5_cache(cache, keep=None):
 
 
 def engine_ini(install, compat):
-    """Engine.ini поруч з GameUserSettings.ini гри (тека з'являється після першого запуску)."""
+    """Engine.ini поруч з GameUserSettings.ini гри (тека з'являється після першого запуску). Гра без
+    GameUserSettings.ini (графіка в сейві — Romeo is a Dead Man) — Saved/Config/Windows/Engine.ini її проєкту,
+    той самий файл, куди autotune пише команди графіки (обидва блоки живуть поруч)."""
     gus = T.UnrealAdapter(install, compat, {}).locate()
-    return os.path.join(os.path.dirname(gus), "Engine.ini") if gus else None
+    if gus:
+        return os.path.join(os.path.dirname(gus), "Engine.ini")
+    return T.UnrealForceAdapter(install, compat, {}).locate()
 
 
 def _strip_block(lines, begin=BEGIN, end=END):
@@ -264,7 +268,7 @@ def crash_check(appid, started, log=print, ended=None):
     d = find_crash(path, started, ended)
     if not d:
         return False
-    remove_from(path, keep_lock=_keep_lock(appid))
+    remove_from(path, keep_lock=_keep_lock(appid, path=path))
     e.update(applied=False, crashed=int(time.time()), crash_dir=os.path.basename(d))
     state[str(appid)] = e
     C.save_json(STATE_FILE, state)
@@ -293,9 +297,12 @@ def _rules(appid, install, compat):
         return None, None
 
 
-def _keep_lock(appid, rules=None):
-    """Engine.ini цієї гри тримає «лише читання» примусова графіка (force_ini) — не знімати (P0-3, 0.92)."""
+def _keep_lock(appid, rules=None, path=None):
+    """Engine.ini цієї гри тримає «лише читання» примусова графіка (force_ini) — не знімати (P0-3, 0.92).
+    0.99.11: блок графіки autotune тепер у всіх іграх Unreal — він сам у файлі означає «тримати»."""
     if rules is not None and rules.flag("keep_engine_ini_lock"):
+        return True
+    if path and T.read_force_block(path):
         return True
     tune = C.load_json(C.TUNE_FILE, {})
     return any(k.split(":")[0] == str(appid) and isinstance(e, dict) and e.get("force_ini")
@@ -319,7 +326,7 @@ def run_ue(cmd, appid, args, log=print):
         want, why_off, _watch = ER.allowed(str(appid), "ue5_tweak", rules.ctx, rules)
     if not want:
         # вимкнений твік не знімає «лише читання» з Engine.ini, який тримає примусова графіка (P0-3)
-        if remove_from(path, keep_lock=_keep_lock(appid, rules)):
+        if remove_from(path, keep_lock=_keep_lock(appid, rules, path)):
             log(f"UE5 твік: прибрано з {path}" + (" (гра падала з ним)" if entry.get("crashed") else "")
                 + (f" ({why_off})" if why_off else ""))
         if str(appid) in state:

@@ -145,7 +145,10 @@ class AdaptersAtomic(TmpCase):
         a.entry = {"original": {"sg.ShadowQuality": "3"}}
         a.write(cfg, {"sg.ShadowQuality": "1"})
         self.assertEqual(read_bytes(cfg), b"; \xcf\xf0\xe8\r\n[ScalabilityGroups]\r\nsg.ShadowQuality=1\r\n")
-        self.assertFalse(os.path.exists(self.p("Engine.ini")))      # без force_ini — Engine.ini не створюємо
+        # 0.99.11: блок графіки в Engine.ini — для всіх ігор Unreal; урок / правило (force_ok=False) — не створюємо
+        self.assertIn(AT.FORCE_BEGIN.encode(), read_bytes(self.p("Engine.ini")))
+        a.restore(cfg, {"sg.ShadowQuality": "3"})
+        self.assertFalse(os.path.exists(self.p("Engine.ini")))      # створили ми — після повернення файлу немає
 
     def test_unity_registry_bytes_kept(self):
         reg = self.p("pfx", "user.reg")

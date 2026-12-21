@@ -186,8 +186,9 @@ UE_CVARS = {
         "r.LensFlareQuality": ("0", "0", "2", "2"),
     },
     "EffectsQuality": {
-        "r.VolumetricFog.GridPixelSize": ("16", "16", "8", "8"),
-        "r.VolumetricFog.GridSizeZ": ("64", "64", "128", "128"),
+        # туман не важчий за твік UE5 (16 / 64): блок графіки тепер у всіх іграх Unreal і стоїть поруч із твіком
+        "r.VolumetricFog.GridPixelSize": ("16", "16", "16", "8"),
+        "r.VolumetricFog.GridSizeZ": ("64", "64", "64", "128"),
         "r.RefractionQuality": ("0", "0", "2", "2"),
         "r.TranslucencyVolumeBlur": ("0", "0", "1", "1"),
     },
@@ -220,6 +221,86 @@ def ue_cvars(values):
         for k, vals in cvars.items():
             out[k] = vals[lvl]
     return out
+
+
+FORCE_BEGIN = "; >>> AutoFPS graphics (game keeps its settings elsewhere) >>>"
+FORCE_END = "; <<< AutoFPS graphics <<<"
+
+
+def force_block(values, rules=None):
+    """Рядки блоку примусової графіки для Engine.ini [SystemSettings] або None (нема що задавати):
+    групи sg.* і їхні конкретні команди r.* (гра може перекрити sg.* своїм сейвом, але не r.* з SystemSettings).
+    Роздільністю керують гра й апскейлер (NG2B: sg.ResolutionQuality=0 — DLSS/FSR) — її не задаємо.
+    Правила рушія: ue5-lumen-deny (r.Lumen* через Engine.ini зупиняли рендер NG2B), кеш PSO тощо."""
+    sg = {k: v for k, v in values.items() if k.startswith("sg.") and k in UE_KEYS and k != "sg.ResolutionQuality"}
+    if not sg:
+        return None
+    cv = ue_cvars(sg)
+    if rules is not None:
+        sg = {k: v for k, v in sg.items() if rules.cvar_ok(k, force=True)}
+        cv = {k: v for k, v in cv.items() if rules.cvar_ok(k, force=True)}
+    return [FORCE_BEGIN + "\n"] + [f"{k}={v}\n" for k, v in sg.items()] + \
+        [f"{k}={v}\n" for k, v in cv.items()] + [FORCE_END + "\n"]
+
+
+def read_force_block(path):
+    """{ключ: значення} з нашого блоку в Engine.ini (перевірка запису) — порожньо, якщо блоку немає."""
+    out, on = {}, False
+    for line in C.read_text(path).splitlines() if os.path.isfile(path) else []:
+        st = line.strip()
+        if st == FORCE_BEGIN:
+            on = True
+        elif st == FORCE_END:
+            on = False
+        elif on and "=" in st and not st.startswith((";", "#")):
+            k, v = st.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def write_force_block(path, block):
+    """Наш блок у Engine.ini (block=None — прибрати). Блоки твіку UE5 і «чистої картинки» та рядки гри не
+    чіпаємо. З блоком файл «лише для читання» (NG2B видаляла/переписувала Engine.ini); без блоку — з правом
+    запису. Engine.ini, який створили ми і в якому після прибирання лишився порожній [SystemSettings], —
+    видаляємо. Повертає True, якщо файл змінено."""
+    lines, fmt = [], None
+    exists = os.path.isfile(path)
+    if exists:
+        lines, fmt = S.read_lines(path)
+    out, skip = [], False
+    for ln in lines:
+        st = ln.strip()
+        if st == FORCE_BEGIN:
+            skip = True
+            continue
+        if skip and st == FORCE_END:
+            skip = False
+            continue
+        if not skip:
+            out.append(ln)
+    if block:
+        sec = next((i for i, ln in enumerate(out) if ln.strip().lower() == "[systemsettings]"), None)
+        if sec is None:
+            if out and not out[-1].endswith("\n"):
+                out[-1] += "\n"
+            out += ["[SystemSettings]\n"] + list(block)
+        else:
+            out[sec + 1:sec + 1] = list(block)
+    if out == lines:
+        return False
+    if exists:
+        C.unlock_files([path])                # Engine.ini тримаємо «лише для читання»
+        if not any(ln.strip() == FORCE_BEGIN for ln in lines):
+            backup_once(path)                 # копія файлу гри — лише без нашого блоку
+    if not block and exists and not os.path.exists(path + BAK) \
+            and all(not ln.strip() or ln.strip().lower() == "[systemsettings]" for ln in out):
+        os.remove(path)                       # файл створили ми — після прибирання блоку в ньому нічого немає
+        return True
+    os.makedirs(os.path.dirname(path), exist_ok=True)   # UE читає Saved/Config/Windows/Engine.ini, навіть якщо гра його не створювала
+    S.write_lines(path, out, fmt)
+    if block:
+        C.lock_files([path])
+    return True
 
 
 def ue_ladder(lowres=None, bound=None):
@@ -572,60 +653,26 @@ class UnrealAdapter:
         except ValueError:
             return 100
 
-    FORCE_BEGIN = "; >>> AutoFPS graphics (game keeps its settings elsewhere) >>>"
-    FORCE_END = "; <<< AutoFPS graphics <<<"
+    FORCE_BEGIN = FORCE_BEGIN
+    FORCE_END = FORCE_END
+
+    # 0.99.11 (рішення користувача): Engine.ini [SystemSettings] має пріоритет над налаштуваннями гри, тож блок
+    # примусової графіки — основний шлях для ВСІХ ігор Unreal (GameUserSettings.ini, якщо є, пишемо як і раніше)
+    force_default = True
 
     def _force_engine_ini(self, cfg, values):
-        """Гра перезаписує GameUserSettings зі свого сейва — задаємо sg.* в Engine.ini
-        [SystemSettings] (пріоритет SystemSettingsIni вищий за GameSetting). Оригінал гри
-        (values == original) — блок прибираємо."""
+        """Задаємо sg.* + r.* в Engine.ini [SystemSettings] поруч з файлом графіки (пріоритет SystemSettingsIni
+        вищий за GameSetting і сейв гри). Оригінал гри (values == original), повернення (force_ok=False) —
+        блок прибираємо."""
         path = os.path.join(os.path.dirname(cfg), "Engine.ini")
         entry = getattr(self, "entry", None) or {}
-        sg = {k: v for k, v in values.items() if k.startswith("sg.") and k in UE_KEYS}
-        # роздільністю тут керують гра й апскейлер (у Ninja Gaiden 2 Black sg.ResolutionQuality=0 —
-        # DLSS/FSR) — примусово задаємо лише групи якості
-        sg.pop("sg.ResolutionQuality", None)
-        lines, fmt = [], None
-        if os.path.isfile(path):
-            lines, fmt = S.read_lines(path)
-        out, skip = [], False
-        for ln in lines:
-            st = ln.strip()
-            if st == self.FORCE_BEGIN:
-                skip = True
-                continue
-            if skip and st == self.FORCE_END:
-                skip = False
-                continue
-            if not skip:
-                out.append(ln)
         restoring = values == entry.get("original")
-        rules = getattr(self, "rules", None)
-        block_on = bool(entry.get("force_ini") and sg and not restoring and getattr(self, "force_ok", True))
-        if block_on:
-            # і групи sg.*, і їхні конкретні команди r.* (гра може перекрити sg.* своїм сейвом)
-            cv = ue_cvars(sg)
-            if rules is not None:
-                # правила рушія (ue5-lumen-deny: r.Lumen* через Engine.ini зупиняли рендер NG2B)
-                sg = {k: v for k, v in sg.items() if rules.cvar_ok(k, force=True)}
-                cv = {k: v for k, v in cv.items() if rules.cvar_ok(k, force=True)}
+        on = (entry.get("force_ini") or getattr(self, "force_default", False)) and not restoring \
+            and getattr(self, "force_ok", True)
+        block = force_block(values, getattr(self, "rules", None)) if on else None
+        if block:
             mark_active(getattr(self, "appid", "") or "", "force_ini", 1)
-            block = [self.FORCE_BEGIN + "\n"] + [f"{k}={v}\n" for k, v in sg.items()] + \
-                [f"{k}={v}\n" for k, v in cv.items()] + [self.FORCE_END + "\n"]
-            sec = next((i for i, ln in enumerate(out) if ln.strip().lower() == "[systemsettings]"), None)
-            if sec is None:
-                if out and not out[-1].endswith("\n"):
-                    out[-1] += "\n"
-                out += ["[SystemSettings]\n"] + block
-            else:
-                out[sec + 1:sec + 1] = block
-        if out != lines:
-            if os.path.isfile(path):
-                C.unlock_files([path])            # Engine.ini тримаємо «лише для читання»
-                backup_once(path)
-            S.write_lines(path, out, fmt)
-            if block_on:
-                C.lock_files([path])              # блок прибрано (повернення) — файл знову з правом запису
+        write_force_block(path, block or None)
 
     def write(self, cfg, values):
         backup_once(cfg)
@@ -789,6 +836,7 @@ class UnrealAdapter:
 
     def restore(self, cfg, original):
         self._original = original
+        self.force_ok = False                # оригінал гри — блок примусової графіки в Engine.ini геть
         self.write(cfg, original)
         drop = [k for k in UE_KEYS if k not in original]
         _drop_lines(cfg, lambda s: s.split("=", 1)[0].strip() in drop)
@@ -807,6 +855,98 @@ class UnrealAdapter:
         return (f"роздільність {values.get('sg.ResolutionQuality', '?')}%, тіні {q('ShadowQuality')}, "
                 f"освітлення {q('GlobalIlluminationQuality')}, ефекти {q('PostProcessQuality')}, "
                 f"шейдинг {q('ShadingQuality')}, текстури {q('TextureQuality')}")
+
+
+class UnrealForceAdapter:
+    """Гра на Unreal без GameUserSettings.ini: графіку тримає у власному (часто зашифрованому) сейві —
+    Romeo is a Dead Man (SevGame, UE 5.6): Saved Games/…/SevSaveSetting.sav, заголовок RSV2, Steam Cloud.
+    Сейв не чіпаємо; графіку задаємо лише блоком команд рушія в AppData/Local/<Проєкт>/Saved/Config/Windows/
+    Engine.ini [SystemSettings] (пріоритет вищий за сейв гри; UE читає цей файл, навіть коли гра його не створює).
+    Налаштування гравця невідомі — стеля «Високо» (sg 2; Epic = 3 на 780M не ставимо), від неї лише вниз."""
+    engine = "unreal_force"
+    lowres_supported = False
+    force_only = True
+    CEIL = 2
+    NOTE = "Гра тримає графіку у власному сейві — AutoFPS задає її командами рушія в Engine.ini"
+
+    def __init__(self, install, compat, device):
+        self.install, self.compat, self.device = install, compat, device
+        self.appid = ""
+
+    @staticmethod
+    def detect(install):
+        return False                    # лише запасний шлях для UnrealAdapter без файлу (pick_adapter)
+
+    def locate(self):
+        """Saved/Config/Windows/Engine.ini проєкту гри (може ще не існувати) або None: GameUserSettings.ini
+        десь є (звичайний UnrealAdapter) чи гра ще жодного разу не запускалась (теки Saved немає)."""
+        ue = UnrealAdapter(self.install, self.compat, self.device)
+        if ue.locate():
+            return None
+        local = os.path.join(user_root(self.compat), "AppData", "Local")
+        for name in sorted(ue.projects()):
+            saved = os.path.join(local, name, "Saved")
+            if os.path.isdir(saved):
+                self.cfg = os.path.join(saved, "Config", "Windows", "Engine.ini")
+                return self.cfg
+        return None
+
+    def allowed(self, log=print):
+        """(можна, чому): уроки після падінь і правила рушія (античит — Engine.ini лише вручну)."""
+        rules = rules_for(self.appid, self.install, self.compat, self, log)
+        ok, why, _w = rule_allowed(self.appid, "force_ini", rules)
+        return ok, why
+
+    def ceiling(self):
+        return self.ladder({})[0]
+
+    def ladder(self, original, lowres=None):
+        steps = []
+        for st in ue_ladder(None, getattr(self, "bound", None)):
+            st.pop("sg.ResolutionQuality", None)      # роздільність рендеру — гра й режим апскейлера
+            st = {k: str(min(int(v), self.CEIL)) for k, v in st.items()}
+            if (self.device or {}).get("id") in HANDHELDS:
+                st["sg.TextureQuality"] = str(min(int(st["sg.TextureQuality"]), UE_HANDHELD_TEXTURE_MAX))
+            st["sg.StreamingQuality"] = st["sg.TextureQuality"]
+            st["sg.ShadowQuality"] = str(max(1, int(st["sg.ShadowQuality"])))   # тіні 0 — «драбинка» (0.61)
+            if not steps or steps[-1] != st:
+                steps.append(st)
+        return steps
+
+    def read(self, cfg):
+        return {k: v for k, v in read_force_block(cfg).items() if k.startswith("sg.")}
+
+    def write(self, cfg, values):
+        on = getattr(self, "force_ok", True)
+        block = force_block(values, getattr(self, "rules", None)) if on else None
+        if block:
+            mark_active(self.appid or "", "force_ini", 1)
+        write_force_block(cfg, block)
+
+    def restore(self, cfg, original):
+        if cfg:
+            write_force_block(cfg, None)            # оригінал гри — без нашого блоку
+
+    def comparable(self, values):
+        return dict(values)
+
+    def rank(self, values, ladder):
+        return ladder.index(values) if values in ladder else 0
+
+    def res_scale(self, values):
+        return 100
+
+    def describe(self, values):
+        lvl = ["низькі", "середні", "високі", "ультра"]
+
+        def q(key):
+            try:
+                return lvl[max(0, min(3, int(float(values[f"sg.{key}"]))))]
+            except (KeyError, ValueError):
+                return "?"
+        return (f"тіні {q('ShadowQuality')}, освітлення {q('GlobalIlluminationQuality')}, "
+                f"ефекти {q('PostProcessQuality')}, дальність {q('ViewDistanceQuality')}, "
+                f"текстури {q('TextureQuality')}")
 
 
 def unity_hash(name):
@@ -2171,6 +2311,16 @@ def _windows_game(compat, args=()):
 
 def _why_not_found(appid, compat, install=None, args=()):
     """Зрозуміла причина, чому файл графіки не знайдено, і що зробити користувачу."""
+    try:
+        if install and UnrealAdapter.detect(install):
+            f = UnrealForceAdapter(install, compat, {})
+            f.appid = str(appid)
+            ok, why = f.allowed(lambda *_a: None) if f.locate() else (True, "")
+            if not ok:                   # Unreal без GameUserSettings.ini, а команди Engine.ini вимкнено
+                return ("ue_force_off", "Гра тримає графіку у власному сейві, а задавати її командами рушія в "
+                        f"Engine.ini для цієї гри вимкнено ({why}). Підбираю лише FPS")
+    except Exception:  # noqa: BLE001
+        pass
     if _encrypted_settings(compat):
         return ("settings_encrypted", "Гра шифрує свій файл графіки — змінити його не можна. Підбираю FPS, "
                 "а з FSR 4 Lite (вкладка FSR 4) — і роздільність рендеру")
@@ -2207,11 +2357,26 @@ def _why_not_found(appid, compat, install=None, args=()):
 def pick_adapter(appid, entry, install, compat, device, log=print):
     """Адаптер файлу графіки гри (той самий вибір і при запуску, і при негайному поверненні) або None."""
     adapter = None
+    ue_force_off = False
     for A in ADAPTERS:
-        if entry.get("engine") in (None, "unknown", "opti_ratio", A.engine) and A.detect(install):
+        same = (A.engine, "unreal_force") if A.engine == "unreal" else (A.engine,)
+        if entry.get("engine") in (None, "unknown", "opti_ratio") + same and A.detect(install):
             adapter = A(install, compat, device)
             adapter.appid = appid
             break
+    if adapter and adapter.engine == "unreal" and not adapter.locate():
+        # 0.99.11: Unreal без GameUserSettings.ini (графіка в сейві гри — Romeo is a Dead Man) — команди рушія
+        # в Engine.ini; це важливіше за запасну роздільність рендеру FSR 4 (OptiRatioAdapter)
+        f = UnrealForceAdapter(install, compat, device)
+        f.appid = appid
+        if f.locate():
+            ok, why = f.allowed(log)
+            if ok:
+                adapter = f
+                log(f"графіка: {appid} — {f.NOTE}")
+            else:
+                adapter, ue_force_off = None, True   # загальний пошук не потрібен (знайшов би наш же Engine.ini)
+                log(f"графіка: {appid} — команди рушія в Engine.ini вимкнено ({why})")
     if adapter and adapter.engine == "unity":
         # Багато Unity-ігор мають власні налаштування (ключі PlayerPrefs ShadowQuality_h…,
         # JSON у LocalLow) і ігнорують загальний «рівень якості» — тоді керуємо ними
@@ -2225,7 +2390,7 @@ def pick_adapter(appid, entry, install, compat, device, log=print):
                 entry["generic_fmt"] = g.fmt_name
         except Exception as e:  # noqa: BLE001
             log(f"unity custom settings: {e!r}")
-    if not adapter:
+    if not adapter and not ue_force_off:
         try:
             import generic_settings as G
             cached = (entry.get("generic_fmt"), entry.get("config")) if entry.get("generic_fmt") else None
@@ -2298,6 +2463,20 @@ def restore_now(appid, entry, device=None, log=print):
         except Exception as e:  # noqa: BLE001
             return False, f"не вдалося прибрати роздільність рендеру FSR 4 ({e})"
         _mark_restored(entry)
+        return True, ""
+    if entry.get("engine") == "unreal_force":
+        # графіку задавав лише наш блок в Engine.ini (сейв гри не чіпали) — прибрати блок і «лише читання»
+        cfg = str(entry.get("config") or "")
+        C.unlock_files(entry.pop("locked", []))
+        try:
+            if cfg:
+                write_force_block(cfg, None)
+                C.unlock_files([cfg])
+        except Exception as e:  # noqa: BLE001
+            return False, f"не вдалося прибрати команди з Engine.ini ({e})"
+        _mark_restored(entry)
+        drop_backups([cfg] if cfg else [])
+        log(f"{appid}: команди графіки в Engine.ini прибрано одразу")
         return True, ""
     install = entry.get("install") or ""
     if not install or not os.path.isdir(install):
@@ -2372,9 +2551,20 @@ def run(appid, args, device=None, log=print):
     compat = find_compat(appid)
 
     adapter = pick_adapter(appid, entry, install, compat, device, log)
+    if entry.get("engine") == "unreal_force" and getattr(adapter, "engine", "") != "unreal_force":
+        # команди рушія в Engine.ini більше не діють (гра створила GameUserSettings.ini або урок після падіння /
+        # правило їх вимкнули) — наш блок і «лише читання» прибрати
+        cfg0 = str(entry.get("config") or "")
+        C.unlock_files(entry.pop("locked", []))
+        try:
+            if cfg0 and write_force_block(cfg0, None):
+                log(f"{appid}: команди графіки в Engine.ini прибрано")
+        except Exception as e:  # noqa: BLE001
+            log(f"engine.ini force: {e!r}")
+        entry.pop("force_ini", None)
     if not adapter:
         # «unknown» не остаточне: на кожному запуску пробуємо знову (файл міг з'явитися)
-        if entry.get("engine") == "opti_ratio":
+        if entry.get("engine") in ("opti_ratio", "unreal_force"):
             for k in ("applied_level", "applied_values", "converged", "summary", "original"):
                 entry.pop(k, None)
         entry["engine"] = "unknown"
@@ -2384,17 +2574,20 @@ def run(appid, args, device=None, log=print):
         log(f"графіка: {reason} — {note}")
         C.save_json(C.TUNE_FILE, tune)
         return
-    if entry.get("engine") == "opti_ratio" and adapter.engine != "opti_ratio":
-        # раніше підбирали лише роздільність рендеру FSR 4 — прибрати наш override і почати заново
-        try:
-            import hlx as H
-            if H.load_game(str(appid)).get("ratio") and entry.get("applied_values"):
-                H.set_ratio(str(appid), 0)
-        except Exception as e:  # noqa: BLE001
-            log(f"opti ratio → {adapter.engine}: {e!r}")
+    old_eng = entry.get("engine")
+    if old_eng != adapter.engine and (old_eng in ("opti_ratio", "unreal_force") or adapter.engine == "unreal_force"):
+        # раніше підбирали лише роздільність рендеру FSR 4 — прибрати наш override і почати заново;
+        # Unreal ↔ команди Engine.ini (гра без / з GameUserSettings.ini) — інша драбина й інший оригінал
+        if old_eng == "opti_ratio":
+            try:
+                import hlx as H
+                if H.load_game(str(appid)).get("ratio") and entry.get("applied_values"):
+                    H.set_ratio(str(appid), 0)
+            except Exception as e:  # noqa: BLE001
+                log(f"opti ratio → {adapter.engine}: {e!r}")
         for k in ("history", "failed", "ok", "rough", "converged", "ineffective", "last", "original", "applied_values",
                   "applied_level", "start_scaled", "summary", "ladder_sig", "bound", "bound_vote",
-                  "cpu_tried", "decision_note", "user_level", "write_failures"):
+                  "cpu_tried", "decision_note", "user_level", "write_failures", "pre_preset"):
             entry.pop(k, None)
     entry["engine"] = adapter.engine
     if entry.pop("reason", None):
@@ -2413,12 +2606,15 @@ def run(appid, args, device=None, log=print):
     if scope:
         entry["scope"] = scope           # 0.96: клас гри — для передбачення нових ігор того самого класу
     if rules is not None:
-        if rules.flag("force_ini") and adapter.engine == "unreal" and not entry.get("force_ini"):
+        # is True: "off" з правила античиту — теж непорожній рядок, але означає «не можна»
+        if rules.flag("force_ini") is True and adapter.engine == "unreal" and not entry.get("force_ini"):
             entry["force_ini"] = True        # гра відновлює графіку зі свого сейва — з першого запуску
             log(f"{appid}: правило {', '.join(rules.ids)} — графіка через Engine.ini")
         adapter.force_ok = rule_allowed(appid, "force_ini", rules)[0]
         if rules.ids:
             log(f"{appid}: правила рушія — {', '.join(rules.ids)}")
+    if getattr(adapter, "force_only", False):
+        entry["force_ini"] = True            # Engine.ini з блоком — «лише читання» (плагін на старті не знімає)
     # файли, які ми минулого разу зробили «лише читання», — знову доступні для запису
     # (наш запис, відновлення оригіналу, безпечний режим)
     C.unlock_files(entry.pop("locked", []))
@@ -2456,6 +2652,8 @@ def run(appid, args, device=None, log=print):
         entry["original"] = adapter.read(cfg)
         if adapter.engine == "opti_ratio":
             entry["original"] = {"ratio": "1.50"}
+        elif getattr(adapter, "force_only", False):
+            entry["original"] = adapter.ceiling()    # налаштування гравця в сейві невідомі — стеля «Високо»
         # перший підбір гри з перевіреним набором — старт з нього (стеля), а не з налаштувань гри за
         # замовчуванням; оригінал гравця зберігаємо для «Повернути оригінальні налаштування»
         pre = (C.game_preset(appid).get("graphics") or {})
@@ -2774,7 +2972,9 @@ def run(appid, args, device=None, log=print):
             if rule_lock:
                 entry["rule_lock"] = True        # плагін на старті не знімає «лише читання» (main)
             log(f"{appid}: лише читання — " + ", ".join(os.path.basename(p) for p in locked))
-    if adapter.comparable(values) == adapter.comparable(entry["original"]):
+    if getattr(adapter, "force_only", False):
+        note = f"{adapter.NOTE}. {note}"
+    elif adapter.comparable(values) == adapter.comparable(entry["original"]):
         # чесно: записано те саме, що вже стояло в грі — у грі нічого не зміниться
         note = "Графіку не змінено — твої налаштування гри вже на цьому рівні. " + note
     prev = entry.get("applied_values")
