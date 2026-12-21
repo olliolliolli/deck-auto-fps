@@ -858,6 +858,9 @@ class Plugin:
             # час до SIGKILL, і профіль лишався «Продуктивний + турбо». Поточна задача перевіряє self.stopping
             io.shutdown(wait=False, cancel_futures=True)
         self._restore_all_sync()
+        gp = self.__dict__.pop("_games_pool", None)
+        if gp is not None:
+            gp.shutdown(wait=False, cancel_futures=True)   # незаписаний останній знімок допише _flush_games_on_unload
         await self._flush_games_on_unload()
         try:
             ex = getattr(self.loop, "_default_executor", None)
@@ -5304,7 +5307,10 @@ class Plugin:
         прийнято (запишеться, коли замок звільниться), False — запису гри немає або повтор не заплановано.
         Рев'ю-2 №4: поки для гри чекає відкладена зміна, новіші стають у ту саму чергу — виконуються ПІСЛЯ неї,
         у порядку натискань (відкладене «Повернути оригінал» не скасує пізніше «Підібрати заново»)."""
-        key = self._tune_key(appid)
+        return self._modify_tune_key(self._tune_key(appid), fn)
+
+    def _modify_tune_key(self, key, fn):
+        """_modify_tune за повним ключем запису (appid:пристрій) — і для «Повернути все» (рев'ю-3 №3: та сама черга)."""
         st = self._tune_queue()
 
         def job(fns):
@@ -5333,7 +5339,9 @@ class Plugin:
 
         def give_up():
             with st["lock"]:
-                st["q"].pop(key, None)
+                lost = st["q"].pop(key, None) or []
+            if lost:                             # рев'ю-3 №2: черга не «зависає» — наступна команда піде одразу
+                decky.logger.warning(f"tune.json ({key}): {len(lost)} відкладених змін так і не записано — облишено")
         with st["lock"]:
             if key in st["q"]:
                 st["q"][key].append(fn)
@@ -5356,17 +5364,18 @@ class Plugin:
         delay с у потоці io (до tries разів). Без циклу подій (тести, вивантаження) — лише журнал. on_fail — повтори
         вичерпано (зміну так і не записано)."""
         loop = getattr(self, "loop", None)
+        why = "замок зайнятий" if err is None or isinstance(err, C.LockTimeout) else "помилка запису"
         if tries <= 0 or loop is None or getattr(self, "io", None) is None or getattr(self, "stopping", False):
-            decky.logger.warning(f"{what}: замок зайнятий ({err}) — зміну не записано")
+            decky.logger.warning(f"{what}: {why} ({err}) — зміну не записано")
             if tries <= 0 and on_fail is not None:
                 on_fail()
             return False
-        decky.logger.info(f"{what}: замок зайнятий ({err}) — повторю через {delay:.0f} с")
+        decky.logger.info(f"{what}: {why} ({err}) — повторю через {delay:.0f} с")
 
         def attempt():
             try:
                 fn()
-            except C.LockTimeout as e:
+            except Exception as e:  # noqa: BLE001 — рев'ю-3 №2: будь-яка помилка (диск заповнено) — обмежений повтор
                 if not self._retry_locked(fn, what, e, tries - 1, delay, on_fail) and tries - 1 > 0 \
                         and on_fail is not None:
                     on_fail()                    # повтор не заплановано (вивантаження) — черга не має «зависнути»
@@ -5375,7 +5384,8 @@ class Plugin:
             try:
                 loop.call_later(delay, lambda: self._run_io(attempt))
             except RuntimeError:                 # цикл подій закрито (вивантаження)
-                pass
+                if on_fail is not None:
+                    on_fail()
         try:
             loop.call_soon_threadsafe(later)
         except RuntimeError:
@@ -5397,38 +5407,52 @@ class Plugin:
             st["rev"] += 1
             return st["rev"], json.loads(json.dumps(self.games))
 
-    def _write_games(self, rev, snap, wait=True):
-        """Записати знімок ревізії rev; новіший уже на диску — старий знімок пропускаємо (не перетирає).
-        wait=False — замок запису зайнятий (фоновий запис ще триває) — None, не чекаємо."""
+    def _write_games(self, rev, snap):
+        """Записати знімок ревізії rev; новіший уже на диску — старий знімок пропускаємо (не перетирає)."""
         st = self._games_sync()
-        if not st["io_lock"].acquire(blocking=wait):
-            return None
-        try:
+        with st["io_lock"]:
             if rev <= st["done"]:
                 decky.logger.info(f"games.json: знімок {rev} застарілий (на диску вже {st['done']}) — пропущено")
                 return False
             _save_json(GAMES_FILE, snap)
             st["done"] = rev
             return True
-        finally:
-            st["io_lock"].release()
+
+    def _games_bg(self, fn):
+        """Фоновий запис games.json — у власному потоці (1.0.2, рев'ю-3 №8): не в черзі io, де може висіти steamosctl /
+        xprop. Без плагінового циклу (тести, вивантаження) — через _run_io, як і раніше."""
+        if getattr(self, "io", None) is None:
+            return self._run_io(fn)
+        pool = self.__dict__.get("_games_pool")
+        if pool is None:
+            import concurrent.futures
+            pool = self.__dict__.setdefault("_games_pool", concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="afps-games"))
+
+        def safe():
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                decky.logger.exception("запис games.json")
+        try:
+            pool.submit(safe)
+        except RuntimeError:                    # потік уже закрито (вивантаження) — тут
+            safe()
 
     def _save_games(self):
-        """Єдиний запис games.json: знімок self.games з номером ревізії — одразу (у потоці викликача).
-        1.0.2 (рев'ю-2 №9): у циклі подій замок запису не чекаємо — зайнятий фоновим записом, то цей знімок
-        запишеться в потоці io слідом (ревізія новіша — не загубиться)."""
+        """Єдиний запис games.json: знімок self.games з номером ревізії. 1.0.2 (рев'ю-3 №8): з циклу подій — завжди
+        у фоновому потоці (цикл подій не чекає ні замка, ні диска з fsync); ревізія не дасть старішому знімку перетерти
+        новіший, а незаписане дописується при вивантаженні. З інших потоків — одразу."""
         rev, snap = self._games_snapshot()
-        on_loop = getattr(self, "io", None) is not None and threading.current_thread() is threading.main_thread()
-        r = self._write_games(rev, snap, wait=not on_loop)
-        if r is None:
-            self._run_io(lambda: self._write_games(rev, snap))
+        if getattr(self, "io", None) is not None and threading.current_thread() is threading.main_thread():
+            self._games_bg(lambda: self._write_games(rev, snap))
             return True
-        return r
+        return self._write_games(rev, snap)
 
     def _save_games_bg(self):
-        """Те саме, але сам запис — у потоці io (callable не чекає диска); застарілим він не перетре новіший."""
+        """Те саме, але сам запис — завжди у фоні (callable не чекає диска); застарілим він не перетре новіший."""
         rev, snap = self._games_snapshot()
-        self._run_io(lambda: self._write_games(rev, snap))
+        self._games_bg(lambda: self._write_games(rev, snap))
 
     def _write_games_direct(self, data):
         """Запис games.json не з self.games (підготовка до видалення — дані з файла): під тим самим замком запису,
@@ -7298,6 +7322,7 @@ class Plugin:
             if e.get("pre_preset"):
                 e["original"] = {k: v for k, v in e.pop("pre_preset").items() if v is not None}
             e["level"] = start_level
+            e["cmd_gen"] = int(e.get("cmd_gen") or 0) + 1   # новіша команда: відкладене «Повернути все» її не скасує
             e["start_from_user"] = True   # старт — від того, що зараз стоїть у меню гри
             e["note"] = "Підбір почнеться з наступного запуску гри — від твоїх налаштувань у меню"
         if not await self._in_io(lambda: self._modify_tune(appid, fn)):
@@ -7482,22 +7507,17 @@ class Plugin:
             diff = {k: ({f: v for f, v in e.items() if f not in base.get(k, {}) or base[k][f] != v},
                         [f for f in base.get(k, {}) if f not in e]) for k, e in updated.items()}
 
-            def save_tune(diff=diff):
-                with _tune_lock():
-                    tune = _load_json(TUNE_FILE, {})
-                    for k, (sets, pops) in diff.items():
-                        cur = tune.get(k)
-                        if not isinstance(cur, dict):
-                            continue                 # запис гри відтоді прибрали — не відроджуємо
-                        cur.update(sets)
-                        for f in pops:
-                            cur.pop(f, None)
-                    _save_json(TUNE_FILE, tune)
-            try:
-                save_tune()
-            except C.LockTimeout as ex:
-                # файли вже повернуто — стан запишемо, щойно замок звільниться (без замка не пишемо, 1.0.2)
-                self._retry_locked(save_tune, "повернути все: tune.json", ex)
+            # рев'ю-3 №3: запис — через чергу команд гри (_modify_tune_key): замок зайнятий — відкладається в ту саму
+            # чергу, що й «Підібрати заново»; а новіша команда (cmd_gen змінився після знімка) — не скасовується
+            for k, (sets, pops) in diff.items():
+                def apply(cur, k=k, sets=sets, pops=pops, gen=base.get(k, {}).get("cmd_gen")):
+                    if cur.get("cmd_gen") != gen:
+                        decky.logger.info(f"повернути все: {k} — відтоді була новіша команда, її не скасовую")
+                        return
+                    cur.update(sets)
+                    for f in pops:
+                        cur.pop(f, None)
+                self._modify_tune_key(k, apply)      # запису гри вже немає — не відроджуємо
 
         # 3. твіки Unreal (UE5 + «чиста картинка») — блоки з Engine.ini, «лише читання» знято
         st = _load_json(UE.STATE_FILE, {})
@@ -8896,7 +8916,10 @@ class Plugin:
                              f"−{res['dw']:.1f} Вт ({res['w']:.0f} Вт), +{res['dm']} хв від батареї. "
                              "Не подобається картинка — AutoFPS → Гра → «Як було»")
             elif res:
-                self._eco_revert(appid)
+                try:
+                    self._eco_revert(appid)
+                except RuntimeError as e:
+                    decky.logger.warning(f"радник: економ {appid} не повернуто — {e}")
                 gs.setdefault("st", {})["_toast_t"] = time.time()
                 self._notify("AutoFPS: економ не дав ефекту",
                              f"Споживання майже те саме ({res['w']:.0f} Вт) — повернув графіку і живлення як було")
@@ -8920,16 +8943,26 @@ class Plugin:
         decky.logger.info(f"радник: {appid} — {len(items)} порад, "
                           + ", ".join(f"{i['id']}" for i in items))
 
-    def _eco_trial(self, appid, act, e=None):
-        e = e if e is not None else self._tune_entry(appid)
+    @staticmethod
+    def _eco_plan(e, act):
+        """(сходинка зараз, сходинка економу) для запису підбору e."""
         if not e:
             raise RuntimeError("гру ще не підбирали — спершу зіграй з AutoFPS")
         old = int(e.get("level") or 0)
         new = min(int(e.get("steps") or 12) - 1, old + int(act.get("steps") or 1))
         if new <= old:
             raise RuntimeError("графіку нижче знижувати нікуди")
-        # 1.0.2 (рев'ю-2 №9): tune.json і games.json — у потоці io (з advice_apply цикл подій не чекає замків і диска)
-        self._run_io(lambda: self._modify_tune(appid, lambda x: x.update(level=new, eco_min=new)))   # ціль не перебиває
+        return old, new
+
+    def _eco_trial(self, appid, act, e=None, tune_ok=None):
+        """tune_ok — advice_apply уже записав сходинку в потоці io (результат); None — записати тут.
+        1.0.2 (рев'ю-3 №6): графіку не записано — живлення й економ не чіпаємо (без хибного «успіху»)."""
+        e = e if e is not None else self._tune_entry(appid)
+        old, new = self._eco_plan(e, act)
+        if tune_ok is None:
+            tune_ok = self._modify_tune(appid, lambda x: x.update(level=new, eco_min=new))   # ціль не перебиває
+        if not tune_ok:
+            raise RuntimeError("графіку гри не вдалося записати — спробуй пізніше")
         g = self.games.setdefault(appid, {})
         saved = g.setdefault("tdp", {})
         from_tdp = {k: v for k, v in saved.items() if self._bat_key(k)}
@@ -8950,13 +8983,23 @@ class Plugin:
         parts = str(k).split(":")
         return len(parts) >= 3 and parts[-2] == "bat" and not any(p.startswith("tv") for p in parts)
 
-    def _eco_revert(self, appid):
+    @staticmethod
+    def _eco_back(frm):
+        return lambda x: (x.update(level=frm), x.pop("eco_min", None))
+
+    def _eco_revert(self, appid, tune_ok=None):
+        """tune_ok — як у _eco_trial. Рев'ю-3 №6: графіку не повернуто — економ (з колишньою сходинкою й живленням)
+        лишається, щоб повторити."""
         g = self.games.get(appid) or {}
-        eco = g.pop("eco", None)
+        eco = g.get("eco")
         if not eco:
             return "Економ не був увімкнений"
         frm = int(eco.get("from_level") or 0)
-        self._run_io(lambda: self._modify_tune(appid, lambda x: (x.update(level=frm), x.pop("eco_min", None))))
+        if tune_ok is None:
+            tune_ok = self._modify_tune(appid, self._eco_back(frm))
+        if not tune_ok:
+            raise RuntimeError("графіку гри не вдалося повернути — спробуй пізніше")
+        g.pop("eco", None)
         g.setdefault("tdp", {}).update(eco.get("from_tdp") or {})
         self._save_games_bg()
         return f"Повернуто: сходинка графіки {frm + 1} і колишнє живлення — з наступного запуску"
@@ -8988,10 +9031,17 @@ class Plugin:
         kind = it["action"].get("kind")
         try:
             if kind == "eco_trial":
-                te = await self._in_io(lambda: self._tune_entry(appid))
-                msg = self._eco_trial(appid, it["action"], te or {})
+                te = await self._in_io(lambda: self._tune_entry(appid)) or {}
+                _old, new = self._eco_plan(te, it["action"])
+                ok = await self._in_io(lambda: self._modify_tune(appid, lambda x: x.update(level=new, eco_min=new)))
+                msg = self._eco_trial(appid, it["action"], te, tune_ok=ok)
             elif kind == "eco_revert":
-                msg = self._eco_revert(appid)
+                eco = (self.games.get(appid) or {}).get("eco")
+                ok = None
+                if eco:
+                    back = self._eco_back(int(eco.get("from_level") or 0))
+                    ok = await self._in_io(lambda: self._modify_tune(appid, back))
+                msg = self._eco_revert(appid, tune_ok=ok)
             elif kind == "mem_drop":
                 if not await self._in_io(lambda: self._modify_tune(
                         appid, lambda e: e.update(mem_drop=max(1, int(e.get("mem_drop") or 0))))):

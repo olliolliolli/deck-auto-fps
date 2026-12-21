@@ -64,6 +64,34 @@ def enum_level(name, value):
     return ENUM_LEVEL[m.group("lvl").lower()] if m else None
 
 
+def ue_group(leaf):
+    """Стандартна група sg.* для назви налаштування в сейві гри (ShadowQuality, ViewDistance → ViewDistanceQuality,
+    GroundQuality → LandscapeQuality) або None. Спільне для запису сейву й стелі UnrealForce (рев'ю-3 №7)."""
+    import generic_settings as G
+    n = G._norm(leaf)
+    if n + "quality" in G.UE_GROUPS:          # ViewDistance → ViewDistanceQuality
+        n += "quality"
+    if n == "groundquality":                  # DONTNOD: поверхня/ландшафт
+        n = "landscapequality"
+    return next((g for g in UE_KEYS if g.lower() == f"sg.{n}"), None)
+
+
+def _confirmed_gone(path):
+    """Файлу справді немає (тека на місці й читається, файлу в ній нема) — на відміну від недоступності (карта
+    пам'яті вийнята, немає прав): тоді відкат не «повернуто», а «спробую ще» (рев'ю-3 №1, №4)."""
+    try:
+        os.stat(path)
+        return False
+    except FileNotFoundError:
+        parent = os.path.dirname(str(path))
+        try:
+            return os.path.basename(str(path)) not in os.listdir(parent)
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
 def ue_follow(name):
     """За якою стандартною групою sg.* іде нестандартне налаштування (sg.HairQuality тощо)."""
     n = name.lower()
@@ -860,7 +888,7 @@ class UnrealAdapter:
         if restore:
             # 1.0.2 (рев'ю-2 №2): відкат — за переліком змінених нами накладок (overlay_original), а не за повторним
             # пошуком: накладка, яка перестала визначатися (не читається, гра змінила формат), — не «повернута»
-            paths = [p for p in origs if os.path.isfile(p) and self._restore_wants(p, self.OVERLAY_TAG)]
+            paths = [p for p in origs if self._restore_wants(p, self.OVERLAY_TAG)]
         else:
             try:
                 paths = self.overlays(cfg)
@@ -871,7 +899,9 @@ class UnrealAdapter:
         for p in paths:
             try:
                 if restore:
-                    S.read_lines(p)              # не читається — виняток (не «повернуто»)
+                    if _confirmed_gone(p):
+                        continue                 # накладку видалено — повертати нікуди (рев'ю-3 №4)
+                    S.read_lines(p)              # не читається / тека недоступна — виняток (не «повернуто»)
                 sec = self.sg_section(p) or self.SECTION
                 cur = read_ini_section(p, sec)
                 orig = origs.setdefault(p, {k: v for k, v in cur.items() if k.startswith("sg.")})
@@ -929,21 +959,38 @@ class UnrealAdapter:
         entry = getattr(self, "entry", None)
         rest = values is getattr(self, "_original", None)
         sav = None
+        kpath = str((entry or {}).get("sav_path") or "")
         if rest:
-            # 1.0.2 (рев'ю-2 №2, №3): відкат — сейв, який ми змінили (точний шлях у tune.json / restore_left), а не
-            # повторний пошук: непрочитаний відомий сейв — виняток (лишається в restore_left), а не «повернуто»
-            mine = [str(p) for p in [(entry or {}).get("sav_path")] + list((entry or {}).get("restore_left") or [])
-                    if p and str(p).lower().endswith(".sav")]
+            # 1.0.2 (рев'ю-2 №2, №3; рев'ю-3 №1): відкат — ЛИШЕ сейв, який ми змінили (точний шлях у tune.json /
+            # restore_left), без повторного пошуку: інший сейв не отримає чужий оригінал. Відомий сейв недоступний —
+            # виняток (лишається в restore_left); видалений (тека на місці, файлу немає) — повертати нікуди
+            mine = list(dict.fromkeys(str(p) for p in [kpath] + list((entry or {}).get("restore_left") or [])
+                                      if p and str(p).lower().endswith(".sav")))
             if not any(self._restore_wants(p, self.SAV_TAG) for p in mine or [""]):
                 return                       # сейв минулого разу вже повернуто — не чіпаємо
-            sav = next((p for p in mine if os.path.isfile(p)), None)
-        if not sav:
-            sav = self.settings_sav(cfg)
-        if not sav:
-            if rest and (entry or {}).get("sav_original") and getattr(self, "_sav_errors", None):
-                self._sav_path = self._sav_errors[0]
-                raise OSError("сейв налаштувань не прочитався — оригінал у нього не повернуто")
-            return
+            if mine:
+                sav = next((p for p in mine if self._restore_wants(p, self.SAV_TAG)), mine[0])
+                self._sav_path = sav
+                if not os.path.isfile(sav):
+                    if _confirmed_gone(sav):
+                        return
+                    raise OSError("сейв налаштувань недоступний — оригінал у нього не повернуто")
+            else:
+                sav = self.settings_sav(cfg)     # старий запис без шляху сейву — як до 1.0.2
+                if not sav:
+                    if (entry or {}).get("sav_original") and getattr(self, "_sav_errors", None):
+                        self._sav_path = self._sav_errors[0]
+                        raise OSError("сейв налаштувань не прочитався — оригінал у нього не повернуто")
+                    return
+        else:
+            # підбір: той самий сейв, що й минулого разу (оригінал sav_original — саме його); іншого — лише коли
+            # відомого вже немає, і тоді з чистим оригіналом
+            sav = kpath if kpath and os.path.isfile(kpath) else self.settings_sav(cfg)
+            if not sav:
+                return
+            if entry is not None and kpath and sav != kpath:
+                entry.pop("sav_original", None)
+                entry.pop("sav_max", None)
         self._sav_path = sav
         fmt = G.GvasFmt(sav)
         cur = dict(fmt.items())
@@ -963,12 +1010,7 @@ class UnrealAdapter:
             if restore and k in orig:
                 out[k] = orig[k]
                 continue
-            n = G._norm(leaf)
-            if n + "quality" in G.UE_GROUPS:          # ViewDistance → ViewDistanceQuality
-                n += "quality"
-            if n == "groundquality":                  # DONTNOD: поверхня/ландшафт
-                n = "landscapequality"
-            grp = next((g for g in UE_KEYS if g.lower() == f"sg.{n}"), None)
+            grp = ue_group(leaf)
             if grp is None:
                 grp = f"sg.{ue_follow(leaf)}"
             try:
@@ -1083,16 +1125,20 @@ class UnrealForceAdapter:
         try:
             import generic_settings as G
             ue = UnrealAdapter(self.install, self.compat, self.device)
-            ue.appid, ue.entry = getattr(self, "appid", ""), getattr(self, "entry", None)
-            sav = ue.settings_sav(cfg)
+            entry = getattr(self, "entry", None) or {}
+            ue.appid, ue.entry = getattr(self, "appid", ""), entry
+            # пошук кандидата — суворий (≥ 3 групи, назва «налаштувань»); сейв налаштувань, уже відомий плагіну
+            # (знайдений під час гри), — і з 1–2 розпізнаними групами (рев'ю-3 №7)
+            sav = ue.settings_sav(cfg) or next(
+                (p for p in entry.get("settings_sources") or []
+                 if str(p).lower().endswith(".sav") and os.path.isfile(p)
+                 and G.sav_allowed(p, getattr(self, "appid", None))), None)
             if not sav:
                 return self._player
             fmt = G.GvasFmt(sav)
             cur = dict(fmt.items())
             for k, (sc, _tier, _known) in G.GenericAdapter._settings_of(fmt).items():
-                n = G._norm(G.leaf_name(k))
-                n = n + "quality" if n + "quality" in G.UE_GROUPS else n
-                grp = next((g for g in UE_KEYS if g.lower() == f"sg.{n}"), None)
+                grp = ue_group(G.leaf_name(k))
                 v = G._core(cur[k])
                 if grp is None or v not in sc or len(sc) < 2:
                     continue
@@ -3018,16 +3064,26 @@ def run(appid, args, device=None, log=print):
         # повертаємо оригінал гри; підбір продовжиться, коли гру знову ввімкнуть у повний режим
         if entry.get("applied_values"):
             adapter.force_ok = False
+            files = _game_files(adapter, cfg, entry)
             try:
                 failed = restore_files(adapter, cfg, entry, log)
             except Exception as e:  # noqa: BLE001
-                failed = [f"{cfg} ({e!r})"]
+                failed, files = [f"{cfg} ({e!r})"], None
             if failed:
-                # 1.0.2: не все повернулось — applied_values лишаються, наступний безпечний запуск спробує знову
-                entry["note"] = "Безпечний режим: оригінал повернуто не повністю — спробую наступного запуску"
+                # 1.0.2: не все повернулось — applied_values лишаються, наступний безпечний запуск спробує знову.
+                # Рев'ю-3 №5: перелік невідновлених (restore_left) — повтор не перепише вже повернуті файли; але
+                # restore_pending не ставимо: підбір продовжиться, коли гру знову ввімкнуть у повний режим
+                why = "оригінал повернуто не повністю — спробую наступного запуску"
+                if files is not None:
+                    pending = entry.get("restore_pending")
+                    why = _mark_partial(entry, failed, files)
+                    if not pending:
+                        entry.pop("restore_pending", None)
+                entry["note"] = f"Безпечний режим: {why}"
                 log(f"безпечний режим — оригінал повернуто не повністю: {failed}")
             else:
                 entry.pop("applied_values", None)
+                entry.pop("restore_left", None)
                 entry["note"] = "Безпечний режим: повернуто оригінальні налаштування гри"
                 log("безпечний режим — повернуто оригінальні налаштування")
         entry.pop("applied_level", None)

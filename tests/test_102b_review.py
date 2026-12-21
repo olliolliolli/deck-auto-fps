@@ -242,29 +242,53 @@ class TuneQueueOrder(R.TmpCase):
 # ------------------------------------------------------------------ №5 «Повернути все»: лише змінені поля
 
 class RevertMergeFields(R.PluginRevert):
-    def test_deferred_save_keeps_newer_fields(self):
+    def deferred_revert(self):
+        """«Повернути все»: файли повернуто, а запис tune.json відкладено (замок зайнятий)."""
         p = R.bare()
         deferred = []
         p._retry_locked = lambda fn, what, err=None, **k: deferred.append(fn) or True
         real = main._tune_lock
-        n = [0]
 
         def lock():
-            if sys._getframe(1).f_code.co_name == "save_tune":      # збереження після відкату — замок зайнятий
-                n[0] += 1
-                raise C.LockTimeout("обгортка")
+            f = sys._getframe(1)
+            if f.f_code.co_name == "job" and f.f_back.f_back.f_code.co_name == "_revert_core":
+                raise C.LockTimeout("обгортка")                     # збереження після відкату — замок зайнятий
             return real()
-        tune = os.path.join(self.cfg, "tune.json")
         with mock.patch.object(main, "_tune_lock", lock):
             p._revert_all_sync()
         self.assertEqual(len(deferred), 1)
+        return p, deferred[0], os.path.join(self.cfg, "tune.json")
+
+    def test_deferred_save_keeps_newer_fields(self):
+        _p, flush, tune = self.deferred_revert()
         t = C.load_json(tune, {})
         t["7:legion_go_s"]["mem_drop"] = 2                           # новіше від плагіна / обгортки
         C.save_json(tune, t)
-        deferred[0]()
+        flush()
         e = C.load_json(tune, {})["7:legion_go_s"]
         self.assertEqual(e.get("mem_drop"), 2)                       # не перетерто старим знімком
         self.assertNotIn("applied_values", e)                        # а відкат записано
+
+    def test_retune_after_deferred_revert_stays(self):
+        """Рев'ю-3 №3: «Підібрати заново» після відкладеного «Повернути все» — у ту саму чергу, після нього."""
+        p, flush, tune = self.deferred_revert()
+        self.assertTrue(asyncio.run(p.retune("7"))["ok"])
+        flush()
+        e = C.load_json(tune, {})["7:legion_go_s"]
+        self.assertFalse(e.get("disabled"))
+        self.assertFalse(e.get("restore_pending"))
+        self.assertTrue(e.get("start_from_user"))
+
+    def test_newer_command_on_disk_not_undone(self):
+        """Новіша команда встигла записатися повз чергу (cmd_gen змінився) — відкладений відкат її не скасовує."""
+        _p, flush, tune = self.deferred_revert()
+        t = C.load_json(tune, {})
+        t["7:legion_go_s"].update(cmd_gen=1, level=4)
+        t["7:legion_go_s"].pop("disabled", None)
+        C.save_json(tune, t)
+        flush()
+        e = C.load_json(tune, {})["7:legion_go_s"]
+        self.assertFalse(e.get("disabled"))
 
 
 for _n in [n for n in dir(R.PluginRevert) if n.startswith("test_")]:
@@ -358,23 +382,38 @@ class AppsJsonRace(R.TmpCase):
 # ------------------------------------------------------------------ №9 цикл подій не чекає
 
 class LoopDoesNotWait(R.TmpCase):
-    def test_save_games_skips_busy_write_lock(self):
+    def test_save_games_from_loop_in_background(self):
+        """Рев'ю-3 №8: з циклу подій games.json пишеться лише у фоні — ні замка, ні диска (fsync) у циклі."""
         path = self.p("games.json")
         p = T.bare()
         p.io = object()
         queued = []
-        p._run_io = queued.append
+        p._games_bg = queued.append
         lock = p._games_sync()["io_lock"]
-        lock.acquire()
-        threading.Timer(1.0, lock.release).start()
+        lock.acquire()                                               # фоновий запис саме триває
+        try:
+            with mock.patch.object(main, "GAMES_FILE", path):
+                p.games["5"] = {"base": 40}
+                t0 = time.monotonic()
+                self.assertTrue(p._save_games())
+                self.assertLess(time.monotonic() - t0, 0.5)          # не чекали
+                self.assertFalse(os.path.exists(path))               # і не писали самі
+        finally:
+            lock.release()
+        with mock.patch.object(main, "GAMES_FILE", path):
+            queued[0]()                                              # записалось у фоні
+        self.assertEqual(C.load_json(path, {}), {"5": {"base": 40}})
+
+    def test_games_writer_own_thread(self):
+        """Фоновий запис games.json — не в черзі io (там може висіти steamosctl)."""
+        path = self.p("games.json")
+        p = T.bare()
+        p.io = object()
+        p._run_io = mock.Mock(side_effect=AssertionError("черга io"))
         with mock.patch.object(main, "GAMES_FILE", path):
             p.games["5"] = {"base": 40}
-            t0 = time.monotonic()
-            self.assertTrue(p._save_games())
-            self.assertLess(time.monotonic() - t0, 0.5)              # не чекали фонового запису
-            time.sleep(1.1)
-            self.assertEqual(len(queued), 1)
-            queued[0]()                                              # записалось слідом у потоці io
+            p._save_games()
+            p.__dict__["_games_pool"].shutdown(wait=True)
         self.assertEqual(C.load_json(path, {}), {"5": {"base": 40}})
 
     def test_reprobe_writes_in_background(self):
@@ -486,6 +525,230 @@ class ForcePlayerCeiling(R.TmpCase):
             top = f.ceiling()
         self.assertTrue(all(int(v) <= 1 for v in top.values()))
         self.assertEqual(top["sg.ShadowQuality"], "1")              # як і було: «Середньо», тіні ≥ 1
+
+
+# ------------------------------------------------------------------ третє коло (Codex, коміт 63e4c43)
+
+class R3SavOnlyKnown(R.TmpCase):
+    """Рев'ю-3 №1: відомий сейв — лише він; інший знайдений сейв не отримує чужий оригінал."""
+    def game(self):
+        entry, cfg, eng = R.RestoreNow.unreal_game(self)
+        saves = R.fwd(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(cfg))), "SaveGames"))
+        b = saves + "/B_Settings.sav"
+        wb(b, b"GVAS-B")
+        entry.update(sav_original={"ShadowQuality": "High"})
+        return entry, cfg, saves, b
+
+    def run_restore(self, entry, b):
+        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), \
+                mock.patch.object(AT.UnrealAdapter, "settings_sav", lambda self, cfg: b), \
+                mock.patch.object(G, "GvasFmt", mock.Mock(side_effect=AssertionError("сейв B не чіпаємо"))):
+            return AT.restore_now("7", entry, R.DEV, log=quiet)
+
+    def test_known_unavailable_other_untouched(self):
+        entry, _cfg, saves, b = self.game()
+        a = saves + "/gone_dir/A_Settings.sav"                      # тека недоступна — не підтверджено «видалено»
+        entry.update(sav_path=a, restore_pending=True, restore_left=[a])
+        ok, _why = self.run_restore(entry, b)
+        self.assertFalse(ok)
+        self.assertEqual(entry["restore_left"], [a])
+        self.assertEqual(rb(b), b"GVAS-B")
+
+    def test_known_deleted_is_done(self):
+        entry, _cfg, saves, b = self.game()
+        a = saves + "/A_Settings.sav"                               # тека є, файлу немає — повертати нікуди
+        entry.update(sav_path=a, restore_pending=True, restore_left=[a])
+        ok, why = self.run_restore(entry, b)
+        self.assertTrue(ok, why)
+        self.assertEqual(rb(b), b"GVAS-B")
+
+    def test_switch_resets_original(self):
+        """Підбір: відомого сейву вже немає, знайдено інший — оригінал попереднього не переноситься."""
+        entry, cfg, saves, b = self.game()
+        entry["sav_path"] = saves + "/A_Settings.sav"
+        ad = AT.UnrealAdapter(entry["install"], AT._compat_of("7", entry), R.DEV)
+        ad.entry = entry
+
+        class Fmt(FakeGvas):
+            VALS = [("ShadowQuality", "Medium")]
+
+            def write(self, changed):
+                pass
+        with mock.patch.object(AT.UnrealAdapter, "settings_sav", lambda self, cfg: b), \
+                mock.patch.object(G, "GvasFmt", Fmt), mock.patch.object(AT, "backup_once", quiet):
+            ad._sync_sav(cfg, {"sg.ShadowQuality": "0", "sg.ResolutionQuality": "100"})
+        self.assertEqual(entry["sav_path"], b)
+        self.assertEqual(entry["sav_original"], {"ShadowQuality": "Medium"})
+
+
+class R3QueueAfterError(R.TmpCase):
+    """Рев'ю-3 №2: повтор упав не на замку (диск заповнено) — черга не «зависає»."""
+    def test_next_command_runs_after_failures(self):
+        tune = self.p("cfg", "tune.json")
+        C.save_json(tune, {"5:legion_go_s": {"level": 1}})
+        p = T.bare()
+        calls = []
+
+        class Loop:
+            def call_soon_threadsafe(self, fn, *a):
+                fn(*a)
+
+            def call_later(self, delay, fn):
+                calls.append(fn)
+
+        def run_io(fn):                                              # як справжній _run_io: помилку лише в журнал
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+        p.loop, p.io, p._run_io = Loop(), object(), run_io
+        real = main._tune_lock
+        mode = ["busy"]
+
+        def lock():
+            if mode[0] == "busy":
+                raise C.LockTimeout("обгортка")
+            if mode[0] == "full":
+                raise OSError(28, "диск заповнено")
+            return real()
+        with mock.patch.object(main, "TUNE_FILE", tune), mock.patch.object(main, "_tune_lock", lock):
+            self.assertTrue(p._modify_tune("5", lambda e: e.update(level=2)))
+            mode[0] = "full"
+            n = 0
+            while calls and n < 20:
+                calls.pop(0)()
+                n += 1
+            self.assertEqual(p._tune_queue()["q"], {})              # повтори вичерпано — черга звільнена
+            mode[0] = "ok"
+            self.assertTrue(p._modify_tune("5", lambda e: e.update(level=3)))
+        self.assertEqual(C.load_json(tune, {})["5:legion_go_s"]["level"], 3)
+
+
+class R3OverlayMissing(R.TmpCase):
+    """Рев'ю-3 №4: накладка недоступна (тека зникла) — не «повернуто»; видалена (тека на місці) — повертати нікуди."""
+    def run_restore(self, ov):
+        entry, cfg, _eng = R.RestoreNow.unreal_game(self)
+        entry["overlay_original"] = {ov: {"sg.ShadowQuality": "3"}}
+        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), \
+                mock.patch.object(AT.UnrealAdapter, "settings_sav", lambda self, cfg: None), \
+                mock.patch.object(AT.UnrealAdapter, "overlays", lambda self, cfg: []):
+            return AT.restore_now("7", entry, R.DEV, log=quiet), entry
+
+    def test_unavailable_dir_not_restored(self):
+        (ok, _why), entry = self.run_restore(self.p("card", "Perf.ini"))
+        self.assertFalse(ok)
+        self.assertEqual(entry["restore_left"], [self.p("card", "Perf.ini")])
+
+    def test_deleted_file_done(self):
+        os.makedirs(self.p("here"))
+        (ok, why), _entry = self.run_restore(self.p("here", "Perf.ini"))
+        self.assertTrue(ok, why)
+
+
+class R3SafeModePartial(R.TmpCase):
+    """Рев'ю-3 №5: безпечний режим — частковий відкат запам'ятовується (restore_left), повтор не перепише
+    вже повернутий основний ini; restore_pending не ставиться (підбір продовжиться в повному режимі)."""
+    def test_safe_partial_then_retry(self):
+        entry, cfg, eng = R.RestoreNow.unreal_game(self)
+        sav = R.fwd(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(cfg))), "SaveGames",
+                                 "Settings.sav"))
+        wb(sav, b"GVAS-ours")
+        entry.update(sav_path=sav, sav_original={"ShadowQuality": "High"})
+        tune = self.p("cfg", "tune.json")
+        C.save_json(tune, {"7:legion_go_s": entry})
+        env = {"AUTOFPS_SAFE": "1", "STEAM_COMPAT_DATA_PATH": AT._compat_of("7", entry)}
+        busy = [True]
+
+        def sync_sav(self, cfg, values):
+            if busy[0]:
+                self._sav_path = sav
+                raise OSError("сейв зайнятий")
+        pts = [mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(C, "TUNE_FILE", tune),
+               mock.patch.object(C, "CACHE_DIR", self.p("cache")),
+               mock.patch.object(C, "settings_for", lambda a, *k, **kw: {"autotune": True}),
+               mock.patch.object(AT.UnrealAdapter, "settings_sav", lambda self, cfg: None),
+               mock.patch.object(AT.UnrealAdapter, "_sync_sav", sync_sav),
+               mock.patch.dict(os.environ, env)]
+        for pt in pts:
+            pt.start()
+            self.addCleanup(pt.stop)
+        AT.run("7", [], device=R.DEV, log=quiet)
+        e = C.load_json(tune, {})["7:legion_go_s"]
+        self.assertEqual([R.fwd(x) for x in e.get("restore_left") or []], [sav])
+        self.assertFalse(e.get("restore_pending"))
+        self.assertIn(b"sg.ShadowQuality=3", rb(cfg))
+        C.unlock_files([cfg])
+        wb(cfg, b"[ScalabilityGroups]\r\nsg.ShadowQuality=1\r\n")  # гравець змінив графіку в меню
+        busy[0] = False
+        AT.run("7", [], device=R.DEV, log=quiet)
+        self.assertIn(b"sg.ShadowQuality=1", rb(cfg))                # повтор — лише сейв
+        e = C.load_json(tune, {})["7:legion_go_s"]
+        self.assertNotIn("restore_left", e)
+        self.assertNotIn("applied_values", e)
+
+
+class R3GroundQuality(R.TmpCase):
+    """Рев'ю-3 №7: GroundQuality → LandscapeQuality; відомий сейв налаштувань — і з 1–2 групами."""
+    def adapter(self):
+        return ForcePlayerCeiling.adapter(self)
+
+    def test_ground_maps_to_landscape(self):
+        self.assertEqual(AT.ue_group("GroundQuality"), "sg.LandscapeQuality")
+
+        class Fmt(FakeGvas):
+            VALS = FakeGvas.VALS + [("GroundQuality", "Low")]
+        f = self.adapter()
+        with mock.patch.object(AT.UnrealAdapter, "settings_sav", lambda self, cfg: "x.sav"), \
+                mock.patch.object(G, "GvasFmt", Fmt):
+            top = f.ceiling()
+        self.assertEqual(top["sg.LandscapeQuality"], "0")
+
+    def test_known_save_with_one_group(self):
+        known = self.p("pfx", "G", "Saved", "SaveGames", "VideoSettings.sav")
+        wb(known, b"GVAS")
+
+        class Fmt(FakeGvas):
+            VALS = [("ShadowQuality", "Low")]
+        f = self.adapter()
+        f.entry = {"settings_sources": [known]}
+        with mock.patch.object(AT.UnrealAdapter, "settings_sav", lambda self, cfg: None), \
+                mock.patch.object(G, "GvasFmt", Fmt):
+            top = f.ceiling()
+        self.assertEqual(top["sg.ShadowQuality"], "0")
+
+
+class R3EcoNoFalseSuccess(R.TmpCase):
+    """Рев'ю-3 №6: графіку не записано — живлення, економ і порада не змінюються."""
+    def plugin(self, items):
+        adv = self.p("advice.json")
+        C.save_json(adv, {"games": {"5": {"items": items}}})
+        p = T.bare()
+
+        async def in_io(fn):
+            return fn()
+        p._in_io = in_io
+        p._tune_entry = lambda a=None: {"level": 2, "steps": 8}
+        p._modify_tune = lambda a, fn: False                         # запис не вдався
+        p._save_games_bg = quiet
+        return p, adv
+
+    def test_trial_failed(self):
+        p, adv = self.plugin([{"id": "eco", "sig": "s", "action": {"kind": "eco_trial", "steps": 1}}])
+        p.games["5"] = {"tdp": {"x:bat:full": 15}}
+        with mock.patch.object(main.Plugin, "ADVICE_FILE", adv):
+            r = asyncio.run(p.advice_apply("5", "eco"))
+        self.assertFalse(r["ok"])
+        self.assertEqual(p.games["5"], {"tdp": {"x:bat:full": 15}})   # живлення не скинуто
+        self.assertEqual(len(C.load_json(adv, {})["games"]["5"]["items"]), 1)   # порада лишилась
+
+    def test_revert_failed_keeps_eco(self):
+        p, adv = self.plugin([{"id": "eco_kept", "sig": "s", "action": {"kind": "eco_revert"}}])
+        eco = {"state": "kept", "from_level": 1, "from_tdp": {"x:bat:full": 15}}
+        p.games["5"] = {"eco": dict(eco)}
+        with mock.patch.object(main.Plugin, "ADVICE_FILE", adv):
+            r = asyncio.run(p.advice_apply("5", "eco_kept"))
+        self.assertFalse(r["ok"])
+        self.assertEqual(p.games["5"].get("eco"), eco)              # колишня сходинка й живлення не загубились
 
 
 if __name__ == "__main__":
