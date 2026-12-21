@@ -143,6 +143,19 @@ class SkipWeakStep(unittest.TestCase):
              "last": {"level": 0, "p10": 20.0, "capped": False, "target": 40}}   # старий формат: прогноз → 3
         self.assertEqual(AT.decide(e, 40, 4)[0], 1)
 
+    def test_jump_guard_uses_current_ladder_after_remap(self):
+        """Рев'ю-3 H9: драбина змінилась (стара — 3 сходинки, нова — 4) — захист стрибка дивиться на драбину ЦЬОГО запуску,
+        а не на збережену стару (раніше за різної довжини захист пропускався і стрибок міг знизити роздільність)."""
+        new = [{"sg.ShadowQuality": "3", "sg.ResolutionQuality": "100"},
+               {"sg.ShadowQuality": "2", "sg.ResolutionQuality": "100"},
+               {"sg.ShadowQuality": "1", "sg.ResolutionQuality": "85"},
+               {"sg.ShadowQuality": "0", "sg.ResolutionQuality": "70"}]
+        old = [{"sg.ShadowQuality": "3"}, {"sg.ShadowQuality": "1"}, {"sg.ShadowQuality": "0"}]
+        mk = lambda: {"level": 0, "history": [], "ladder_vals": AT.pack_ladder(old),
+                      "last": {"level": 0, "p10": 20.0, "capped": False, "target": 40}}   # прогноз → 3
+        self.assertEqual(AT.decide(mk(), 40, 4, ladder=new)[0], 1)    # зупинка перед зміною роздільності
+        self.assertEqual(AT.decide(mk(), 40, 4)[0], 1)                # склад невідомий (довжина інша) — без стрибка
+
     def test_render_scale_never_weak(self):
         """Рев'ю H4: роздільність / масштаб рендеру / режим апскейлера — не «слабка» сходинка, навіть одним ключем."""
         self.assertFalse(AT.step_weak([{"ratio": "1.50"}, {"ratio": "1.70"}, {"ratio": "2.00"}], 0))

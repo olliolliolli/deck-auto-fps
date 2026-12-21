@@ -2492,7 +2492,7 @@ def skip_ok(entry, last, lvl, n, mv, m, target):
     return float(last.get("gpu") or 0) >= SKIP_GPU
 
 
-def decide(entry, target, n, floor=0, quiet=False):
+def decide(entry, target, n, floor=0, quiet=False, ladder=None):
     """Повертає (нова_сходинка, пояснення). Змінює entry на місці.
     quiet — тихий режим (0.91): сходинки з quiet_fail (на стелі тихого живлення не тримали ціль або
     APU довго був гарячіший за ціль) теж «не тягнуть»; без тихого режиму ці позначки не діють.
@@ -2647,9 +2647,13 @@ def decide(entry, target, n, floor=0, quiet=False):
         want = lvl                                  # уже на налаштуваннях гравця — вище не йдемо
     if want < lvl and mv in ("few", "limited", "edge"):
         want = lvl                                  # 1.0.4: вище за якістю — лише з вердиктом за виміряним
-    lad = unpack_ladder(entry.get("ladder_vals"))
-    if want > lvl + 1 and lad and len(lad) == n:
-        want = cap_render_jump(lad, lvl, want)      # рев'ю-2 H9: роздільність — лише покроково
+    # рев'ю-3 H9: драбина цього запуску (після ladder_remap номери сходинок — уже за нею); без неї — збережена
+    lad = ladder if ladder is not None else unpack_ladder(entry.get("ladder_vals"))
+    if want > lvl + 1:
+        if lad and len(lad) == n:
+            want = cap_render_jump(lad, lvl, want)  # рев'ю-2 H9: роздільність — лише покроково
+        else:
+            want = lvl + 1                          # склад сходинок невідомий — без стрибка (роздільність не ризикуємо)
     if want == lvl + 1 and lvl + 1 not in ok and skip_ok(entry, last, lvl, n, mv, shown, target) \
             and step_weak(lad, lvl) and lad and len(lad) == n and cap_render_jump(lad, lvl, lvl + 2) == lvl + 2:
         want = lvl + 2                              # 1.0.6: слабку проміжну сходинку пропускаємо (з відкатом)
@@ -3542,7 +3546,7 @@ def run(appid, args, device=None, log=print):
         log(f"{appid}: «налаштування не впливають» — перевіряю заново")
     quiet = C.quiet_for(settings, game) != "off"
     level, note = decide(entry, target, len(ladder), max(int(entry.get("user_level") or 0), int(entry.get("eco_min") or 0)),
-                         quiet=quiet)
+                         quiet=quiet, ladder=ladder)
     if adapter.engine == "opti_ratio" and "процесор" in (note or ""):
         note = ("FPS не залежить від роздільності рендеру — гра впирається в процесор (орди). "
                 "Допоможе нижча дальність і ефекти в меню гри")
