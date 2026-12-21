@@ -1,6 +1,6 @@
 {
   "name": "autofps",
-  "version": "0.99.12",
+  "version": "1.0.0",
   "description": "Decky plugin: auto FPS limit, power and graphics tuning for SteamOS handhelds (MAKO frame generation aware)",
   "author": "DarthRev1",
   "homepage": "https://github.com/olliolliolli/deck-auto-fps#readme",
