@@ -120,6 +120,29 @@ def skip_entry(**last):
 
 
 class SkipWeakStep(unittest.TestCase):
+    def test_skip_never_lands_on_lower_resolution(self):
+        """Рев'ю-2 H9: 0 → 1 лише PostProcess, але 2 — нижча роздільність: спеціальний стрибок туди не йде."""
+        e = skip_entry()
+        e["ladder_vals"] = AT.pack_ladder([
+            {"sg.PostProcessQuality": "3", "sg.ResolutionQuality": "100"},
+            {"sg.PostProcessQuality": "2", "sg.ResolutionQuality": "100"},
+            {"sg.PostProcessQuality": "2", "sg.ResolutionQuality": "85"},
+            {"sg.PostProcessQuality": "1", "sg.ResolutionQuality": "70"}])
+        self.assertEqual(AT.decide(e, 40, 4)[0], 1)
+        self.assertNotIn("skip_from", e)
+
+    def test_predicted_multi_step_stops_before_resolution(self):
+        """Прогноз хоче одразу 3, а на 2 знижується роздільність — зупинка перед нею (далі — покроково, за заміром)."""
+        lad = [{"sg.ShadowQuality": "3", "sg.ResolutionQuality": "100"},
+               {"sg.ShadowQuality": "2", "sg.ResolutionQuality": "100"},
+               {"sg.ShadowQuality": "1", "sg.ResolutionQuality": "85"},
+               {"sg.ShadowQuality": "0", "sg.ResolutionQuality": "70"}]
+        self.assertEqual(AT.cap_render_jump(lad, 0, 3), 1)
+        self.assertEqual(AT.cap_render_jump(lad, 1, 3), 2)       # сама наступна сходинка — звичайний крок
+        e = {"level": 0, "history": [], "ladder_vals": AT.pack_ladder(lad),
+             "last": {"level": 0, "p10": 20.0, "capped": False, "target": 40}}   # старий формат: прогноз → 3
+        self.assertEqual(AT.decide(e, 40, 4)[0], 1)
+
     def test_render_scale_never_weak(self):
         """Рев'ю H4: роздільність / масштаб рендеру / режим апскейлера — не «слабка» сходинка, навіть одним ключем."""
         self.assertFalse(AT.step_weak([{"ratio": "1.50"}, {"ratio": "1.70"}, {"ratio": "2.00"}], 0))
@@ -221,12 +244,14 @@ class LowTarget(unittest.TestCase):
         return p.games[APP]["low"][key]
 
     def play(self, p, fps, n=15, t0=1000.0, gpu=95.0, verdict="good"):
-        """Ручна гілка _tick: ліміт з _low_base, вікна _manual_meas, рішення _low_tick."""
+        """Ручна гілка _tick: ліміт з _low_base, вікна _manual_meas, рішення _low_tick. fps — число або візерунок."""
         t = t0
-        with mock.patch.object(C, "smooth_verdict", lambda *a, **k: verdict):
-            for _ in range(n):
+        pat = fps if isinstance(fps, (list, tuple)) else [fps]
+        with mock.patch.object(C, "smooth_verdict", lambda *a, **k: verdict), \
+                mock.patch.object(main.time, "time", lambda: t):
+            for k in range(n):
                 p.base = p._low_base(40)
-                p.samples = [(t + i, fps, gpu) for i in range(11)]
+                p.samples = [(t + i, pat[k % len(pat)], gpu) for i in range(11)]
                 p._manual_meas(t + 10.5)
                 p._low_tick(t + 10.5, 40)
                 t += 11.0
@@ -325,6 +350,50 @@ class LowTarget(unittest.TestCase):
         self.assertEqual(self.cfg(p)["up"]["n"], 2)              # наступна проба — рідше
         self.assertEqual(p._low_base(40), 36)
 
+    def test_trial_never_stuck_mid_held(self):
+        """Рев'ю-2 H6: на 36 тримається 2 з 3 вікон (між «не тримає» і «тримає») — проба не вічна: тайм-аут, назад, пауза."""
+        p = self.plugin()
+        t = self.play(p, 36.5)
+        self.assertEqual(p.low_trial["to"], 36)
+        t = self.play(p, [36.0, 36.0, 33.0], n=40, t0=t, verdict="mid")
+        self.assertIsNone(p.low_trial)
+        self.assertEqual(p._low_base(40), 40)
+        self.assertIn("не підтвердилось", p.low_note)
+        self.play(p, 36.5, t0=t)                                 # одразу знову — ні (пауза після невдалої)
+        self.assertIsNone(p.low_trial)
+
+    def test_trial_no_next_step_times_out(self):
+        p = self.plugin(floor=36)
+        t = self.play(p, 30.0)
+        self.play(p, 30.0, n=40, t0=t)                           # 36 не тримає, нижче не можна — тайм-аут
+        self.assertIsNone(p.low_trial)
+        self.assertEqual(p._low_base(40), 40)
+
+    def test_control_probe_not_every_launch(self):
+        """Рев'ю-2 H7: початок контрольної проби записано одразу — вийшов раніше рішення, наступний запуск знову на 36."""
+        p = self.plugin()
+        self.cfg(p).update(base=36, up={"t": 0, "s": -10, "n": 1})
+        self.assertEqual(p._low_base(40), 40)                    # контрольна проба почалась
+        self.play(p, 40.0, n=3)                                  # гравець вийшов за пів хвилини
+        p._low_session_end()
+        self.assertEqual(self.cfg(p)["up"]["n"], 2)
+        self.assertEqual(p._low_base(40), 36)                    # наступний запуск — підтверджені 36, не 40
+
+    def test_runs_counted_in_manual_mode(self):
+        p = self.plugin()
+        self.cfg(p).update(base=36, up={"t": int(time.time()), "s": 0, "n": 1})
+        p._mode = lambda: "40"
+        self.play(p, 36.0)
+        p._low_session_end()
+        self.assertEqual(self.cfg(p)["runs"], 1)
+
+    def test_parked_tuning_uses_player_limit(self):
+        """Рев'ю-2 H8: підбір на паузі — ліміт гравця, щоб вільні вікна могли зняти паузу."""
+        p = self.plugin()
+        self.cfg(p)["base"] = 36
+        p._tune_entry = lambda a=None: {"parked": {"target": 40}, "applied_level": 2, "steps": 4}
+        self.assertEqual(p._low_base(40), 40)
+
     def test_options_and_callable(self):
         import asyncio
         p = self.plugin()
@@ -354,6 +423,7 @@ class GttHistory(unittest.TestCase):
         p = plugin()
         p._gtt_forecast = quiet
         p._gtt_claim = lambda: False
+        p._gtt_clean = lambda now: True                          # чиста гра (завантаження — окремий тест)
         seq = [(0, 0.60), (60, 0.70), (120, 0.81), (180, 0.86), (200, 0.87), (220, 0.88), (240, 0.91), (248, 0.915),
                (256, 0.92), (264, 0.92), (272, 0.925), (280, 0.93), (288, 0.93), (296, 0.93), (300, 0.93), (306, 0.96)]
         for live, frac in seq:
@@ -365,6 +435,15 @@ class GttHistory(unittest.TestCase):
         self.assertEqual(s["hi90_s"], 66)                        # 240 → 306 с вище 90 %
         self.assertEqual(s["reach"], {"0.8": 120, "0.9": 240, "0.95": 306})
         self.assertGreater(s["rate_pm"], 0)
+
+    def test_hi90_not_counted_while_loading(self):
+        p = plugin()
+        p._gtt_forecast, p._gtt_claim = quiet, (lambda: False)
+        p._gtt_clean = lambda now: False                         # завантаження рівня / пауза
+        for i in range(10):
+            with mock.patch.object(main.Plugin, "_gtt", classmethod(lambda cls: (int(0.95 * 8e9), int(8e9)))):
+                p._gtt_tick(1000.0 + i * 4)
+        self.assertEqual(p._gtt_session()["hi90_s"], 0)
 
     def test_mem_drop_effective_by_time_to_90(self):
         self.assertTrue(main.Plugin._mem_later({"to90": 180}, 480, 900))     # з 3 до 8 хв — діє, хоч пік той самий

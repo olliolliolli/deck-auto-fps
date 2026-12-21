@@ -2162,6 +2162,12 @@ def unpack_ladder(p):
 
 
 def ladder_remap(entry, old, ladder):
+    if old and old != ladder:
+        entry.pop("skip_from", None)                 # 1.0.6: номери сходинок спеціального стрибка вже не ті
+    return _ladder_remap(entry, old, ladder)
+
+
+def _ladder_remap(entry, old, ladder):
     """Сходинки драбини змінились (правило злило однакові, тихий режим обрізав рендер): номери в замірах і
     межах — за ЗНАЧЕННЯМИ старих сходинок (найближча нова сходинка), а не стирання історії."""
     if not old or old == ladder:
@@ -2431,6 +2437,26 @@ SKIP_GAIN = 1.03         # стрибок «допоміг», якщо вимі�
 WEAK_KEYS = ("postprocess", "motionblur", "bloom", "lensflare", "depthoffield", "filmgrain", "chromatic", "vignette")
 
 
+RENDER_WORDS = ("ratio", "scale", "resolution", "render", "fsr", "dlss", "xess", "upscal", "superres")
+
+
+def render_sig(st):
+    """Параметри роздільності / масштабу рендеру / апскейлера сходинки."""
+    return {k: str(v) for k, v in (st or {}).items() if any(w in re.sub(r"[^a-z]", "", k.lower()) for w in RENDER_WORDS)}
+
+
+def cap_render_jump(ladder, lvl, want):
+    """Рев'ю-2 H9: стрибок униз через кілька сходинок (прогноз чи пропуск) не змінює роздільність / рендер / апскейлер без
+    звичайного покрокового заміру — зупиняємось перед першою сходинкою, де вони інші (або це одна наступна сходинка)."""
+    if not ladder or want <= lvl + 1 or want >= len(ladder):
+        return want
+    base = render_sig(ladder[lvl])
+    for j in range(lvl + 1, want + 1):
+        if render_sig(ladder[j]) != base:
+            return max(lvl + 1, j - 1)
+    return want
+
+
 def step_weak(ladder, i):
     """Сходинка i+1 майже не легша за i: нічим не відрізняється (правила рушія вже вимкнули те, чим вони відрізнялись) або
     лише ОДНИМ явно слабким параметром на один рівень (PostProcess тощо — WEAK_KEYS). Рев'ю H4: роздільність / масштаб
@@ -2621,8 +2647,11 @@ def decide(entry, target, n, floor=0, quiet=False):
         want = lvl                                  # уже на налаштуваннях гравця — вище не йдемо
     if want < lvl and mv in ("few", "limited", "edge"):
         want = lvl                                  # 1.0.4: вище за якістю — лише з вердиктом за виміряним
+    lad = unpack_ladder(entry.get("ladder_vals"))
+    if want > lvl + 1 and lad and len(lad) == n:
+        want = cap_render_jump(lad, lvl, want)      # рев'ю-2 H9: роздільність — лише покроково
     if want == lvl + 1 and lvl + 1 not in ok and skip_ok(entry, last, lvl, n, mv, shown, target) \
-            and step_weak(unpack_ladder(entry.get("ladder_vals")), lvl):
+            and step_weak(lad, lvl) and lad and len(lad) == n and cap_render_jump(lad, lvl, lvl + 2) == lvl + 2:
         want = lvl + 2                              # 1.0.6: слабку проміжну сходинку пропускаємо (з відкатом)
         entry["skip_from"] = {"from": lvl, "to": want, "m": round(float(shown), 1), "t": int(time.time())}
         entry["level"] = want
