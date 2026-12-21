@@ -1101,13 +1101,13 @@ function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, val
   const quietAll = st.quiet?.mode ?? s.quiet ?? "max_quiet";
   return (
     <PanelSection>
-      <Label>Гра · налаштування нижче для неї</Label>
+      <Label>Вибрана гра</Label>
       <GamePicker />
       <GameCard appid={appid} running={!!running} enabled={enabled} />
       {runningId !== null && runningId !== appid && (
         <div style={{ ...C.card, marginTop: "8px", borderLeft: `3px solid ${C.warn}` }} data-testid="other-running">
           <div style={C.dim}>
-            Зараз запущена {gameTitle(runningId)} — налаштування нижче для {appid !== null ? gameTitle(appid) : "вибраної гри"}
+            Зараз запущена {gameTitle(runningId)} — вибрано для налаштування: {appid !== null ? gameTitle(appid) : "вибраної гри"}
           </div>
           <FButton
             onClick={() => selectGame(runningId)}
@@ -1132,6 +1132,7 @@ function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, val
               <FpsSlider label="Точний ліміт (усі ігри)" value={allMode} maxHz={st.device.max_hz} vrr={!!st.device.vrr} onCommit={(m) => update(key, m)} />
             </PanelSectionRow>
           )}
+          <Label>Ліміт FPS · для цієї гри</Label>
           <PanelSectionRow>
             <AToggle
               label="Свій ліміт для цієї гри"
@@ -1160,35 +1161,6 @@ function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, val
               : `Діє ${fpsLabel(allMode)} — загальний ліміт для всіх ігор`}
           </Note>
           {s.stable_mode && mode === "vrr" && <Note>Увімкнено «Стабільно й економно»: замість VRR діє рівний ліміт «Авто» і найнижче живлення, що його тримає</Note>}
-
-          {st.quiet && stFor && (
-            <>
-              <Label>Тихий режим для цієї гри</Label>
-              <Pills
-                small
-                options={[
-                  { id: "all", label: `Як для всіх ігор (${QUIET_NAME[quietAll] ?? quietAll})` },
-                  { id: "off", label: "Вимкнено для цієї гри" },
-                ]}
-                value={quietOff ? "off" : "all"}
-                onPick={async (v) => {
-                  const off = v === "off";
-                  if (off === quietOff) return;
-                  setQuietPend({ a: appid, off });
-                  const ok = await setGameQuiet(String(appid), !off).catch(() => false);
-                  if (!ok) setQuietPend(null);
-                  toaster.toast({ title: "AutoFPS", body: ok ? (off ? "Тихий режим для цієї гри вимкнено" : "Тихий режим для цієї гри — як для всіх ігор") : "Не вдалося змінити" });
-                }}
-              />
-              <Note>
-                {quietOff
-                  ? "Для цієї гри тихий режим вимкнено: живлення й графіка — як без нього, роздільність — рідна (з наступного запуску)"
-                  : quietAll === "off"
-                    ? "Тихий режим вимкнено для всіх ігор (вкладка «Режим»)"
-                    : `Діє тихий режим «${QUIET_NAME[quietAll]}» з вкладки «Режим»${running && st.quiet.res_note ? ` · ${st.quiet.res_note}` : running && st.quiet.res ? ` · гра йде в ${st.quiet.res}` : ""}${running && st.quiet.ceil ? ` · стеля: ${st.quiet.ceil}` : ""}`}
-              </Note>
-            </>
-          )}
         </>
       )}
 
@@ -1213,6 +1185,35 @@ function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, val
             .filter(Boolean)
             .join(" · ")}
         </Note>
+      )}
+
+      {appid !== null && st.quiet && stFor && (
+        <>
+          <Label>Тихий режим для цієї гри</Label>
+          <Pills
+            small
+            options={[
+              { id: "all", label: `Як для всіх ігор (${QUIET_NAME[quietAll] ?? quietAll})` },
+              { id: "off", label: "Вимкнено для цієї гри" },
+            ]}
+            value={quietOff ? "off" : "all"}
+            onPick={async (v) => {
+              const off = v === "off";
+              if (off === quietOff) return;
+              setQuietPend({ a: appid, off });
+              const ok = await setGameQuiet(String(appid), !off).catch(() => false);
+              if (!ok) setQuietPend(null);
+              toaster.toast({ title: "AutoFPS", body: ok ? (off ? "Тихий режим для цієї гри вимкнено" : "Тихий режим для цієї гри — як для всіх ігор") : "Не вдалося змінити" });
+            }}
+          />
+          <Note>
+            {quietOff
+              ? "Для цієї гри тихий режим вимкнено: живлення й графіка — як без нього, роздільність — рідна (з наступного запуску)"
+              : quietAll === "off"
+                ? "Тихий режим вимкнено для всіх ігор (вкладка «Режим»)"
+                : `Діє тихий режим «${QUIET_NAME[quietAll]}» з вкладки «Режим»${running && st.quiet.res_note ? ` · ${st.quiet.res_note}` : running && st.quiet.res ? ` · гра йде в ${st.quiet.res}` : ""}${running && st.quiet.ceil ? ` · стеля: ${st.quiet.ceil}` : ""}`}
+          </Note>
+        </>
       )}
       <AdviceCard appid={appid} running={!!running} />
 
@@ -1251,8 +1252,8 @@ function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, val
             </>
           )}
           <Note>
-            Для всіх ігор: живлення, тихий режим і загальний ліміт — у вкладці «Режим»; Чиста картинка, UE5 твік і пропуск заставок — у
-            «Графіка» (там же — що з них вимкнено саме для цієї гри)
+            Для всіх ігор живлення, тихий режим і ліміти FPS змінюй у «Режимі». Підбір графіки, Чиста картинка, UE5 твік,
+            пропуск заставок і винятки для гри — у «Графіці».
           </Note>
           {enabled && (
             <FButton
@@ -2074,8 +2075,8 @@ function MakoTab({ st }: { st: Status }) {
 
   const notInstalled = info && !info.installed;
   const rendererOld = inst?.engine_update_required;
-  return (
-    <>
+  // встановлення й оновлення MAKO: коли MAKO не встановлено — нагорі (без нього решта неактивна), інакше — внизу
+  const pluginSec = (
       <PanelSection title={`Плагін MAKO · ${ALL}`}>
         <div style={C.card}>
           <div style={C.heading}>
@@ -2134,7 +2135,10 @@ function MakoTab({ st }: { st: Status }) {
           </PanelSectionRow>
         )}
       </PanelSection>
-
+  );
+  return (
+    <>
+      {notInstalled && pluginSec}
       <PanelSection title="MAKO для цієї гри">
         <GameLine />
         {appid !== null && opts !== null && (
@@ -2178,6 +2182,8 @@ function MakoTab({ st }: { st: Status }) {
         />
       )}
       {err && !notInstalled && <Note>{err}</Note>}
+
+      {!notInstalled && pluginSec}
     </>
   );
 }
@@ -2568,21 +2574,7 @@ function ModeTab({ st, update }: { st: Status; update: Upd }) {
   const power = stable ? "stable" : (s.auto_tdp ?? "off") !== "off" ? "battery" : "full";
   return (
     <>
-      <PanelSection title={`Головне · ${ALL}`}>
-        <Label>Керування</Label>
-        <AToggle
-          label="AutoFPS керує FPS"
-          description="AutoFPS ставить ліміт FPS і керує живленням в іграх, де він увімкнений. Вимкнеш — лишиться лише підбір графіки"
-          checked={s.enabled}
-          onChange={(v) => update("enabled", v)}
-        />
-        <AToggle
-          label="Підбір графіки"
-          description="Не тримає гра ліміт FPS — AutoFPS знижує її графіку, є запас — повертає, але не вище твоїх налаштувань. Змінює з наступного запуску гри. Для ігор, налаштування яких він уміє читати (Unreal, Unity й інші)"
-          checked={s.autotune}
-          onChange={(v) => update("autotune", v)}
-        />
-        <Label>Живлення</Label>
+      <PanelSection title={`Живлення · ${ALL}`}>
         <Pills
           small
           options={[
@@ -2629,6 +2621,14 @@ function ModeTab({ st, update }: { st: Status; update: Upd }) {
           {s.quiet !== "off" && !st.power?.tdp_available ? ". Керування живленням недоступне — діє лише графіка" : ""}
           . Вимкнути для окремої гри — вкладка «Гра»
         </Note>
+      </PanelSection>
+      <PanelSection title={`Керування FPS · ${ALL}`}>
+        <AToggle
+          label="AutoFPS керує FPS"
+          description="AutoFPS ставить ліміт FPS і керує живленням в іграх, де він увімкнений. Підбір графіки працює незалежно від цього перемикача. Його можна змінити на вкладці «Графіка»"
+          checked={s.enabled}
+          onChange={(v) => update("enabled", v)}
+        />
         <Label>Ліміт FPS · {ac ? "від зарядки" : "від батареї"}</Label>
         {stable && mode === "vrr" && <Note>Увімкнено «Стабільно й економно»: замість VRR діє рівний ліміт «Авто» і найнижче живлення, що його тримає</Note>}
         <Pills
@@ -2693,7 +2693,7 @@ function ModeTab({ st, update }: { st: Status; update: Upd }) {
   );
 }
 
-/** Графіка: загальні налаштування графіки ігор і вибрана гра. */
+/** Графіка: вибрана гра й загальні налаштування графіки. */
 function GfxTab({ st, update }: { st: Status; update: Upd }) {
   const s = st.settings;
   const sel = useSelected();     // гра з вкладки «Гра» — на неї й діють кнопки розділу «Для цієї гри»
@@ -2702,40 +2702,12 @@ function GfxTab({ st, update }: { st: Status; update: Upd }) {
   const offForGame = stFor && ((st.lessons?.items?.length ?? 0) > 0 || (!!st.ue5_crashed && st.settings.ue5_tweak !== false));
   return (
     <>
-      <PanelSection title={`Графіка ігор · ${ALL}`}>
-        <AToggle
-          label="Чиста картинка"
-          description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпає. Якщо гра з нею впаде, AutoFPS вимкне її для цієї гри. З наступного запуску гри"
-          checked={!!s.clean_picture}
-          onChange={(v) => update("clean_picture", v)}
-        />
-        <Ue5Section st={st} update={update} crash={false} />
-        <AToggle
-          label="Пропуск заставок"
-          description="Без логотипів видавця й рушія на старті: для відомих ігор — перевірений спосіб, для інших на Unreal — загальний. Ігри з античитом не чіпає. Вимкнеш — файли повернуться як було. З наступного запуску гри"
-          checked={!!s.skip_intros}
-          onChange={(v) => update("skip_intros", v)}
-        />
-      </PanelSection>
       <PanelSection title="Для цієї гри">
         <GameLine />
+        <GameResolution nativeH={st.device.res?.[1] ?? 0} />
         {stFor && <LessonsNote st={st} />}
         {stFor && <Ue5CrashNote st={st} />}
-        {sel !== null && stFor && !offForGame && <Note>Для цієї гри діють загальні налаштування графіки вище — нічого не вимкнено окремо</Note>}
-        <GameResolution nativeH={st.device.res?.[1] ?? 0} />
-        <PanelSectionRow>
-          <ActionButton
-            description={`${sel !== null ? gameTitle(sel) : "Вибрана гра"}: графіка, яку змінював AutoFPS, і твіки Unreal / Unity — як до нього. З наступного запуску`}
-            onClick={() =>
-              safe(async () => {
-                const ok = await restoreOriginal(sel !== null ? String(sel) : undefined);
-                toaster.toast({ title: "AutoFPS", body: ok ? "Оригінальні налаштування гри повернуться при наступному запуску" : "Цю гру ще не запускали з AutoFPS" });
-              })
-            }
-          >
-            Повернути оригінальну графіку гри
-          </ActionButton>
-        </PanelSectionRow>
+        {sel !== null && stFor && !offForGame && <Note>Для цієї гри діють загальні налаштування графіки — нічого не вимкнено окремо</Note>}
         {sel !== null && (
           <PanelSectionRow>
             <ActionButton
@@ -2751,21 +2723,53 @@ function GfxTab({ st, update }: { st: Status; update: Upd }) {
             </ActionButton>
           </PanelSectionRow>
         )}
+        <PanelSectionRow>
+          <ActionButton
+            description={`${sel !== null ? gameTitle(sel) : "Вибрана гра"}: графіка, яку змінював AutoFPS, і твіки Unreal / Unity — як до нього. З наступного запуску`}
+            onClick={() =>
+              safe(async () => {
+                const ok = await restoreOriginal(sel !== null ? String(sel) : undefined);
+                toaster.toast({ title: "AutoFPS", body: ok ? "Оригінальні налаштування гри повернуться при наступному запуску" : "Цю гру ще не запускали з AutoFPS" });
+              })
+            }
+          >
+            Повернути оригінальну графіку гри
+          </ActionButton>
+        </PanelSectionRow>
+      </PanelSection>
+      <PanelSection title={`Графіка ігор · ${ALL}`}>
+        <AToggle
+          label="Підбір графіки"
+          description="Не тримає гра ліміт FPS — AutoFPS знижує її графіку, є запас — повертає, але не вище твоїх налаштувань. Змінює з наступного запуску гри. Для ігор, налаштування яких він уміє читати (Unreal, Unity й інші)"
+          checked={s.autotune}
+          onChange={(v) => update("autotune", v)}
+        />
+        <AToggle
+          label="Чиста картинка"
+          description="Ігри на Unreal: без розмиття руху, зерна, хроматичної аберації й віньєтки — чіткіше на маленькому екрані й трохи легше. Ігри з античитом не чіпає. Якщо гра з нею впаде, AutoFPS вимкне її для цієї гри. З наступного запуску гри"
+          checked={!!s.clean_picture}
+          onChange={(v) => update("clean_picture", v)}
+        />
+        <Ue5Section st={st} update={update} crash={false} />
+        <AToggle
+          label="Пропуск заставок"
+          description="Без логотипів видавця й рушія на старті: для відомих ігор — перевірений спосіб, для інших на Unreal — загальний. Ігри з античитом не чіпає. Вимкнеш — файли повернуться як було. З наступного запуску гри"
+          checked={!!s.skip_intros}
+          onChange={(v) => update("skip_intros", v)}
+        />
       </PanelSection>
     </>
   );
 }
 
-/** Сервіс: оновлення, самоперевірка, прибирання, Xbox, діагностика, журнал дій. */
+/** Сервіс: оновлення, перевірка й діагностика, Xbox, журнал, прибирання, відновлення й видалення. */
 function ServiceTab({ st, update }: { st: Status; update: (k: keyof Settings, v: unknown) => Promise<boolean> }) {
   const sel = useSelected();                            // 0.99.5: самоперевірка — для гри з вкладки «Гра»
   return (
     <>
       <UpdatesSection st={st} update={update} />
       <HealthPanel appid={sel !== null ? String(sel) : st.appid ?? st.tune?.appid ?? null} />
-      <CleanupSection gameRunning={!!st.appid} />
-      <NexusSection />
-      <PanelSection>
+      <PanelSection title="Діагностика">
         <PanelSectionRow>
           <ActionButton
             description="Стан пристрою й журнали AutoFPS — у файл ~/autofps-diagnostics.txt, щоб надіслати разом з описом проблеми"
@@ -2779,10 +2783,14 @@ function ServiceTab({ st, update }: { st: Status; update: (k: keyof Settings, v:
             Зібрати діагностику
           </ActionButton>
         </PanelSectionRow>
+      </PanelSection>
+      <NexusSection />
+      {(st.events?.length ?? 0) > 0 && <EventLog events={st.events} />}
+      <CleanupSection gameRunning={!!st.appid} />
+      <PanelSection title={`Відновлення · ${ALL}`}>
         <RevertAllButton />
       </PanelSection>
       <UninstallSection gameRunning={!!st.appid} />
-      {(st.events?.length ?? 0) > 0 && <EventLog events={st.events} />}
     </>
   );
 }
