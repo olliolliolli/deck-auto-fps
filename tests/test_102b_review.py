@@ -109,7 +109,7 @@ class KnownFilesRestore(R.TmpCase):
         self.assertTrue(os.path.isfile(sav + AT.BAK))
 
     def test_old_entry_unreadable_sav_candidate(self):
-        """Старий запис без sav_path: сейв-кандидат не прочитався — теж не «успіх»."""
+        """Старий запис без sav_path (рев'ю-5): у сейв нічого не пишемо, відкат не блокуємо, оригінал — окремо."""
         entry, cfg, _eng, sav = self.game()
         entry["sav_original"] = {"ShadowQuality": "High"}
         os.rename(sav, R.fwd(os.path.join(os.path.dirname(sav), "GameSettings.sav")))
@@ -121,9 +121,9 @@ class KnownFilesRestore(R.TmpCase):
                 mock.patch.object(G, "sav_allowed", lambda p, a=None: True), \
                 mock.patch.object(AT.UnrealAdapter, "locate", lambda self: cfg):   # «/» і на Windows
             ok, _why = AT.restore_now("7", entry, R.DEV, log=quiet)
-        self.assertFalse(ok)
-        # рев'ю-4 №1: шлях сейву старого запису не довірений — у restore_left мітка, не знайдений кандидат
-        self.assertEqual(entry["restore_left"], [AT.UnrealAdapter.SAV_TAG])
+        self.assertTrue(ok, _why)
+        self.assertEqual(entry.get("sav_original_legacy"), {"ShadowQuality": "High"})
+        self.assertNotIn("sav_original", entry)
         self.assertTrue(os.path.isfile(sav2))
 
     def test_overlay_no_longer_detected_still_restored(self):
@@ -781,49 +781,39 @@ class R4LegacySav(R.TmpCase):
             return b
         return entry, cfg, b, settings_sav
 
+    def _restore(self, entry, ss):
+        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT.UnrealAdapter, "settings_sav", ss),                 mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):
+            return AT.restore_now("7", entry, R.DEV, log=quiet)
+
+    def check_untouched(self, entry, ok, why):
+        self.assertTrue(ok, why)                                       # відкат не блокується назавжди
+        self.assertEqual(R4Fmt.written, [])                           # жоден сейв не змінено
+        self.assertEqual(entry.get("sav_original_legacy"), {"ShadowQuality": "High"})   # оригінал не загублено
+        self.assertNotIn("sav_original", entry)
+        self.assertNotIn("sav_path", entry)
+
     def test_restore_mismatch_not_applied(self):
         entry, _cfg, b, ss = self.game(lambda b: [b])
-        R4Fmt.VALS = [("ShadowQuality", "Medium")]                    # ні оригінал A, ні те, що ставив AutoFPS
-        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT.UnrealAdapter, "settings_sav", ss), \
-                mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):
-            ok, _why = AT.restore_now("7", entry, R.DEV, log=quiet)
-        self.assertFalse(ok)
-        self.assertEqual(R4Fmt.written, [])                           # B не змінено
-        self.assertEqual(entry["sav_original"], {"ShadowQuality": "High"})   # оригінал не загублено
-        self.assertEqual(entry["restore_left"], [AT.UnrealAdapter.SAV_TAG])
-        self.assertNotIn("sav_path", entry)
+        R4Fmt.VALS = [("ShadowQuality", "Medium")]
+        self.check_untouched(entry, *self._restore(entry, ss))
 
     def test_restore_two_candidates_not_applied(self):
         entry, _cfg, b, ss = self.game(lambda b: [b, b + "2"])
         R4Fmt.VALS = [("ShadowQuality", "High")]
-        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT.UnrealAdapter, "settings_sav", ss), \
-                mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):
-            ok, _why = AT.restore_now("7", entry, R.DEV, log=quiet)
-        self.assertFalse(ok)
-        self.assertEqual(R4Fmt.written, [])
+        self.check_untouched(entry, *self._restore(entry, ss))
 
-    def test_values_match_without_our_backup_not_applied(self):
-        """Рев'ю-5: значення збігаються, але нашої резервної копії цього файлу немає — це не доказ, що сейв той самий."""
+    def test_values_match_not_applied(self):
+        """Значення збігаються з тим, що ставив AutoFPS, — це не доказ, що сейв той самий."""
         entry, _cfg, b, ss = self.game(lambda b: [b])
         R4Fmt.VALS = [("ShadowQuality", "Low")]
-        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT.UnrealAdapter, "settings_sav", ss), \
-                mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):
-            ok, _why = AT.restore_now("7", entry, R.DEV, log=quiet)
-        self.assertFalse(ok)
-        self.assertEqual(R4Fmt.written, [])
-        self.assertEqual(entry["sav_original"], {"ShadowQuality": "High"})
+        self.check_untouched(entry, *self._restore(entry, ss))
 
-    def test_reliable_single_match_migrated(self):
-        """Один кандидат, наша резервна копія саме цього файлу є, у ньому саме те, що ставив AutoFPS
-        (sg.ShadowQuality=0 → Low) — прив'язати й повернути."""
+    def test_values_match_with_our_backup_not_applied(self):
+        """Рев'ю-5: навіть наша резервна копія цього файлу не доводить, що старий оригінал — саме з нього."""
         entry, _cfg, b, ss = self.game(lambda b: [b])
-        wb(b + AT.BAK, b"GVAS-A-orig")
+        wb(b + AT.BAK, b"GVAS-B-old")
         R4Fmt.VALS = [("ShadowQuality", "Low")]
-        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT.UnrealAdapter, "settings_sav", ss), \
-                mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):
-            ok, why = AT.restore_now("7", entry, R.DEV, log=quiet)
-        self.assertTrue(ok, why)
-        self.assertEqual(R4Fmt.written, [(b, {"ShadowQuality": "High"})])
+        self.check_untouched(entry, *self._restore(entry, ss))
 
     def test_tuning_mismatch_keeps_legacy_apart(self):
         entry, cfg, b, ss = self.game(lambda b: [b])

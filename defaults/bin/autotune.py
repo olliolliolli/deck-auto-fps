@@ -957,40 +957,6 @@ class UnrealAdapter:
                 best = (n, p)
         return best[1] if best else None
 
-    def _legacy_sav_match(self, cfg, entry):
-        """Старий запис (до 1.0.2: sav_original без sav_path, рев'ю-4 №1): шлях сейву, лише якщо відповідність
-        надійна — кандидат рівно один (і жоден не відмовив у читанні), у ньому всі ключі збереженого оригіналу, а
-        значення — або ще оригінальні, або саме ті, що ставив AutoFPS (applied_values). Інакше None: чужий оригінал
-        у знайдений сейв не пишемо."""
-        import generic_settings as G
-        orig = entry.get("sav_original") or {}
-        best = self.settings_sav(cfg)
-        if not best or getattr(self, "_sav_errors", None) or len(getattr(self, "_sav_cands", []) or []) != 1:
-            return None
-        # рев'ю-5: збіг значень — не доказ, що це той самий файл. Незалежний доказ походження — наша резервна
-        # копія саме цього файлу (backup_once пише <сейв>.autofps.bak перед першим нашим записом у нього)
-        try:
-            known = C.load_json(backups_file(), [])
-        except Exception:  # noqa: BLE001
-            known = []
-        if not os.path.isfile(best + BAK) and best + BAK not in (known if isinstance(known, list) else []):
-            return None
-        try:
-            fmt = G.GvasFmt(best)
-            cur = dict(fmt.items())
-            st = G.GenericAdapter._settings_of(fmt)
-        except Exception:  # noqa: BLE001
-            return None
-        if not orig or any(k not in cur for k in orig):
-            return None
-        applied = entry.get("applied_values") or {}
-        planned = self._sav_plan(st, cur, applied, {}, dict(entry.get("sav_max") or {}), False) if applied else {}
-        for k in orig:
-            v = G._core(cur[k])
-            if v != G._core(orig[k]) and (k not in planned or v != G._core(planned[k])):
-                return None
-        return best
-
     def _sav_plan(self, st, cur, values, orig, seen, restore):
         """Значення сейву для values (restore — оригінал orig). orig / seen доповнюються поточними значеннями."""
         import generic_settings as G
@@ -1041,15 +1007,15 @@ class UnrealAdapter:
                         return
                     raise OSError("сейв налаштувань недоступний — оригінал у нього не повернуто")
             elif (entry or {}).get("sav_original"):
-                # старий запис без шляху сейву (до 1.0.2, рев'ю-4 №1): оригінал — лише в надійно той самий сейв
-                sav = self._legacy_sav_match(cfg, entry)
-                if not sav:
-                    if not getattr(self, "_sav_cands", None) and not getattr(self, "_sav_errors", None):
-                        return                   # сейву налаштувань немає зовсім — повертати нікуди
-                    print("сейв налаштувань: запис зі старої версії без шляху сейву, а який із сейвів той самий — "
-                          "напевно не відомо; оригінал у знайдений сейв не пишу (лишається в tune.json)")
-                    raise OSError("невідомо, в який сейв повертати оригінал (запис старої версії)")
-                entry["sav_path"] = sav          # відповідність надійна — прив'язати
+                # старий запис без шляху сейву (до 1.0.2, рев'ю-4 №1, рев'ю-5): довести, що знайдений сейв — той
+                # самий файл, неможливо, тож чужий оригінал не пишемо НІКУДИ. Відкат не блокуємо (інакше гра навічно
+                # без підбору): оригінал лишається в tune.json окремо, графіку в меню гри гравець поверне сам
+                entry["sav_original_legacy"] = entry.pop("sav_original")
+                entry.pop("sav_max", None)
+                print("сейв налаштувань: запис зі старої версії AutoFPS без шляху сейву — який файл той самий, "
+                      "напевно не відомо, тож оригінал у сейв не пишу (збережено в tune.json як sav_original_legacy); "
+                      "якщо графіка в меню гри нижча, ніж треба, — підніми її там")
+                return
             else:
                 sav = self.settings_sav(cfg)     # оригіналу сейву немає (сейв не змінювали) — як до 1.0.2
                 if not sav:
@@ -1064,15 +1030,13 @@ class UnrealAdapter:
             if kpath and os.path.isfile(kpath):
                 sav = kpath
             elif not kpath and (entry or {}).get("sav_original"):
-                # старий запис без шляху (рев'ю-4 №1): чужий оригінал до знайденого сейву не прив'язуємо
-                sav = self._legacy_sav_match(cfg, entry)
-                if not sav:
-                    sav = self.settings_sav(cfg)
-                    if sav:
-                        entry["sav_original_legacy"] = entry.pop("sav_original")   # не губимо, але й не застосовуємо
-                        entry.pop("sav_max", None)
-                        print("сейв налаштувань: оригінал зі старої версії не збігається з жодним сейвом напевно — "
-                              "зберіг окремо (sav_original_legacy), для цього сейву — новий оригінал")
+                # старий запис без шляху (рев'ю-4 №1, рев'ю-5): чужий оригінал до знайденого сейву не прив'язуємо
+                sav = self.settings_sav(cfg)
+                if sav:
+                    entry["sav_original_legacy"] = entry.pop("sav_original")   # не губимо, але й не застосовуємо
+                    entry.pop("sav_max", None)
+                    print("сейв налаштувань: оригінал зі старої версії без шляху сейву — зберіг окремо "
+                          "(sav_original_legacy), для цього сейву — новий оригінал")
             else:
                 sav = self.settings_sav(cfg)
             if not sav:
