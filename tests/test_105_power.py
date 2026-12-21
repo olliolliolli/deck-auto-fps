@@ -193,6 +193,27 @@ class Trial(unittest.TestCase):
         self.assertEqual(stats(p)[PERF_N]["bad"], 1)
         self.assertFalse(stats(p)[PERF_N]["last_ok"])
 
+    def test_target_lost_after_good_start(self):
+        """Рев'ю H6: перші 4 вікна 40/40 (старт проби вдалий), далі стабільні 37,5 — контроль триває всю пробу."""
+        p = self.setup()
+        self.assertTrue(p._pv_trial_start(4))
+        with mock.patch.object(C, "smooth_verdict", lambda *a, **k: "good"):
+            self.tick(p, 4, 40.0)
+            self.assertIsNotNone(p.pv_trial)                         # старт вдалий
+            self.tick(p, 3, 37.5, t0=2000.0)
+        self.assertIsNone(p.pv_trial)
+        self.assertEqual(p.sets[-1][0], 4)
+
+    def test_single_stray_window_tolerated(self):
+        p = self.setup()
+        self.assertTrue(p._pv_trial_start(4))
+        with mock.patch.object(C, "smooth_verdict", lambda *a, **k: "good"):
+            self.tick(p, 8, 40.0)
+            self.tick(p, 1, 37.0, t0=2000.0)                         # одна важка сцена з 8 вікон
+            self.tick(p, 3, 40.0, t0=3000.0)
+        self.assertIsNotNone(p.pv_trial)
+        self.assertEqual(p.sets[-1][0], 3)
+
     def test_overheat_cancels_without_raising_power(self):
         """Рев'ю H2: перегрів під час проби — пробу скасовано, живлення не підвищуємо, кандидату не вирок."""
         p = self.setup()
@@ -246,9 +267,13 @@ class Trial(unittest.TestCase):
 class Boost(unittest.TestCase):
     D = staticmethod(main.Plugin._boost_decide)
 
-    def ab(self, on_avg, off_avg, on_w, off_w, on_p5=30.0, off_p5=30.0, cond="c"):
-        return {"on": [{"avg": on_avg, "p5": on_p5, "apu": on_w, "cond": cond}] * 2,
-                "off": [{"avg": off_avg, "p5": off_p5, "apu": off_w, "cond": cond}] * 2}
+    def ab(self, on_avg, off_avg, on_w, off_w, on_p5=30.0, off_p5=30.0, cond="c", target=40):
+        return {"on": [{"avg": on_avg, "p5": on_p5, "apu": on_w, "cond": cond, "target": target}] * 2,
+                "off": [{"avg": off_avg, "p5": off_p5, "apu": off_w, "cond": cond, "target": target}] * 2}
+
+    def test_off_that_misses_target_never_wins(self):
+        """Рев'ю H7: ON 40 / P5 35 / 25 Вт проти OFF 37,5 / P5 34 / 15 Вт — OFF не тримає ціль 40, тож турбо лишається."""
+        self.assertEqual(self.D(self.ab(40.0, 37.5, 25.0, 15.0, on_p5=35.0, off_p5=34.0), "c"), "on")
 
     def test_watts_without_benefit_off(self):
         self.assertEqual(self.D(self.ab(40.8, 39.0, 25.0, 21.0), "c"), "off")    # +4 Вт за +1,8 FPS (< 0,5 FPS/Вт)…
@@ -350,6 +375,35 @@ class BoostFourLaunches(unittest.TestCase):
         p._boost_end()
         ab = p.games["7"]["boost"]
         self.assertEqual(ab["on"] + ab["off"], [])
+
+
+class BoostManualMode(unittest.TestCase):
+    """Рев'ю H8: ручний ліміт — оцінка A/B турбо з вікон _manual_meas (не з порожнього sess_win); без даних — не «off»."""
+    def test_manual_windows_score_recorded(self):
+        p = plugin(None)
+        p.settings = dict(main.DEFAULT_SETTINGS, boost_ab=True, quality_target="40")
+        p.games["7"] = {}
+        p._tune_entry = lambda a=None: {"bound": "gpu"}
+        p._tdp_wanted = lambda: "off"
+        p._out_fps = lambda: 40
+        p.power_user, p.telemetry, p.sess = False, {}, None
+        p.pw.tdp = object()
+        p._run_io = lambda fn: None
+        p._just_resumed = lambda now: False
+        p._qgame = lambda: None
+        p.phase, p.base, p.boost_mode, p.boost_tried, p.sess_win = "manual", 40, "full", False, []
+        p._boost_maybe()
+        self.assertEqual(p.boost_variant, "on")                      # без даних — першим «з турбо», не вимкнене
+        t = 100.0
+        for _ in range(31):                                          # 31 вікно по 10 с ручного режиму
+            p.samples = [(t + i, 40.0, 90.0) for i in range(11)]
+            p._manual_meas(t + 10.5)
+            t += 11.0
+        self.assertEqual(p.sess_win, [])                             # «Авто»-статистика рівня не зачеплена
+        p._boost_end()
+        ab = p.games["7"]["boost"]
+        self.assertEqual(len(ab["on"]), 1)
+        self.assertEqual((ab["on"][0]["avg"], ab["on"][0]["target"]), (40.0, 40))
 
 
 class Explain(unittest.TestCase):
