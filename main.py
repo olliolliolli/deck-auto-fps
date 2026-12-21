@@ -4131,8 +4131,10 @@ class Plugin:
                 return "on" if h_on else "off"
         if m(off, "avg") >= m(on, "avg") * 0.98 and m(off, "p5") >= m(on, "p5") * 0.95:
             return "off"
-        if not tg:
-            return "on"                              # старі оцінки без цілі — ефективність без перевірки утримання ні
+        if not tg or not h_on:
+            # старі оцінки без цілі — ефективність без перевірки утримання ні; рев'ю-3 H7: обидва НЕ тримають ціль —
+            # ефективність на ват не порівнюємо (вимкнене турбо, що дає помітно менше FPS, — це втрата FPS, не економія)
+            return "on"
         w_on, w_off = m(on, "apu"), m(off, "apu")
         if w_on is not None and w_off is not None and w_on - w_off >= 1.5:
             gain = (m(on, "avg") - m(off, "avg")) / (w_on - w_off)

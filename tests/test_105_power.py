@@ -275,6 +275,13 @@ class Boost(unittest.TestCase):
         """Рев'ю H7: ON 40 / P5 35 / 25 Вт проти OFF 37,5 / P5 34 / 15 Вт — OFF не тримає ціль 40, тож турбо лишається."""
         self.assertEqual(self.D(self.ab(40.0, 37.5, 25.0, 15.0, on_p5=35.0, off_p5=34.0), "c"), "on")
 
+    def test_both_miss_target_no_efficiency_off(self):
+        """Рев'ю-3 H7: ON 38,7 / P5 33 / 25 Вт проти OFF 34 / P5 32 / 15 Вт — обидва нижче 97 % цілі 40; ефективність
+        на ват не порівнюємо (вимкнути турбо = −4,7 FPS), турбо лишається."""
+        self.assertEqual(self.D(self.ab(38.7, 34.0, 25.0, 15.0, on_p5=33.0, off_p5=32.0), "c"), "on")
+        # обидва не тримають, але без турбо не гірше — вимикаємо, як і раніше
+        self.assertEqual(self.D(self.ab(36.0, 35.9, 25.0, 15.0, on_p5=30.0, off_p5=30.0), "c"), "off")
+
     def test_watts_without_benefit_off(self):
         self.assertEqual(self.D(self.ab(40.8, 39.0, 25.0, 21.0), "c"), "off")    # +4 Вт за +1,8 FPS (< 0,5 FPS/Вт)…
         self.assertEqual(self.D(self.ab(40.5, 39.0, 25.0, 21.0), "c"), "off")    # +4 Вт за +1,5 FPS — без користі
