@@ -20,6 +20,7 @@ export type Settings = {
   tv_max_height?: number;
   /** тихий режим (0.91): off | quiet | max_quiet */
   quiet?: "off" | "quiet" | "max_quiet";
+  upscale_mode?: string;
   /** оновлення AutoFPS (1.0): stable — лише стабільні релізи; test — ще й тестові збірки з main */
   update_channel?: "stable" | "test";
 };

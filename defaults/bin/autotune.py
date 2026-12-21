@@ -2241,7 +2241,10 @@ def pick_adapter(appid, entry, install, compat, device, log=print):
         try:
             a = OptiRatioAdapter(install, compat, device)
             a.appid = appid
-            if a.locate():
+            import hlx as H
+            if H.upscale_mode(appid)[0] != "game":
+                log(f"графіка: {appid} — режим апскейлера вибрано вручну, роздільність рендеру не підбираю")
+            elif a.locate():
                 adapter = a
                 log(f"графіка: {appid} — файл гри недоступний, підбираю роздільність рендеру FSR 4")
         except Exception as e:  # noqa: BLE001
