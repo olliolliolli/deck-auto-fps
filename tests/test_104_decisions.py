@@ -159,7 +159,7 @@ class MeasuredVerdict(unittest.TestCase):
         self.assertTrue(p._tm_exit_due())
         p.tm_saved_n = 12
         self.assertFalse(p._tm_exit_due())
-        p.tm_saved_n, p.tm_over = 12, [50.0] * 12                    # замір «вище ліміту» — свої вікна
+        p.tm_saved_n, p.tm_over, p.tm_saved_src = 12, [50.0] * 12, "over"   # останній запис — «вище ліміту»
         p.tm_pending = (39.0, 14)
         self.assertFalse(p._tm_exit_due())
 
@@ -465,6 +465,131 @@ class LastGameCard(unittest.TestCase):
             self.assertEqual(p._last_game_card("7"), {"fps": 36.8, "why": []})
             self.assertIsNone(p._last_game_card("8"))
             self.assertIsNone(p._last_game_card(None))
+
+
+# ------------------------------------------------------------------ рев'ю-2: власний ліміт нижче цілі (limited)
+
+def _lim_last(lvl=1, p10=42.0, **kw):
+    return dict({"level": lvl, "p10": p10, "capped": True, "target": 40, "src": "m1", "lim": True, "lim_s": 180,
+                 "cap": 30.0, "cs": 0}, **kw)
+
+
+class LimitedNoChange(unittest.TestCase):
+    def test_low_gpu_estimate_does_not_lower(self):
+        """MAKO ×2, база 30, GPU 80 %: прогноз 30 × 97 / 80 = 36,4 — графіка не знижується, без «недосяжна»."""
+        for lvl, n in ((1, 4), (3, 4)):                             # і на останній сходинці
+            e = {"level": lvl, "history": [{"level": 0, "p10": 49.5}], "last": _lim_last(lvl, p10=36.4)}
+            new, note = AT.decide(e, 40, n)
+            self.assertEqual(new, lvl)
+            self.assertNotIn(lvl, e.get("failed", []))
+            self.assertNotIn("converged", e)
+            self.assertNotIn("недосяжна", note)
+
+    def test_estimate_exactly_38_no_move(self):
+        e = {"level": 1, "history": [], "last": _lim_last(p10=38.0)}     # раніше прогноз переводив 2/4 → 4/4
+        self.assertEqual(AT.decide(e, 40, 4)[0], 1)
+        self.assertNotIn(1, e.get("failed", []))
+
+    def test_few_with_low_estimate_is_not_unreachable(self):
+        """40 с чистої гри, прогноз 36 на останній сходинці — замало для «ціль недосяжна»."""
+        e = {"level": 3, "history": [], "last": {"level": 3, "p10": 36.0, "capped": False, "target": 40, "src": "m1",
+                                                 "m": 36.0, "held": 0.0, "cs": 40}}
+        lvl, note = AT.decide(e, 40, 4)
+        self.assertNotIn(3, e.get("failed", []))
+        self.assertNotIn("converged", e)
+        self.assertNotIn("недосяжна", note)
+
+    def test_parked_after_repeats_not_endless(self):
+        """30 запусків поспіль з власним лімітом 30 при цілі 40: після LIMITED_PARK — пауза, не нескінченний підбір;
+        «тримає 40» не підтверджено (без converged / ok)."""
+        e = {"level": 1, "history": [], "runs": 0}
+        notes, active = [], 0
+        for i in range(30):
+            e["runs"] = i
+            if "parked" not in e:                                    # на паузі плагін не міряє (підбір не активний)
+                active += 1
+                e["last"] = _lim_last()
+            lvl, note = AT.decide(e, 40, 4)
+            notes.append(note)
+            self.assertEqual(lvl, 1)
+            self.assertNotIn("converged", e)
+            self.assertNotIn(1, e.get("ok", []))
+        self.assertIn("на паузі", notes[AT.LIMITED_PARK - 1])
+        self.assertLessEqual(active, 9)                              # 3 заміри, далі пауза на PARK_RUNS запусків
+        self.assertNotIn(1, e.get("failed", []))
+        e["parked"] = {"target": 40, "cap": 30.0, "t": 10 ** 10, "s": 29, "n": 1}
+        tune = {"7:legion_go_s": dict(e, applied_level=1)}
+        with mock.patch.object(C, "load_json", lambda path, d=None: tune):
+            self.assertFalse(AT.tuning_now("7", {"id": "legion_go_s"}))   # обгортка: не крок підбору
+        p = main.Plugin.__new__(main.Plugin)
+        p.settings = dict(main.DEFAULT_SETTINGS)
+        self.assertFalse(p._tuning_active(tune["7:legion_go_s"]))        # плагін: підбір не активний
+
+    def test_park_ends_on_target_change_or_due(self):
+        e = {"level": 1, "history": [], "runs": 0, "parked": {"target": 40, "cap": 30.0, "note": "пауза",
+                                                               "t": 10 ** 10, "s": 0, "n": 1}}
+        AT.decide(e, 30, 4)                                          # ціль змінилась — підбір знову
+        self.assertNotIn("parked", e)
+        e["parked"] = {"target": 40, "cap": 30.0, "note": "пауза", "t": 10 ** 10, "s": 0, "n": 1}
+        e["runs"] = AT.PARK_RUNS
+        AT.decide(e, 40, 4)                                          # контрольна перевірка за терміном
+        self.assertNotIn("parked", e)
+
+    def test_plugin_unparks_when_limit_no_longer_below(self):
+        p = main.Plugin.__new__(main.Plugin)
+        p.appid, p.settings = "7", dict(main.DEFAULT_SETTINGS)
+        p.device = {"id": "legion_go_s"}
+        p.sess_meas = [40.0] * 8 + [None] * 2
+        p._tune_entry = lambda a=None: {"parked": {"target": 40}}
+        got = {}
+
+        def modify(appid, fn):
+            e = {"parked": {"target": 40}, "limited_n": {"n": 3}}
+            fn(e)
+            got.update(e)
+            return True
+        p._modify_tune = modify
+        p._run_io = lambda fn: fn()
+        p._parked_session_end()
+        self.assertNotIn("parked", got)
+        self.assertNotIn("limited_n", got)
+
+
+class ReviewTwoMedium(unittest.TestCase):
+    def test_early_104_history_without_src_ignored_for_held(self):
+        e = {"level": 1, "history": [{"level": 1, "p10": 45.0, "m": 45.0, "held": 0.0, "cs": 300}],
+             "last": {"level": 1, "p10": 45.0, "capped": True, "target": 40, "src": "m1", "m": 40.0, "held": 1.0,
+                      "cs": 120}}
+        AT.decide(e, 40, 4)
+        self.assertIn(1, e["ok"])
+
+    def test_edge_count_reset_on_target_change(self):
+        e = {"level": 1, "history": [], "edge_n": {"1": 2, "tg": 60}}
+        e["last"] = {"level": 1, "p10": 45.0, "capped": True, "target": 40, "src": "m1", "m": 39.2, "held": 0.6,
+                     "cs": 300}
+        AT.decide(e, 40, 4)
+        self.assertEqual(e["edge_n"], {"1": 1, "tg": 40})
+        self.assertNotIn("converged", e)
+
+    def test_exit_after_over_limit_then_windows(self):
+        p = main.Plugin.__new__(main.Plugin)
+        p.tuning, p.tm_over = True, [50.0] * 3                       # давнє вікно «вище ліміту»
+        p.tm_pending, p.tm_saved_n, p.tm_saved_src = (39.0, 12), 10, "win"
+        self.assertTrue(p._tm_exit_due())
+        p.tm_saved_src = "over"
+        self.assertFalse(p._tm_exit_due())
+
+    def test_manual_mode_collects_session_fps(self):
+        p = main.Plugin.__new__(main.Plugin)
+        p.settings = dict(main.DEFAULT_SETTINGS, quality_target="40")
+        p.device = {"id": "legion_go_s", "quality_target": 40, "tiers": [30, 40, 60], "max_hz": 120}
+        p.base, p.phase, p.sess_meas = 40, "manual", []
+        p._just_resumed = lambda now: False
+        p._vrr = lambda: False
+        p._qgame = lambda: None
+        p.samples = [(100.0 + i, 40.0, 90.0) for i in range(11)]
+        p._manual_meas(110.5)
+        self.assertEqual(p.sess_meas, [40.0])
 
 
 if __name__ == "__main__":

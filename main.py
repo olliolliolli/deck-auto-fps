@@ -2140,7 +2140,7 @@ class Plugin:
                     e.pop("track", None)     # ≈HD обирали на повній потужності; у тихому режимі — 1440×900
                 if e.get("applied_level") is not None and not e.get("ineffective") \
                         and not e.get("disabled") and not e.get("user_override"):
-                    for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "converged", "last", "unreachable",
+                    for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "last", "unreachable",
                               "native_result", "quiet_fail"):
                         e.pop(k, None)
                     n += 1
@@ -2650,7 +2650,7 @@ class Plugin:
         self._quiet_set_pair(nxt)
 
         def fn(x):
-            for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "quiet_fail", "converged", "last", "unreachable",
+            for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "quiet_fail", "converged", "last", "unreachable",
                       "native_result"):
                 x.pop(k, None)
         # tune.json у цьому ж підборі пише й _record_tune — у тій самій нитці, без гонки
@@ -5080,7 +5080,7 @@ class Plugin:
                     self.tm_capped = False           # вище ліміту — справжній FPS, не оцінка
                     om = list(getattr(self, "tm_over_m", []))
                     self._record_tune(value, meas={"fps": om, "cs": 10 * len(om), "src": "over"})
-                    self.tm_saved_n = len(self.tm_over)
+                    self.tm_saved_n, self.tm_saved_src = len(self.tm_over), "over"
                     decky.logger.info(f"замір вище ліміту (ліміт не діє?): {value:.1f} FPS")
                     self._tm_forecast(value)
             return
@@ -5116,7 +5116,7 @@ class Plugin:
             return
         value = percentile(good, 0.5)
         self._record_tune(value)
-        self.tm_saved_n = n
+        self.tm_saved_n, self.tm_saved_src = n, "win"
         if not self._quiet_tune_tick(value):
             self._tm_forecast(value)
 
@@ -5175,10 +5175,12 @@ class Plugin:
             return                                   # уже сказали для цієї цілі — не повторюємо
         steps = int(e["steps"])
         mf = e.get("measured") or {}
+        legacy = not (entry.get("last") or {}).get("src")     # замір старого формату — як раніше, за прогнозом
         if mf.get("level") == cur and mf.get("fps") is not None:
             value = float(mf["fps"])         # 1.0.4: у висновку й тості — виміряний FPS сходинки, а не прогноз запасу
-        if "недосяжна" in (note or "") or (value < target * 0.95 and cur >= steps - 1
-                                           and mf.get("verdict") not in ("few", "limited")):
+        # рев'ю-2: «недосяжна» — лише за виміряним вердиктом (замало гри / власний ліміт нижче цілі — не підстава)
+        by_meas = (mf.get("level") == cur and mf.get("verdict") == "fail") or legacy
+        if "недосяжна" in (note or "") or (value < target * 0.95 and cur >= steps - 1 and by_meas):
             self._modify_tune(self.appid, lambda x: x.update(unreachable=target))
             if self._quiet_capped():
                 self._notify("AutoFPS: тихий режим", self._quiet_advice_text(target))
@@ -5281,7 +5283,7 @@ class Plugin:
         return bool(entry and self.settings["autotune"]
                     and entry.get("applied_level") is not None
                     and not entry.get("converged") and not entry.get("ineffective")
-                    and not entry.get("disabled"))
+                    and not entry.get("disabled") and not entry.get("parked"))   # 1.0.4: власний ліміт нижче цілі
 
     def _record_tune(self, p10, lower_only=False, meas=None):
         """Записує p10 для поточної сходинки — autotune.py вирішить наступний крок. Гра зависла (кадри
@@ -5964,6 +5966,7 @@ class Plugin:
                 changed = True
         if changed:
             self._save_games()
+        self._parked_session_end()
         self._drift_session_end()
 
     def _sess_minute_value(self, key="sess_est"):
@@ -6500,7 +6503,7 @@ class Plugin:
         if not getattr(self, "tuning", False) or not pend:
             return False
         saved = int(getattr(self, "tm_saved_n", 0) or 0)
-        return saved == 0 or (not getattr(self, "tm_over", None) and int(pend[1]) > saved)
+        return saved == 0 or (getattr(self, "tm_saved_src", "win") == "win" and int(pend[1]) > saved)
 
     def _session_end(self, now, switch=False):
         """1.0: єдиний кінець сесії гри — і після виходу з гри, і коли процес гри змінився (switch).
@@ -6821,6 +6824,7 @@ class Plugin:
                                  (" — через обмежувач MAKO" if self._use_mako_cap() else ""))
             elif now - self.last_apply > 15:
                 self._apply()
+            self._manual_meas(now)                   # 1.0.4: виміряний FPS сесії (телеметрія, картка) — і вручну
             return
 
         if self.phase == "manual":
@@ -6963,6 +6967,59 @@ class Plugin:
             self.perf_typical = med if not typical else 0.8 * typical + 0.2 * med
         return True
 
+    def _sess_meas_add(self, avg, cap):
+        """1.0.4: виміряний FPS 10-с вікна сесії (без прогнозу); None — вікно впритул у власний ліміт, нижчий за ціль
+        графіки (не «не тягне»)."""
+        tg = None
+        if cap and avg >= cap * 0.95:
+            try:
+                tg = C.quality_target(self.settings, self.device, self._qgame())
+            except Exception:  # noqa: BLE001
+                tg = None
+        limited = bool(cap and tg and avg >= cap * 0.95 and cap < tg * self.MEAS_LIMIT_FRAC)
+        self.sess_meas = (getattr(self, "sess_meas", []) + [None if limited else round(avg, 1)])[-720:]
+        if limited:
+            self.sess_lim_cap = round(cap, 1)
+
+    def _manual_meas(self, now):
+        """Ручний ліміт: рішень немає, але виміряний FPS сесії (телеметрія, картка «Остання гра») — ті самі 10-с вікна
+        чистої гри, що й у «Авто»."""
+        if now - getattr(self, "mm_t", 0.0) < 10 or self._just_resumed(now):
+            return
+        window = [x for x in getattr(self, "samples", None) or [] if now - x[0] <= 10]
+        if len(window) < 10 or now - window[0][0] < 9:
+            return
+        self.mm_t = now
+        vals = [x[1] for x in window]
+        gpus = [x[2] for x in window if x[2] is not None]
+        if not self._gameplay_window(vals, sum(gpus) / len(gpus) if gpus else None, now):
+            return
+        self._sess_meas_add(window_stats(vals)["avg"], self._tm_cap())
+
+    def _parked_session_end(self):
+        """1.0.4: підбір графіки на паузі (гра впиралась у власний нижчий ліміт), а цієї сесії ліміт уже не заважав
+        (більшість ≥ 6 чистих вікон — не впритул у ліміт нижче цілі) — підбір знову активний з наступного запуску."""
+        if not getattr(self, "appid", None) or not (getattr(self, "settings", None) or {}).get("autotune", True):
+            return
+        meas = list(getattr(self, "sess_meas", None) or [])
+        free = sum(1 for x in meas if x is not None)
+        if free < 6 or free * 2 < len(meas):
+            return
+        te = self._tune_entry() or {}
+        if not te.get("parked"):
+            return
+        appid = str(self.appid)
+
+        def fn(e):
+            if e.pop("parked", None) is not None:
+                e.pop("limited_n", None)
+                e["note"] = "Ліміт FPS більше не нижчий за ціль графіки — підбір графіки продовжиться з наступного запуску"
+
+        def job():
+            if self._modify_tune(appid, fn):
+                decky.logger.info(f"графіка {appid}: ліміт FPS більше не заважає — підбір знову з наступного запуску")
+        self._run_io(job)
+
     def _monitor_locked(self, now):
         """Стан «locked»: стежимо за FPS і знижуємо рівень, якщо СЕРЕДНЄ за хвилину нижче цілі."""
         # Steam може перезаписати ліміт — підтверджуємо раз на 15 с
@@ -6995,17 +7052,7 @@ class Plugin:
         cap = self._tm_cap()
         est = avg * min(1.4, 97.0 / max(gpu_avg, 60.0)) if cap and avg >= cap * 0.95 and gpu_avg is not None else avg
         self.sess_est = (getattr(self, "sess_est", []) + [round(est, 1)])[-720:]
-        # 1.0.4: виміряне, без прогнозу; None — вікно впритул у власний ліміт, нижчий за ціль графіки (не «не тягне»)
-        tg = None
-        if cap and avg >= cap * 0.95:
-            try:
-                tg = C.quality_target(self.settings, self.device, self._qgame())
-            except Exception:  # noqa: BLE001
-                tg = None
-        limited = bool(cap and tg and avg >= cap * 0.95 and cap < tg * self.MEAS_LIMIT_FRAC)
-        self.sess_meas = (getattr(self, "sess_meas", []) + [None if limited else round(avg, 1)])[-720:]
-        if limited:
-            self.sess_lim_cap = round(cap, 1)
+        self._sess_meas_add(avg, cap)
         if gpu_avg is not None:
             self.sess_gpu = (getattr(self, "sess_gpu", []) + [round(gpu_avg, 1)])[-720:]
 
@@ -7513,7 +7560,7 @@ class Plugin:
         start_level = self.device["start_level"]
 
         def fn(e):
-            for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "converged", "ineffective", "last",
+            for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "ineffective", "last",
                       "user_override", "applied_values", "start_scaled", "track",
                       "native_result", "lowres_done", "from_community",
                       "disabled", "restore_pending", "restore_left", "quiet_fail", "quiet_hot"):
