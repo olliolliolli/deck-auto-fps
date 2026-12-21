@@ -136,7 +136,8 @@ class CheapestProven(unittest.TestCase):
         p._qgame = lambda: p.games["7"]
         p._tdp_begin()
         self.assertEqual(p.sets[-1][0], 3)
-        self.assertEqual(p.games["7"]["tdp"]["legion_go_s:bat:40"], PERF_N)
+        self.assertEqual(p.games["7"]["tdp"]["legion_go_s:bat:40"], PERF_B)     # рев'ю H4: базове — не перезаписано
+        self.assertEqual(p.games["7"]["pw_pick"][p._pv_key()], PERF_N)          # вибір — за повним ключем умов
         self.assertIn("Турбо CPU вимкнено", p.pv_note)
         self.assertIn("18.7 Вт", p.pv_note)
 
@@ -149,11 +150,20 @@ class Trial(unittest.TestCase):
         p._pv_table(create=True)[PERF_N] = {"apu": 31.8, "ok": 1, "last_ok": True, "held": 0.95, "s": 120}
         return p
 
+    def tick(self, p, n, fps, t0=1000.0):
+        """Справжня послідовність _tdp_tick (контроль проби — у статистиці вікон, рев'ю: не прямий виклик порятунку)."""
+        p._thermal_tick = lambda now: None
+        p.tdp_check_t = 10 ** 12
+        with mock.patch.object(main.Plugin, "_perf_window", lambda self, now, span=12.0: (True, fps, 85.0)):
+            for i in range(n):
+                p._tdp_tick(t0 + i * p.PV_WIN_S)
+
     def test_trial_then_immediate_return_and_pause(self):
         p = self.setup()
         self.assertTrue(p._pv_trial_start(4))
         self.assertEqual(p.sets[-1][0], 3)                           # проба дешевшого
-        self.assertTrue(p._tdp_rescue())                             # стійкий дефіцит — одразу назад
+        with mock.patch.object(C, "smooth_verdict", lambda *a, **k: "good"):
+            self.tick(p, 6, 30.0)                                    # стійкий дефіцит — одразу назад
         self.assertEqual(p.sets[-1][0], 4)
         self.assertIsNone(p.pv_trial)
         self.assertEqual(p.games["7"]["tdp"]["legion_go_s:bat:40"], PERF_B)   # збережене не змінено
@@ -168,8 +178,64 @@ class Trial(unittest.TestCase):
         windows(p, 6)
         with mock.patch.object(C, "smooth_verdict", lambda *a, **k: "good"):
             self.assertTrue(p._pv_close())
-        self.assertEqual(p.games["7"]["tdp"]["legion_go_s:bat:40"], PERF_N)   # 2-га незалежна перевірка — доведено
+        self.assertEqual(p.games["7"]["pw_pick"][p._pv_key()], PERF_N)   # 2-га незалежна перевірка — доведено
+        self.assertEqual(p.games["7"]["tdp"]["legion_go_s:bat:40"], PERF_B)
         self.assertIn("Турбо CPU вимкнено", p.pv_note)
+
+    def test_steady_37_5_of_40_returns(self):
+        """Рев'ю H1: стабільні 37,5 при ліміті 40 — не «просідання» для порятунку (> 93 %), але проба невдала."""
+        p = self.setup()
+        self.assertTrue(p._pv_trial_start(4))
+        with mock.patch.object(C, "smooth_verdict", lambda *a, **k: "good"):
+            self.tick(p, 6, 37.5)
+        self.assertEqual(p.sets[-1][0], 4)                           # за 45–60 с чистої гри — назад
+        self.assertIsNone(p.pv_trial)
+        self.assertEqual(stats(p)[PERF_N]["bad"], 1)
+        self.assertFalse(stats(p)[PERF_N]["last_ok"])
+
+    def test_overheat_cancels_without_raising_power(self):
+        """Рев'ю H2: перегрів під час проби — пробу скасовано, живлення не підвищуємо, кандидату не вирок."""
+        p = self.setup()
+        self.assertTrue(p._pv_trial_start(4))
+        p.hot = True
+        self.tick(p, 3, 30.0)
+        self.assertIsNone(p.pv_trial)
+        self.assertEqual(p.sets[-1][0], 3)                           # не повернуто на потужніший
+        self.assertNotIn("bad", stats(p)[PERF_N])
+        p2 = self.setup()
+        self.assertTrue(p2._pv_trial_start(4))
+        p2.thermal_owned = True
+        self.assertFalse(p2._tdp_rescue())
+        self.assertEqual(p2.sets[-1][0], 3)
+
+    def test_limit_change_mid_trial(self):
+        """Рев'ю H3: ліміт FPS змінився посеред проби — повернення на стару «from» не відбувається."""
+        p = self.setup()
+        self.assertTrue(p._pv_trial_start(4))
+        p.tdp_key = "legion_go_s:bat:30"                            # новий ліміт — інші умови
+        self.assertFalse(p._tdp_rescue())
+        self.assertIsNone(p.pv_trial)
+        self.assertEqual(p.sets[-1][0], 3)
+        p2 = self.setup()
+        self.assertTrue(p2._pv_trial_start(4))
+        p2.tdp_orig, p2.thermal_owned, p2.tuning, p2.power_user = {}, False, False, False
+        p2._tdp_wanted = lambda: "off"
+        p2._tdp_restore = lambda: None
+        p2._tdp_begin()                                              # керування заново — проба скасована
+        self.assertIsNone(p2.pv_trial)
+
+    def test_trial_waits_for_clean_baseline(self):
+        """Рев'ю M1: на старті — спершу чисте вікно на збереженому, лише тоді проба."""
+        p = self.setup()
+        p.tdp_cur = None
+        p.tdp_orig, p.thermal_owned, p.tuning, p.power_user = {}, False, False, False
+        p._tdp_wanted = lambda: "auto"
+        p._qgame = lambda: p.games["7"]
+        p._tdp_begin()
+        self.assertEqual(p.sets[-1][0], 4)
+        self.assertIsNone(p.pv_trial)
+        windows(p, 2)
+        self.assertEqual(p.sets[-1][0], 3)                           # базовий замір є — проба
 
     def test_one_probe_per_session(self):
         p = self.setup()
@@ -216,9 +282,74 @@ class Boost(unittest.TestCase):
         p._quiet_hold_only = lambda: None
         p._tdp_begin()
         self.assertFalse(p.quiet_turbo)                              # умови інші — дозвіл не діє
-        p.games["7"]["quiet_turbo_cond"] = p._pv_cond()
+        p.games["7"]["quiet_turbo_cond"] = p._quiet_turbo_key()
         p._tdp_begin()
         self.assertTrue(p.quiet_turbo)
+        p.games["7"]["quiet_turbo_cond"] = "інший ліміт"
+        p._tdp_begin()
+        self.assertFalse(p.quiet_turbo)                              # рев'ю M7: щоразу заново
+
+
+class ConditionsChange(unittest.TestCase):
+    def test_900p_proven_not_used_native(self):
+        """Рев'ю H4: доведений на 900p дешевший профіль не діє на рідній роздільності (свої перевірки)."""
+        p = plugin(4)
+        p.quiet_res_on = True
+        proven(p, PERF_B, 31.9)
+        proven(p, PERF_N, 13.2)
+        self.assertEqual(p._pv_best(4), (3, 18.7))
+        p.quiet_res_on = False
+        self.assertIsNone(p._pv_best(4))
+        self.assertNotIn("tdp", p.games["7"])
+
+
+class BoostFourLaunches(unittest.TestCase):
+    """Рев'ю H5: чотири послідовні реальні запуски A/B турбо — оцінки з тими самими умовами, далі вибір."""
+    def launch(self, p, avg):
+        p.base, p.mult, p.boost_mode, p.boost_tried = 0, 1, "full", False   # старт гри: ліміту ще немає
+        p._boost_maybe()
+        self.assertIsNone(getattr(p, "boost_variant", None))         # з base=0 — не починаємо
+        p.base = 40                                                  # ліміт встановлено (_lock)
+        p._boost_maybe()
+        var = p.boost_variant
+        p.sess_win = [(avg[var], 30.0, None)] * 30
+        p._boost_end()
+        return var
+
+    def test_learns(self):
+        p = plugin(None)
+        p.settings["boost_ab"] = True
+        p.games["7"] = {}
+        p._tune_entry = lambda a=None: {"bound": "gpu"}
+        p._tdp_wanted = lambda: "off"
+        p._out_fps = lambda: 40
+        p.power_user, p.telemetry, p.sess = False, {}, None
+        p.pw.tdp = object()
+        p._run_io = lambda fn: None
+        p._notify = lambda *a, **k: None
+        seen = [self.launch(p, {"on": 40.0, "off": 39.9}) for _ in range(4)]
+        self.assertEqual(sorted(seen), ["off", "off", "on", "on"])
+        ab = p.games["7"]["boost"]
+        self.assertEqual(ab.get("pick"), "off")
+        self.assertEqual(ab.get("pick_cond"), p._boost_cond())
+
+    def test_conditions_changed_mid_session_discarded(self):
+        p = plugin(None)
+        p.settings["boost_ab"] = True
+        p.games["7"] = {}
+        p._tune_entry = lambda a=None: {"bound": "gpu"}
+        p._tdp_wanted = lambda: "off"
+        p._out_fps = lambda: 40
+        p.power_user, p.telemetry, p.sess = False, {}, None
+        p.pw.tdp = object()
+        p._run_io = lambda fn: None
+        p.base, p.boost_mode, p.boost_tried = 40, "full", False
+        p._boost_maybe()
+        p.tune_level = 5                                             # умови змінились посеред сесії
+        p.sess_win = [(40.0, 30.0, None)] * 30
+        p._boost_end()
+        ab = p.games["7"]["boost"]
+        self.assertEqual(ab["on"] + ab["off"], [])
 
 
 class Explain(unittest.TestCase):
