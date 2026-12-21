@@ -58,9 +58,11 @@ def check(appid, args, log=print):
         return None
     builds = C.load_json(BUILDS_FILE, {})
     old = builds.get(appid)
-    builds[appid] = build
-    C.save_json(BUILDS_FILE, builds)
-    if not old or old == build:
+    if old == build:
+        return None
+    if not old:
+        builds[appid] = build
+        C.save_json(BUILDS_FILE, builds)
         return None
     log(f"гру оновлено: збірка {old} → {build}")
     # графіку перевіряємо заново на поточній сходинці (оновлення могло змінити продуктивність)
@@ -77,8 +79,12 @@ def check(appid, args, log=print):
             if touched:
                 C.save_json(C.TUNE_FILE, tune)
     except C.LockTimeout as e:
-        touched = 0
-        log(f"гру оновлено, але tune.json зайнятий ({e}) — графіку заново цього разу не позначаю")
+        # 1.0.2 (рев'ю-2 №10): нову збірку НЕ запам'ятовуємо — наступного запуску перевірка повториться
+        log(f"гру оновлено, але tune.json зайнятий ({e}) — перевірю графіку наступного запуску")
+        return None
+    builds = C.load_json(BUILDS_FILE, {})
+    builds[appid] = build                     # збірку оброблено — лише після успішного скидання
+    C.save_json(BUILDS_FILE, builds)
     note = {"appid": appid, "old": old, "new": build, "t": int(time.time()),
             "manifest_updated": updated, "retune": bool(touched)}
     os.makedirs(C.CACHE_DIR, exist_ok=True)

@@ -244,10 +244,19 @@ def force_block(values, rules=None):
         [f"{k}={v}\n" for k, v in cv.items()] + [FORCE_END + "\n"]
 
 
-def read_force_block(path):
-    """{ключ: значення} з нашого блоку в Engine.ini (перевірка запису) — порожньо, якщо блоку немає."""
+def read_force_block(path, strict=False):
+    """{ключ: значення} з нашого блоку в Engine.ini (перевірка запису) — порожньо, якщо блоку немає.
+    1.0.2 (рев'ю-2 №11): читання як і запис (S.read_lines) — Engine.ini в UTF-16 теж; strict — файл не прочитався
+    → виняток (для відкату: непрочитаний файл не вважаємо чистим)."""
     out, on = {}, False
-    for line in C.read_text(path).splitlines() if os.path.isfile(path) else []:
+    lines = []
+    if os.path.isfile(path):
+        try:
+            lines = S.read_lines(path)[0]
+        except OSError:
+            if strict:
+                raise
+    for line in lines:
         st = line.strip()
         if st == FORCE_BEGIN:
             on = True
@@ -763,32 +772,44 @@ class UnrealAdapter:
             mark_active(getattr(self, "appid", "") or "", "force_ini", 1)
         write_force_block(path, block or None)
 
+    SAV_TAG, OVERLAY_TAG = "сейв налаштувань", "накладки налаштувань"   # у restore_left — коли шлях невідомий
+
+    def _restore_wants(self, path, tag=None):
+        """Під час повторного відкату (restore_left, рев'ю-2 №3) — лише невідновлені минулого разу файли;
+        уже повернуті (гравець міг відтоді змінити графіку в меню) не перезаписуємо."""
+        only = getattr(self, "_restore_only", None)
+        return not only or _pkey(path) in only or (tag is not None and tag in only)
+
     def write(self, cfg, values):
-        backup_once(cfg)
-        lines, fmt = S.read_lines(cfg)
-        changes = {self.SECTION: {k: v for k, v in values.items() if not k.startswith("x.")}}
-        where = self._extra_where(cfg)
-        if not getattr(self, "enum_words", None):
-            self.read(cfg)                     # слова гри для текстових рівнів
-        for k, v in values.items():
-            if k.startswith("x.") and k[2:] in where:
-                changes.setdefault(where[k[2:]], {})[k[2:]] = self._enum_text(k[2:], v)
-        new = patch_ini(lines, changes)
-        S.write_lines(cfg, new, fmt)
+        restore = values is getattr(self, "_original", None)
+        if not restore or self._restore_wants(cfg):
+            backup_once(cfg)
+            lines, fmt = S.read_lines(cfg)
+            changes = {self.SECTION: {k: v for k, v in values.items() if not k.startswith("x.")}}
+            where = self._extra_where(cfg)
+            if not getattr(self, "enum_words", None):
+                self.read(cfg)                     # слова гри для текстових рівнів
+            for k, v in values.items():
+                if k.startswith("x.") and k[2:] in where:
+                    changes.setdefault(where[k[2:]], {})[k[2:]] = self._enum_text(k[2:], v)
+            new = patch_ini(lines, changes)
+            S.write_lines(cfg, new, fmt)
         # 1.0.2: під час повернення оригіналу (restore) збій будь-якого з додаткових файлів — не «успіх»:
         # RestoreIncomplete з переліком невідновлених файлів (їхні резервні копії лишаються, restore_pending теж)
         failed = []
-        try:
-            self._force_engine_ini(cfg, values)
-        except Exception as e:  # noqa: BLE001
-            print(f"engine.ini force: {e!r}")
-            failed.append(os.path.join(os.path.dirname(cfg), "Engine.ini"))
+        eng = os.path.join(os.path.dirname(cfg), "Engine.ini")
+        if not restore or self._restore_wants(eng):
+            try:
+                self._force_engine_ini(cfg, values)
+            except Exception as e:  # noqa: BLE001
+                print(f"engine.ini force: {e!r}")
+                failed.append(eng)
         self._sav_path = None
         try:
             self._sync_sav(cfg, values)
         except Exception as e:  # noqa: BLE001 — сейв лише доповнення до ini
             print(f"sav sync: {e!r}")
-            failed.append(self._sav_path or "сейв налаштувань")
+            failed.append(self._sav_path or self.SAV_TAG)
         failed += self._sync_overlays(cfg, values)
         if failed and values is getattr(self, "_original", None):
             raise RestoreIncomplete(failed)
@@ -836,14 +857,21 @@ class UnrealAdapter:
         entry = getattr(self, "entry", None)
         origs = entry.setdefault("overlay_original", {}) if entry is not None else {}
         restore = values is getattr(self, "_original", None)
-        try:
-            paths = self.overlays(cfg)
-        except Exception as e:  # noqa: BLE001
-            print(f"overlay sync: {e!r}")
-            return [p for p in origs if os.path.isfile(p)] or ["накладки налаштувань"]
+        if restore:
+            # 1.0.2 (рев'ю-2 №2): відкат — за переліком змінених нами накладок (overlay_original), а не за повторним
+            # пошуком: накладка, яка перестала визначатися (не читається, гра змінила формат), — не «повернута»
+            paths = [p for p in origs if os.path.isfile(p) and self._restore_wants(p, self.OVERLAY_TAG)]
+        else:
+            try:
+                paths = self.overlays(cfg)
+            except Exception as e:  # noqa: BLE001
+                print(f"overlay sync: {e!r}")
+                return [p for p in origs if os.path.isfile(p)] or [self.OVERLAY_TAG]
         failed = []
         for p in paths:
             try:
+                if restore:
+                    S.read_lines(p)              # не читається — виняток (не «повернуто»)
                 sec = self.sg_section(p) or self.SECTION
                 cur = read_ini_section(p, sec)
                 orig = origs.setdefault(p, {k: v for k, v in cur.items() if k.startswith("sg.")})
@@ -875,6 +903,7 @@ class UnrealAdapter:
         if not root:
             return None
         best = None
+        self._sav_errors = []                # кандидати, які не прочиталися (рев'ю-2 №2: відкат — не «успіх»)
         extra = [p for p in (getattr(self, "entry", None) or {}).get("settings_sources", [])
                  if os.path.isfile(p)]       # знайдені плагіном під час гри (будь-яка назва)
         for p in glob.glob(os.path.join(root, "**", "*.sav"), recursive=True) + extra:
@@ -887,6 +916,7 @@ class UnrealAdapter:
                 fmt = G.GvasFmt(p)
                 st = G.GenericAdapter._settings_of(fmt)
             except Exception:  # noqa: BLE001
+                self._sav_errors.append(p)
                 continue
             n = sum(1 for k in st if G._norm(G.leaf_name(k)) in G.UE_GROUPS
                     or G._norm(G.leaf_name(k)) + "quality" in G.UE_GROUPS)
@@ -896,14 +926,30 @@ class UnrealAdapter:
 
     def _sync_sav(self, cfg, values):
         import generic_settings as G
-        sav = self.settings_sav(cfg)
+        entry = getattr(self, "entry", None)
+        rest = values is getattr(self, "_original", None)
+        sav = None
+        if rest:
+            # 1.0.2 (рев'ю-2 №2, №3): відкат — сейв, який ми змінили (точний шлях у tune.json / restore_left), а не
+            # повторний пошук: непрочитаний відомий сейв — виняток (лишається в restore_left), а не «повернуто»
+            mine = [str(p) for p in [(entry or {}).get("sav_path")] + list((entry or {}).get("restore_left") or [])
+                    if p and str(p).lower().endswith(".sav")]
+            if not any(self._restore_wants(p, self.SAV_TAG) for p in mine or [""]):
+                return                       # сейв минулого разу вже повернуто — не чіпаємо
+            sav = next((p for p in mine if os.path.isfile(p)), None)
         if not sav:
+            sav = self.settings_sav(cfg)
+        if not sav:
+            if rest and (entry or {}).get("sav_original") and getattr(self, "_sav_errors", None):
+                self._sav_path = self._sav_errors[0]
+                raise OSError("сейв налаштувань не прочитався — оригінал у нього не повернуто")
             return
         self._sav_path = sav
         fmt = G.GvasFmt(sav)
         cur = dict(fmt.items())
         st = G.GenericAdapter._settings_of(fmt)
-        entry = getattr(self, "entry", None)
+        if entry is not None and not rest:
+            entry["sav_path"] = sav          # точний шлях сейву — для відкату й захисту його резервної копії
         orig = entry.setdefault("sav_original", {}) if entry is not None else {}
         seen = entry.setdefault("sav_max", {}) if entry is not None else {}
         out = {}
@@ -945,12 +991,15 @@ class UnrealAdapter:
         self._original = original
         self.force_ok = False                # оригінал гри — блок примусової графіки в Engine.ini геть
         drop = [k for k in UE_KEYS if k not in original]
+        main_too = self._restore_wants(cfg)      # повторний відкат: основний файл уже повернуто — не чіпаємо
         try:
             self.write(cfg, original)
         except RestoreIncomplete:
-            _drop_lines(cfg, lambda s: s.split("=", 1)[0].strip() in drop)   # основний файл — до кінця
+            if main_too:
+                _drop_lines(cfg, lambda s: s.split("=", 1)[0].strip() in drop)   # основний файл — до кінця
             raise
-        _drop_lines(cfg, lambda s: s.split("=", 1)[0].strip() in drop)
+        if main_too:
+            _drop_lines(cfg, lambda s: s.split("=", 1)[0].strip() in drop)
 
     def comparable(self, values):
         return dict(values)
@@ -985,6 +1034,9 @@ class UnrealForceAdapter:
     def NOTE(self):
         # 1.0.2 (рев'ю №7): чесно, що налаштування з меню гри невідомі і з якого рівня стартує AutoFPS
         lvl = "«Середньо»" if (self.device or {}).get("id") in HANDHELDS else "«Високо»"
+        if getattr(self, "_player", None):
+            return (f"Гра тримає графіку у власному сейві: AutoFPS стартує із {lvl}, але не вище за твої "
+                    "налаштування з меню гри, і задає графіку командами рушія в Engine.ini")
         return (f"Гра тримає графіку у власному сейві: налаштування гри невідомі — AutoFPS стартує із {lvl} "
                 "і задає графіку командами рушія в Engine.ini")
 
@@ -1019,8 +1071,41 @@ class UnrealForceAdapter:
     def ceiling(self):
         return self.ladder({})[0]
 
+    def player_levels(self):
+        """1.0.2 (рев'ю-2 №12): налаштування гравця, якщо сейв налаштувань гри читається (GVAS у Saved, як у
+        UnrealAdapter): {sg.Група: рівень 0–3}. Не читається / зашифрований — {} (тоді стеля «Середньо», як і була)."""
+        if getattr(self, "_player", None) is not None:
+            return self._player
+        self._player = {}
+        cfg = getattr(self, "cfg", None)
+        if not cfg:
+            return self._player
+        try:
+            import generic_settings as G
+            ue = UnrealAdapter(self.install, self.compat, self.device)
+            ue.appid, ue.entry = getattr(self, "appid", ""), getattr(self, "entry", None)
+            sav = ue.settings_sav(cfg)
+            if not sav:
+                return self._player
+            fmt = G.GvasFmt(sav)
+            cur = dict(fmt.items())
+            for k, (sc, _tier, _known) in G.GenericAdapter._settings_of(fmt).items():
+                n = G._norm(G.leaf_name(k))
+                n = n + "quality" if n + "quality" in G.UE_GROUPS else n
+                grp = next((g for g in UE_KEYS if g.lower() == f"sg.{n}"), None)
+                v = G._core(cur[k])
+                if grp is None or v not in sc or len(sc) < 2:
+                    continue
+                lvl = int(round(sc.index(v) * 3.0 / (len(sc) - 1)))
+                self._player[grp] = min(lvl, self._player.get(grp, 3))
+        except Exception as e:  # noqa: BLE001 — сейв лише уточнює стелю
+            print(f"unreal_force: налаштування гравця не прочитано ({e!r})")
+            self._player = {}
+        return self._player
+
     def ladder(self, original, lowres=None):
         steps = []
+        player = self.player_levels()
         # 1.0: налаштування гравця з меню невідомі, а блок їх перекриває — на портативних (780M) стеля «Середньо»,
         # щоб не підняти графіку вище за вибране в меню (Romeo 21.12: «Високо» поверх «Низько» з меню)
         ceil = self.CEIL_HANDHELD if (self.device or {}).get("id") in HANDHELDS else self.CEIL
@@ -1031,6 +1116,11 @@ class UnrealForceAdapter:
                 st["sg.TextureQuality"] = str(min(int(st["sg.TextureQuality"]), UE_HANDHELD_TEXTURE_MAX))
             st["sg.StreamingQuality"] = st["sg.TextureQuality"]
             st["sg.ShadowQuality"] = str(max(1, int(st["sg.ShadowQuality"])))   # тіні 0 — «драбинка» (0.61)
+            for g, lvl in player.items():          # не вище, ніж гравець вибрав у меню гри (сейв читається)
+                if g in st:
+                    st[g] = str(min(int(st[g]), lvl))
+            if "sg.TextureQuality" in player:
+                st["sg.StreamingQuality"] = st["sg.TextureQuality"]
             if not steps or steps[-1] != st:
                 steps.append(st)
         return steps
@@ -2566,6 +2656,11 @@ def _game_files(adapter, cfg, entry):
                 out.append(sav)
         except Exception:  # noqa: BLE001
             pass
+    # 1.0.2 (рев'ю-2 №1, №2): змінений нами сейв і невідновлені файли — за збереженими шляхами, навіть якщо пошук
+    # їх більше не знаходить
+    for p in [entry.get("sav_path")] + list(entry.get("restore_left") or []):
+        if p and str(p) not in out and os.path.isfile(str(p)):
+            out.append(str(p))
     return out
 
 
@@ -2642,11 +2737,21 @@ def restore_now(appid, entry, device=None, log=print):
     return True, ""
 
 
+def _pkey(path):
+    """Шлях для порівняння (restore_left ↔ шляхи адаптера); мітки без шляху («сейв налаштувань») — як є."""
+    p = str(path)
+    return os.path.normcase(os.path.normpath(p)) if ("/" in p or os.sep in p) else p
+
+
 def restore_files(adapter, cfg, entry, log=print):
     """Строге повернення оригіналу (1.0.2). [] — повернуто все; інакше — невідновлені файли (резервні копії
     лишаються, restore_pending теж). Основний файл не записався — копія з резервної (*.autofps.bak), а решта
     змінених нами файлів (Engine.ini з блоком, сейв, накладки з копією) — невідновлені. Без копії (чи блок
     у файлі пошкоджений) — виняток: не повернуто нічого."""
+    # 1.0.2 (рев'ю-2 №3): повторна спроба — лише файли, які минулого разу не повернулися (restore_left); уже
+    # повернуті не перезаписуємо (гравець міг відтоді змінити графіку в меню гри)
+    only = {_pkey(p) for p in entry.get("restore_left") or []}
+    adapter._restore_only = only or None
     try:
         adapter.restore(cfg, restore_source(entry))
         return []
@@ -2655,7 +2760,8 @@ def restore_files(adapter, cfg, entry, log=print):
         return list(e.files)
     except Exception as e:  # noqa: BLE001
         bak = cfg + BAK
-        if isinstance(e, C.BlockDamaged) or os.path.basename(cfg).lower() == "user.reg" or not os.path.isfile(bak):
+        if isinstance(e, C.BlockDamaged) or os.path.basename(cfg).lower() == "user.reg" or not os.path.isfile(bak) \
+                or (only and _pkey(cfg) not in only):
             raise
         S.copy_atomic(bak, cfg)              # копія файлу до першого запису AutoFPS
         log(f"оригінал повернуто з резервної копії ({e!r})")
@@ -2663,7 +2769,7 @@ def restore_files(adapter, cfg, entry, log=print):
         for p in _game_files(adapter, cfg, entry)[1:]:
             if os.path.basename(p).lower() == "engine.ini":
                 try:
-                    dirty = bool(read_force_block(p))
+                    dirty = bool(read_force_block(p, strict=True))
                 except Exception:  # noqa: BLE001
                     dirty = True
             else:
@@ -2681,7 +2787,28 @@ def _mark_partial(entry, failed, files, drop=True):
                  note="Оригінал повернуто не повністю — решту поверну з наступного запуску")
     if drop:
         drop_backups([p for p in files if p not in left])
-    return "не вдалося повернути " + ", ".join(os.path.basename(p) or p for p in left)
+    why = "не вдалося повернути " + ", ".join(os.path.basename(p) or p for p in left)
+    damaged = [p for p in left if _block_damaged(p)]
+    if damaged:
+        # 1.0.2 (рев'ю-2 №3): зламані позначки нашого блоку самі не «полагодяться» — потрібна рука гравця
+        why = (f"{', '.join(os.path.basename(p) for p in damaged)}: позначки блоку AutoFPS пошкоджено — сам файл не "
+               "чіпаю. Відкрий його й видали рядки блоку AutoFPS вручну (або видали файл — гра створить новий)")
+        entry["note"] = "Оригінал повернуто не повністю — " + why
+    return why
+
+
+def _block_damaged(path):
+    """Engine.ini з непарними маркерами нашого блоку (C.BlockDamaged) — відкат сам його не виправить."""
+    if os.path.basename(str(path)).lower() != "engine.ini" or not os.path.isfile(str(path)):
+        return False
+    try:
+        lines = S.read_lines(path)[0]
+        C.check_block(lines, FORCE_BEGIN, FORCE_END, path)
+    except C.BlockDamaged:
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
 def _mark_restored(entry):
@@ -2690,9 +2817,32 @@ def _mark_restored(entry):
         entry.pop(k, None)
 
 
+def _restore_when_off(appid, device=None, log=print):
+    """Автопідбір графіки вимкнено, а повернення оригіналу чекає (restore_pending) — повернути (гра ще не стартувала),
+    сам підбір не запускаємо."""
+    device = device or C.detect_device()
+    tune = C.load_json(C.TUNE_FILE, {})
+    entry = tune.get(f"{appid}:{device['id']}")
+    if not isinstance(entry, dict) or not entry.get("restore_pending"):
+        return
+    if entry.get("applied_values"):
+        ok, why = restore_now(appid, entry, device, log)
+    else:
+        ok, why = True, ""
+    if ok:
+        _mark_restored(entry)
+        log(f"{appid}: автопідбір вимкнено — оригінал графіки повернуто")
+    else:
+        log(f"{appid}: автопідбір вимкнено, оригінал не повернуто ({why}) — спробую наступного запуску")
+    C.save_json(C.TUNE_FILE, tune)
+
+
 def run(appid, args, device=None, log=print):
     settings = C.settings_for(appid)          # загальні + окремі налаштування цієї гри
-    if not settings.get("autotune", True) or appid in ("", "0"):
+    if appid in ("", "0"):
+        return
+    if not settings.get("autotune", True):
+        _restore_when_off(appid, device, log)  # 1.0.2 (рев'ю-2 №3): «Повернути оригінал» — і з вимкненим підбором
         return
     device = device or C.detect_device()
     # роздільність гри, вибрана в AutoFPS (Steam «Game resolution»): графіка підбирається під неї
@@ -3194,6 +3344,7 @@ def run(appid, args, device=None, log=print):
         # чесно: записано те саме, що вже стояло в грі — у грі нічого не зміниться
         note = "Графіку не змінено — твої налаштування гри вже на цьому рівні. " + note
     prev = entry.get("applied_values")
+    entry.pop("restore_left", None)          # нові значення — перелік минулого незавершеного відкату вже не про них
     entry.update(level=level, applied_level=level, steps=len(ladder), lowres=(track == "lowres"),
                  note=manual_note + note, decision_note=note,
                  summary=adapter.describe(values),

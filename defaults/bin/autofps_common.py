@@ -462,8 +462,8 @@ class LockTimeout(TimeoutError):
 
 
 def _flock(lock_path, timeout):
-    """fd під flock; None — замка між процесами немає взагалі (Windows-тести, файл замка не відкрити) —
-    тоді лише RLock, як і раніше. Не дочекались (файл тримає інший процес) — LockTimeout."""
+    """fd під flock; None — замка між процесами немає взагалі (без fcntl: Windows-тести) — тоді лише RLock.
+    Не дочекались (файл тримає інший процес) або файл замка не відкрити — LockTimeout."""
     try:
         import fcntl
     except ImportError:
@@ -471,8 +471,13 @@ def _flock(lock_path, timeout):
     try:
         os.makedirs(os.path.dirname(lock_path), exist_ok=True)
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
-    except OSError:
-        return None
+    except OSError as e:
+        # 1.0.2 (рев'ю-2 №6): flock є, а файл замка не відкрити на запис (створив інший користувач) — flock працює
+        # і з дескриптором лише для читання; не відкрити зовсім — LockTimeout (без замка між процесами не пишемо)
+        try:
+            fd = os.open(lock_path, os.O_RDONLY)
+        except OSError:
+            raise LockTimeout(f"{os.path.basename(lock_path)}: файл замка не відкрити ({e})") from e
     import time as _t
     end = _t.monotonic() + max(0.0, timeout)
     while True:
@@ -521,7 +526,7 @@ def json_lock(path, timeout=None):
     return _file_lock(path, pair[0], pair[1], timeout)
 
 
-RLOCK_WAIT_MAIN = 5.0       # очікування RLock у циклі подій (головний потік), с
+RLOCK_WAIT_MAIN = 0.5       # очікування RLock у циклі подій (головний потік), с (1.0.2, рев'ю-2 №9: було 5)
 RLOCK_WAIT_THREAD = 30.0    # у фонових потоках, с
 
 

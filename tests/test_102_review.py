@@ -89,6 +89,9 @@ class StrictRestore(R.TmpCase):
     def test_overlay_failure_listed(self):
         entry, cfg, _eng, _sav = self.game()
         ov = R.fwd(os.path.join(os.path.dirname(cfg), "..", "..", "Perf.ini"))
+        wb(ov, b"[ScalabilityGroups]\r\nsg.ShadowQuality=0\r\n")
+        entry["overlay_original"] = {ov: {"sg.ShadowQuality": "3"}}   # відкат — за переліком змінених накладок
+
         def busy(path):
             raise OSError("накладка зайнята")
         with mock.patch.object(C, "CFG_DIR", self.p("cfg")), \
