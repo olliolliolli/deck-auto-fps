@@ -1167,8 +1167,9 @@ def _sync_mode(appid, g, log=print):
     return False
 
 
-def set_mode(appid, mode):
-    """Режим апскейлера окремої гри; mode None — як для всіх ігор."""
+def set_mode(appid, mode, apply=True):
+    """Режим апскейлера окремої гри; mode None — як для всіх ігор. apply=False — лише запам'ятати
+    (гра запущена: OptiScaler читає ini на старті — застосує ensure при наступному запуску)."""
     with LOCK:
         g = load_game(str(appid))
         if mode in (None, "", "all"):
@@ -1177,7 +1178,7 @@ def set_mode(appid, mode):
             g["ratio_mode"] = mode
         else:
             raise ValueError(f"невідомий режим {mode!r}")
-        if g.get("enabled"):
+        if g.get("enabled") and apply:
             _sync_mode(str(appid), g)
         save_game(str(appid), g)
         return g

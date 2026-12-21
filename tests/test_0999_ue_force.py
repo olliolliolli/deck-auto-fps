@@ -120,10 +120,10 @@ class NoGameUserSettings(Base):
         self.assertNotIn("sg.ResolutionQuality", t)          # роздільність — гра й режим апскейлера
         self.assertNotIn("PSO", t)
         self.assertFalse(os.access(self.eng, os.W_OK))       # «лише для читання»
-        # стеля «Високо» (sg 2), тіні не нижче 1 — на кожній сходинці
-        self.assertTrue(all(v == "2" for v in e["original"].values()))
+        # портативна (Legion Go S): стеля «Середньо» (sg 1) — меню гри невідоме, не піднімаємо графіку вище
+        self.assertTrue(all(v == "1" for v in e["original"].values()))
         for st in AT.unpack_ladder(e["ladder_vals"]):
-            self.assertTrue(all(int(v) <= 2 for v in st.values()))
+            self.assertTrue(all(int(v) <= 1 for v in st.values()))
             self.assertGreaterEqual(int(st["sg.ShadowQuality"]), 1)
         self.assertIn("Гра тримає графіку у власному сейві — AutoFPS задає її командами рушія в Engine.ini",
                       e["note"])
@@ -141,8 +141,11 @@ class NoGameUserSettings(Base):
     def test_ceiling_and_block_values(self):
         a = AT.UnrealForceAdapter(self.install, self.compat, DEV)
         ladder = a.ladder({})
-        self.assertGreaterEqual(len(ladder), 6)
+        self.assertGreaterEqual(len(ladder), 3)
         self.assertEqual(ladder[0], a.ceiling())
+        self.assertTrue(all(int(v) <= 1 for v in ladder[0].values()))
+        desk = AT.UnrealForceAdapter(self.install, self.compat, {"id": "pc", "res": [1920, 1080]})
+        self.assertIn("2", desk.ladder({})[0].values())                               # не портативна — «Високо»
         a.locate()
         a.write(self.eng, ladder[-1])
         vals = a.read(self.eng)

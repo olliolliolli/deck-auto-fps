@@ -867,6 +867,7 @@ class UnrealForceAdapter:
     lowres_supported = False
     force_only = True
     CEIL = 2
+    CEIL_HANDHELD = 1
     NOTE = "Гра тримає графіку у власному сейві — AutoFPS задає її командами рушія в Engine.ini"
 
     def __init__(self, install, compat, device):
@@ -902,9 +903,12 @@ class UnrealForceAdapter:
 
     def ladder(self, original, lowres=None):
         steps = []
+        # 1.0: налаштування гравця з меню невідомі, а блок їх перекриває — на портативних (780M) стеля «Середньо»,
+        # щоб не підняти графіку вище за вибране в меню (Romeo 21.12: «Високо» поверх «Низько» з меню)
+        ceil = self.CEIL_HANDHELD if (self.device or {}).get("id") in HANDHELDS else self.CEIL
         for st in ue_ladder(None, getattr(self, "bound", None)):
             st.pop("sg.ResolutionQuality", None)      # роздільність рендеру — гра й режим апскейлера
-            st = {k: str(min(int(v), self.CEIL)) for k, v in st.items()}
+            st = {k: str(min(int(v), ceil)) for k, v in st.items()}
             if (self.device or {}).get("id") in HANDHELDS:
                 st["sg.TextureQuality"] = str(min(int(st["sg.TextureQuality"]), UE_HANDHELD_TEXTURE_MAX))
             st["sg.StreamingQuality"] = st["sg.TextureQuality"]

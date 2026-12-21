@@ -8368,18 +8368,18 @@ class Plugin:
             return {"ok": False, "error": str(e)}
 
     async def hlx_set_mode(self, appid, mode=None):
-        """Режим апскейлера окремої гри (None — як для всіх ігор). Діє з наступного запуску."""
-        if str(self.appid) == str(appid):
-            return {"ok": False, "error": "гра зараз запущена — закрий її й зміни ще раз"}
+        """Режим апскейлера окремої гри (None — як для всіх ігор). Діє з наступного запуску: OptiScaler читає
+        налаштування на старті гри — під час гри лише запам'ятовуємо (ensure застосує при наступному запуску)."""
+        running = str(self.appid) == str(appid)
         try:
-            g = await self._blocking(H.set_mode, str(appid), mode or None)
+            g = await self._blocking(H.set_mode, str(appid), mode or None, not running)
             if H.upscale_mode(str(appid), g)[0] != "game":
                 def fn(e):
                     if e.get("engine") == "opti_ratio":
                         e.update(disabled=True, note="Режим апскейлера вибрано вручну — підбір роздільності вимкнено")
                         e.pop("applied_level", None)
                 self._modify_tune(str(appid), fn)
-            return {"ok": True, "ratio_mode": g.get("ratio_mode") or "", "ratio": g.get("ratio", 0)}
+            return {"ok": True, "ratio_mode": g.get("ratio_mode") or "", "ratio": g.get("ratio", 0), "next_launch": running}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
 
