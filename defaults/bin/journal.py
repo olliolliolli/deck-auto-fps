@@ -243,13 +243,17 @@ def end(appid, dur, rc, fast_exit, session=None):
             "appid": str(appid), "t": int(time.time()), "dur": dur, "rc": rc,
             "files": files})
         # підбір графіки має знати, що його зміни відкочено (інакше прийме їх за ручні)
-        tune = C.load_json(C.TUNE_FILE, {})
-        for k, v in tune.items():
-            if k.startswith(f"{appid}:") and isinstance(v, dict) and v.get("applied_values"):
-                v.pop("applied_values", None)
-                v.pop("applied_level", None)
-                v["note"] = "Гра закрилась одразу після змін AutoFPS — зміни відкочено"
-        C.save_json(C.TUNE_FILE, tune)
+        try:
+            with C.tune_lock(C.TUNE_FILE, timeout=3.0):   # 1.0.2: load → modify → save лише під замком
+                tune = C.load_json(C.TUNE_FILE, {})
+                for k, v in tune.items():
+                    if k.startswith(f"{appid}:") and isinstance(v, dict) and v.get("applied_values"):
+                        v.pop("applied_values", None)
+                        v.pop("applied_level", None)
+                        v["note"] = "Гра закрилась одразу після змін AutoFPS — зміни відкочено"
+                C.save_json(C.TUNE_FILE, tune)
+        except C.LockTimeout as e:
+            print(f"journal: tune.json зайнятий ({e}) — позначку відкату в підборі графіки не записано")
         result = f"rolled-back {len(files)}"
     else:
         data["status"] = "confirmed"

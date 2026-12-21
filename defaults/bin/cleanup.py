@@ -374,15 +374,16 @@ def _drop_data(appid, log=print):
     a = str(appid)
     if not a.isdigit():
         raise Refuse("некоректний appid")
-    tune = C.load_json(_cfg("tune.json"), {})
-    if isinstance(tune, dict):
-        keys = [k for k in tune if str(k).split(":")[0] == a]
-        for k in keys:
-            e = tune.pop(k)
-            if isinstance(e, dict) and e.get("locked"):
-                C.unlock_files(e["locked"])        # файли налаштувань гри — знову з правом запису
-        if keys:
-            C.save_json(_cfg("tune.json"), tune)
+    with C.tune_lock(_cfg("tune.json")):          # 1.0.2 (рев'ю-2 №6): той самий замок, що в плагіна й обгортки
+        tune = C.load_json(_cfg("tune.json"), {})
+        if isinstance(tune, dict):
+            keys = [k for k in tune if str(k).split(":")[0] == a]
+            for k in keys:
+                e = tune.pop(k)
+                if isinstance(e, dict) and e.get("locked"):
+                    C.unlock_files(e["locked"])    # файли налаштувань гри — знову з правом запису
+            if keys:
+                C.save_json(_cfg("tune.json"), tune)
     games = C.load_json(_cfg("games.json"), {})
     if isinstance(games, dict) and a in games:
         games.pop(a)

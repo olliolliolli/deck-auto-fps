@@ -339,8 +339,11 @@ class RestoreNow(TmpCase):
             def restore(self, cfg, original):
                 raise ValueError("зламаний файл")
         with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT, "ADAPTERS", [Broken]):
-            ok, _why = AT.restore_now("7", entry, DEV, log=lambda *a: None)
-        self.assertTrue(ok)
+            ok, why = AT.restore_now("7", entry, DEV, log=lambda *a: None)
+        # 1.0.2 (рев'ю №1): основний файл — з резервної копії, але блок у Engine.ini лишився → не «успіх»
+        self.assertFalse(ok)
+        self.assertIn("Engine.ini", why)
+        self.assertTrue(entry["restore_pending"])
         self.assertEqual(read_bytes(cfg), b"[ScalabilityGroups]\r\nsg.ShadowQuality=3\r\n")
 
     def test_registry_busy_prefix_waits(self):

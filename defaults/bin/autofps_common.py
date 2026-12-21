@@ -188,6 +188,10 @@ def start_cap(appid, ext_fg):
     saved = (games.get(str(appid)) or {})
     if not s.get("enabled", True):
         return 0
+    if not s.get("mango_limiter", True):
+        # 1.0.2: обмежувач MangoHud вимкнено — як у плагіні (main: mango_cap). Обов'язковий виняток плагіна
+        # (_must_cap: телевізор без VRR з генерацією кадрів) на старті не діє: на ТВ стартовий ліміт і так 0
+        return 0
     if not ext_fg and not saved.get("mango_cap"):
         return 0                                   # без MAKO ліміт тримає gamescope (якщо він діє)
     dev = detect_device()
@@ -219,7 +223,12 @@ def start_cap(appid, ext_fg):
     # 0.95: у тихому режимі рівень пишеться під окремим ключем (<appid>@quiet / @max_quiet)
     q = quiet_for(s, saved)
     lvl = (games.get(f"{appid}@{q}") or {}) if q != "off" else {}
-    return int(lvl.get("base") or saved.get("base") or 0)
+    try:
+        base = int(lvl.get("base") or saved.get("base") or 0)
+    except (TypeError, ValueError):
+        base = 0
+    # 1.0.2: збережений рівень міг бути з меншим множником (60 при ×2) — з ×3 на 120 Гц база не вища за 40
+    return min(base, max_hz // mult) if base > 0 else 0
 
 
 def lock_files(paths):
@@ -235,6 +244,34 @@ def lock_files(paths):
         except OSError:
             pass
     return out
+
+
+class BlockDamaged(ValueError):
+    """1.0.2: блок AutoFPS у файлі гри (Engine.ini) пошкоджений — маркери BEGIN / END непарні. Файл не змінюємо:
+    без кінцевого маркера «прибрати блок» відкинуло б усі рядки гравця нижче за ним."""
+
+
+def check_block(lines, begin, end, path=""):
+    """Маркери блоку парні й у правильному порядку (BEGIN … END, без вкладених і зайвих) — інакше BlockDamaged.
+    Блоку немає зовсім — теж гаразд."""
+    opened = None
+    for i, ln in enumerate(lines or []):
+        st = ln.strip()
+        if st == begin:
+            if opened is not None:
+                why = f"другий початок блоку (рядок {i + 1}) без кінця попереднього (рядок {opened + 1})"
+                break
+            opened = i
+        elif st == end:
+            if opened is None:
+                why = f"кінець блоку без початку (рядок {i + 1})"
+                break
+            opened = None
+    else:
+        if opened is None:
+            return True
+        why = f"немає кінця блоку, що почався в рядку {opened + 1}"
+    raise BlockDamaged(f"{os.path.basename(path) or 'файл'}: блок AutoFPS пошкоджений — {why}; файл не змінюю")
 
 
 def unlock_files(paths):
@@ -418,7 +455,15 @@ _TUNE_RLOCK = _threading.RLock()
 _tune_local = _threading.local()       # глибина вкладення в цьому потоці (flock — лише на зовнішньому рівні)
 
 
+class LockTimeout(TimeoutError):
+    """1.0.2: замок файлу (tune.json, lessons.json) не отримано вчасно. Операцію «прочитав → змінив → записав»
+    тоді НЕ виконуємо (інакше старий знімок перетер би новіші зміни іншого процесу): обгортка пропускає підбір
+    цього запуску, плагін повторює пізніше."""
+
+
 def _flock(lock_path, timeout):
+    """fd під flock; None — замка між процесами немає взагалі (без fcntl: Windows-тести) — тоді лише RLock.
+    Не дочекались (файл тримає інший процес) або файл замка не відкрити — LockTimeout."""
     try:
         import fcntl
     except ImportError:
@@ -426,8 +471,13 @@ def _flock(lock_path, timeout):
     try:
         os.makedirs(os.path.dirname(lock_path), exist_ok=True)
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
-    except OSError:
-        return None
+    except OSError as e:
+        # 1.0.2 (рев'ю-2 №6): flock є, а файл замка не відкрити на запис (створив інший користувач) — flock працює
+        # і з дескриптором лише для читання; не відкрити зовсім — LockTimeout (без замка між процесами не пишемо)
+        try:
+            fd = os.open(lock_path, os.O_RDONLY)
+        except OSError:
+            raise LockTimeout(f"{os.path.basename(lock_path)}: файл замка не відкрити ({e})") from e
     import time as _t
     end = _t.monotonic() + max(0.0, timeout)
     while True:
@@ -437,7 +487,7 @@ def _flock(lock_path, timeout):
         except OSError:
             if _t.monotonic() >= end:
                 os.close(fd)
-                return None
+                raise LockTimeout(f"{os.path.basename(lock_path)}: інший процес тримає замок довше {timeout:.1f} с")
             _t.sleep(0.02)
 
 
@@ -476,33 +526,52 @@ def json_lock(path, timeout=None):
     return _file_lock(path, pair[0], pair[1], timeout)
 
 
+RLOCK_WAIT_MAIN = 0.5       # очікування RLock у циклі подій (головний потік), с (1.0.2, рев'ю-2 №9: було 5)
+RLOCK_WAIT_THREAD = 30.0    # у фонових потоках, с
+
+
+def _release_flock(fd):
+    if fd is None:
+        return
+    try:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except (ImportError, OSError):
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 @contextlib.contextmanager
 def _file_lock(path, rlock, local, timeout=None):
+    """1.0.2: замок не отримано (ні flock між процесами, ні RLock між потоками) — LockTimeout ДО тіла блоку:
+    код усередині `with` (load → modify → save) без замка не виконується. Уже взятий flock звільняється."""
+    main = _threading.current_thread() is _threading.main_thread()
     if timeout is None:
-        timeout = 0.3 if _threading.current_thread() is _threading.main_thread() else 3.0
+        timeout = 0.3 if main else 3.0
     name = os.path.basename(path)
     depth = getattr(local, "depth", 0)
-    fd = _flock(path + ".lock", timeout) if depth == 0 else None
-    if depth == 0 and fd is None and _HAVE_FCNTL:
-        lock_log(f"{name}: не дочекався замка між процесами — пишу без нього")
+    fd = None
+    if depth == 0:
+        try:
+            fd = _flock(path + ".lock", timeout)
+        except LockTimeout:
+            lock_log(f"{name}: не дочекався замка між процесами — цю зміну не записую")
+            raise
     # без безмежного очікування: потік, що застряг у ядрі (D) посеред запису, не має повісити цикл подій
-    got = rlock.acquire(timeout=5.0 if _threading.current_thread() is _threading.main_thread() else 30.0)
-    if not got:
-        lock_log(f"{name}: замок зайнятий надто довго — пишу без нього")
+    if not rlock.acquire(timeout=RLOCK_WAIT_MAIN if main else RLOCK_WAIT_THREAD):
+        _release_flock(fd)
+        lock_log(f"{name}: замок зайнятий надто довго — цю зміну не записую")
+        raise LockTimeout(f"{name}: замок між потоками зайнятий надто довго")
     local.depth = depth + 1
     try:
         yield
     finally:
         local.depth = depth
-        if got:
-            rlock.release()
-        if fd is not None:
-            try:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except (ImportError, OSError):
-                pass
-            os.close(fd)
+        rlock.release()
+        _release_flock(fd)
 
 
 def hmean(vals, floor_frac=0.5):

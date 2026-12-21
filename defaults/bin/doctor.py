@@ -303,12 +303,16 @@ def fix(fix_id, install_launcher=None):
                 pass
         return True, "Повний режим повернуто — з наступного запуску"
     if kind == "retry_graphics" and appid.isdigit():
-        tune = C.load_json(C.TUNE_FILE, {})
-        for k, v in tune.items():
-            if k.startswith(f"{appid}:") and isinstance(v, dict) and v.get("engine") == "unknown":
-                for f in ("engine", "note", "reason", "generic_fmt", "config"):
-                    v.pop(f, None)
-        C.save_json(C.TUNE_FILE, tune)
+        try:
+            with C.tune_lock(C.TUNE_FILE):           # 1.0.2: load → modify → save лише під замком
+                tune = C.load_json(C.TUNE_FILE, {})
+                for k, v in tune.items():
+                    if k.startswith(f"{appid}:") and isinstance(v, dict) and v.get("engine") == "unknown":
+                        for f in ("engine", "note", "reason", "generic_fmt", "config"):
+                            v.pop(f, None)
+                C.save_json(C.TUNE_FILE, tune)
+        except C.LockTimeout:
+            return False, "Дані підбору графіки зараз зайняті (запускається гра) — спробуй ще раз за хвилину"
         return True, "Пошук налаштувань графіки повториться при наступному запуску"
     return False, f"Невідоме виправлення: {fix_id}"
 

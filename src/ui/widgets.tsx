@@ -5,7 +5,7 @@ import { useState } from "react";
 import { C } from "./theme";
 
 export function Note({ children }: { children: any }) {
-  return <div style={{ ...C.dim, padding: "2px 0 6px" }}>{children}</div>;
+  return <div style={{ ...C.dim, padding: "4px 0 6px" }}>{children}</div>;
 }
 
 export function Label({ children }: { children: any }) {
@@ -51,10 +51,13 @@ export function FButton({ style, onGamepadFocus, onGamepadBlur, ...rest }: any) 
         onGamepadBlur?.(e);
       }}
       style={{
-        transition: "transform 0.08s, box-shadow 0.08s",
+        boxSizing: "border-box",
+        borderRadius: "10px",
+        color: C.text,
+        transition: "box-shadow 100ms",
         ...style,
         ...(focus
-          ? { outline: "2px solid #ffffff", outlineOffset: "-2px", boxShadow: C.focus, transform: style?.width === "100%" ? "scale(1.02)" : "scale(1.05)" }
+          ? { outline: "2px solid #ffffff", outlineOffset: "-2px", boxShadow: C.focus }
           : {}),
       }}
     />
@@ -79,7 +82,7 @@ export function ActionButton({ children, description, disabled, onClick, danger 
           lineHeight: "18px",
           whiteSpace: "normal",
           background: warn ? "rgba(255,107,107,0.14)" : C.tint,
-          color: disabled ? "#7d8796" : warn ? "#ffb3b3" : C.text,
+          color: disabled ? C.dim.color : warn ? "#ffb3b3" : C.text,
           border: `1px solid ${warn ? "rgba(255,107,107,0.35)" : C.edge}`,
           opacity: disabled ? 0.6 : 1,
         }}
@@ -119,8 +122,8 @@ export function AToggle({ label, description, checked, onChange, disabled, why }
           gap: "10px",
           padding: "9px 12px",
           borderRadius: "10px",
-          background: C.pill,
-          color: disabled ? "#7d8796" : "#e8f3ff",
+          background: checked && !disabled ? C.tint : C.pill,
+          color: disabled ? C.dim.color : C.text,
           fontSize: "14px",
           fontWeight: 700,
           lineHeight: "18px",
@@ -183,7 +186,7 @@ export function MoreBlock({ id, title = "Додатково", children }: { id: 
           borderRadius: "10px",
           background: "transparent",
           border: `1px solid ${C.pill}`,
-          color: "#a6a8c8",
+          color: C.dim.color,
           fontSize: "13px",
           fontWeight: 700,
           textAlign: "left",
@@ -286,7 +289,7 @@ export function Select<T extends string | number>({ options, value, onPick, plac
         padding: "9px 12px",
         borderRadius: "10px",
         background: C.pill,
-        color: "#dfe6ef",
+        color: C.text,
         fontSize: "14px",
         fontWeight: 700,
         textAlign: "left",
@@ -296,7 +299,7 @@ export function Select<T extends string | number>({ options, value, onPick, plac
         {prefix ?? ""}
         {cur?.label ?? placeholder}
       </span>
-      <span style={{ color: C.accent, flexShrink: 0 }}>▾</span>
+      <span style={{ color: C.label.color, flexShrink: 0 }}>▾</span>
     </FButton>
   );
 }
@@ -326,13 +329,15 @@ export function Pills({ options, value, onPick, small, maintainX }: {
             minWidth: 0,
             padding: long ? "8px 2px" : "8px 0",
             borderRadius: "10px",
-            fontSize: long ? "12px" : "14px",
+            fontVariantNumeric: "tabular-nums",
+            overflowWrap: "anywhere",
+            fontSize: long ? "12px" : "15px",
             lineHeight: "16px",
             whiteSpace: "normal",
             fontWeight: 700,
             background: o.id === value ? C.grad : C.pill,
             boxShadow: o.id === value ? C.glow : "none",
-            color: o.id === value ? "#fff" : "#dfe6ef",
+            color: o.id === value ? "#fff" : C.text,
           }}
         >
           {o.label}
@@ -350,7 +355,9 @@ export function BigButton({ children, onClick, disabled }: { children: any; onCl
       style={{
         width: "100%",
         marginTop: "12px",
-        padding: "12px 0",
+        padding: "10px 8px",
+        whiteSpace: "normal",
+        lineHeight: "20px",
         borderRadius: "10px",
         background: disabled ? C.pill : C.grad,
         boxShadow: disabled ? "none" : C.glow,
