@@ -117,7 +117,7 @@ describe("вибрана гра — одна для всіх вкладок", ()
     expect(statusArgs().slice(n).every((a) => a === 20)).toBe(true);  // повторно на Alpha не перемикає
     expect(selectedGame()).toBe(20);
     const note = await screen.findByTestId("other-running");
-    expect(note.textContent).toMatch(/Зараз запущена Alpha — налаштування нижче для Beta/);
+    expect(note.textContent).toMatch(/Зараз запущена Alpha — вибрано для налаштування: Beta/);
     fireEvent.click(screen.getByRole("button", { name: "Показати запущену гру" }));
     expect(selectedGame()).toBe(10);
     plugin.onDismount();
@@ -142,10 +142,11 @@ describe("підписи «для всіх ігор»", () => {
     const plugin = await setup();
     await showMenu(plugin);
     fireEvent.click(await screen.findByRole("button", { name: "Режим" }));
-    for (const t of ["Головне · для всіх ігор", "Телевізор · для всіх ігор", "Звук · для всіх ігор"]) expect(screen.getByText(t)).toBeTruthy();
+    for (const t of ["Живлення · для всіх ігор", "Керування FPS · для всіх ігор", "Телевізор · для всіх ігор", "Звук · для всіх ігор"]) expect(screen.getByText(t)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Графіка" }));
     expect(screen.getByText("Графіка ігор · для всіх ігор")).toBeTruthy();
     expect(screen.getByText("Для цієї гри")).toBeTruthy();
+    expect(screen.getByText("Підбір графіки")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "FSR 4" }));
     expect(screen.getByText("FSR 4 для цієї гри")).toBeTruthy();
     expect(screen.getByText("Версія FSR 4 Lite · для всіх ігор")).toBeTruthy();
