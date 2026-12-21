@@ -124,6 +124,21 @@ def res_close(a, b, frac=RES_TOL_FRAC, px=RES_TOL_PX):
     return True
 
 
+def res_fits(display, want, frac=RES_TOL_FRAC, px=RES_TOL_PX):
+    """Вихід гри — та сама роздільність або вписаний у неї зі смугами (гра тримає своє співвідношення сторін):
+    1440x810 у 1440×900 (16:9 у 16:10) — 1440×900 ДІЄ. По одній осі збіг, по іншій — не більше."""
+    if res_close(display, want, frac, px):
+        return True
+    d, w = _res_wh(display), _res_wh(want)
+    if not d or not w:
+        return False
+    for i in (0, 1):
+        j = 1 - i
+        if abs(d[i] - w[i]) <= max(px, frac * w[i]) and d[j] <= w[j] + px:
+            return True
+    return False
+
+
 def render_frac(render, display):
     """Частка рендеру від виходу (за висотою): 720x456 з 1440x904 → 0.504. Невідомо — None."""
     r, d = _res_wh(render), _res_wh(display)
@@ -190,8 +205,9 @@ def start_cap(appid, ext_fg):
     if ext_fg:
         try:
             import mako as M
-            if not saved.get("mako_cap_off") and M.cap_usable(ac, str(appid)):
-                return 0              # ліміт веде MAKO base_fps_cap — плагін ставить і міняє його посеред гри
+            # 1.0: і коли ліміт веде MAKO base_fps_cap, MangoHud на старті тримає той самий ліміт — страховка:
+            # MAKO з adaptive_auto_base_fps_cap перекривав наш cap посеред гри (R&C 21.12: 70 FPS при ліміті 60).
+            # Посеред гри MangoHud не чіпаємо (валило ігри); зниження ліміту діє через MAKO, підвищення — з запуску
             mult = max(1, M.multiplier(ac, str(appid)))
         except Exception:  # noqa: BLE001
             mult = 2

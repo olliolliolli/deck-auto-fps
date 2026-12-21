@@ -1799,6 +1799,11 @@ class Plugin:
                 self.applied_key, self.applied_t = key, now
                 if self._use_mako_cap():
                     self._mako_cap_request(self._real_cap())
+                    # страховка MangoHud з запуску (1.0) — вищий ліміт посеред гри впирається в неї
+                    start = _mango_file_value()
+                    want = self._real_cap()
+                    self.limit_note = (f"зараз діє {start} (з запуску гри), {want} — з наступного запуску"
+                                       if start and want and want > start and self.phase != "probe" else "")
                 else:
                     want = self._mango_cap_value()
                     r = write_mango_limit(want)
@@ -2376,7 +2381,8 @@ class Plugin:
             return
         want = "x".join(map(str, C.QUIET_RES)) if self._quiet_res_active() else None
         # 0.96.1: «1440x904» — це 1440×900 (гра вирівнює розмір), не «Steam ще не застосував»
-        ok = None if want is None else C.res_close(r["display"], want)
+        # 1440x810 — 16:9 гри, вписаний у 1440×900 зі смугами: роздільність діє
+        ok = None if want is None else C.res_fits(r["display"], want)
         prev = (getattr(self, "qres", None) or {}).get("verified")
         self.qres = {"display": r["display"], "render": r["render"], "verified": ok, "want": want}
         self.quiet_res_verified = ok

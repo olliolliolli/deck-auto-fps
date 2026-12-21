@@ -69,12 +69,13 @@ class MakoCap(unittest.TestCase):
         self.state(pid=999999)
         self.assertEqual(M.cap_state(40), "unknown")
 
-    def test_start_cap_zero_with_mako_cap(self):
+    def test_start_cap_kept_with_mako_cap(self):
+        # 1.0: страховка — MangoHud на старті тримає ліміт і тоді, коли його веде MAKO base_fps_cap
         self.write_conf(CONF_CAP)
         with mock.patch.object(C, "settings_for", return_value={"enabled": True, "mode": "40", "power_profiles": False}), \
                 mock.patch.object(C, "detect_device", return_value={"max_hz": 120}), \
                 mock.patch.object(C, "load_json", return_value={}):
-            self.assertEqual(C.start_cap("1", 1), 0)
+            self.assertEqual(C.start_cap("1", 1), 40)
         with mock.patch.object(C, "settings_for", return_value={"enabled": True, "mode": "40", "power_profiles": False}), \
                 mock.patch.object(C, "detect_device", return_value={"max_hz": 120}), \
                 mock.patch.object(C, "load_json", return_value={"1": {"mako_cap_off": True}}):
