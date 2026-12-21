@@ -802,9 +802,22 @@ class R4LegacySav(R.TmpCase):
         self.assertFalse(ok)
         self.assertEqual(R4Fmt.written, [])
 
-    def test_reliable_single_match_migrated(self):
-        """Один кандидат, у ньому саме те, що ставив AutoFPS (sg.ShadowQuality=0 → Low) — прив'язати й повернути."""
+    def test_values_match_without_our_backup_not_applied(self):
+        """Рев'ю-5: значення збігаються, але нашої резервної копії цього файлу немає — це не доказ, що сейв той самий."""
         entry, _cfg, b, ss = self.game(lambda b: [b])
+        R4Fmt.VALS = [("ShadowQuality", "Low")]
+        with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT.UnrealAdapter, "settings_sav", ss), \
+                mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):
+            ok, _why = AT.restore_now("7", entry, R.DEV, log=quiet)
+        self.assertFalse(ok)
+        self.assertEqual(R4Fmt.written, [])
+        self.assertEqual(entry["sav_original"], {"ShadowQuality": "High"})
+
+    def test_reliable_single_match_migrated(self):
+        """Один кандидат, наша резервна копія саме цього файлу є, у ньому саме те, що ставив AutoFPS
+        (sg.ShadowQuality=0 → Low) — прив'язати й повернути."""
+        entry, _cfg, b, ss = self.game(lambda b: [b])
+        wb(b + AT.BAK, b"GVAS-A-orig")
         R4Fmt.VALS = [("ShadowQuality", "Low")]
         with mock.patch.object(C, "CFG_DIR", self.p("cfg")), mock.patch.object(AT.UnrealAdapter, "settings_sav", ss), \
                 mock.patch.object(G, "GvasFmt", R4Fmt), mock.patch.object(AT, "backup_once", quiet):

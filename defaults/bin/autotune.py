@@ -937,7 +937,7 @@ class UnrealAdapter:
         self._sav_cands = []                 # усі придатні кандидати (рев'ю-4 №1: міграція старих записів)
         extra = [p for p in (getattr(self, "entry", None) or {}).get("settings_sources", [])
                  if os.path.isfile(p)]       # знайдені плагіном під час гри (будь-яка назва)
-        for p in glob.glob(os.path.join(root, "**", "*.sav"), recursive=True) + extra:
+        for p in dict.fromkeys(glob.glob(os.path.join(root, "**", "*.sav"), recursive=True) + extra):   # без дублів
             fn = os.path.basename(p)
             if p not in extra and (not G.NAME_HINT.search(fn) or os.path.getsize(p) > G.SAV_MAX):
                 continue
@@ -966,6 +966,14 @@ class UnrealAdapter:
         orig = entry.get("sav_original") or {}
         best = self.settings_sav(cfg)
         if not best or getattr(self, "_sav_errors", None) or len(getattr(self, "_sav_cands", []) or []) != 1:
+            return None
+        # рев'ю-5: збіг значень — не доказ, що це той самий файл. Незалежний доказ походження — наша резервна
+        # копія саме цього файлу (backup_once пише <сейв>.autofps.bak перед першим нашим записом у нього)
+        try:
+            known = C.load_json(backups_file(), [])
+        except Exception:  # noqa: BLE001
+            known = []
+        if not os.path.isfile(best + BAK) and best + BAK not in (known if isinstance(known, list) else []):
             return None
         try:
             fmt = G.GvasFmt(best)
