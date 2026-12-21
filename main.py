@@ -951,6 +951,9 @@ class Plugin:
         self.gpu_clk_hist = []    # [(t, МГц)] частота GPU під навантаженням (≥ 85 %) за 60 с — телеметрія
         self.gpu_clk_meds, self.gpu_drop_max = [], 0.0
         self.thr_evt = None       # 1.0.4: перше спрацювання «температура» в throttle_status (сирі біти, °C, МГц, Вт)
+        self.pv, self.pv_t, self.pv_trial, self.pv_note = None, 0.0, None, None   # 1.0.5: статистика / проба живлення
+        self.boost_note = None    # 1.0.5: рішення про турбо CPU цієї сесії (журнал, картка)
+        self.pv_checked = set()
         self.tm_log_t = 0.0
         self.ttm_t = self.hb_t = 0.0
         self._ttm_d = {}          # потік гри в стані D на ttm: tid → з якого часу
@@ -3653,6 +3656,254 @@ class Plugin:
         except Exception as e:  # noqa: BLE001
             decky.logger.warning(f"steamui incident: {e!r}")
 
+    # 1.0.5: статистика кандидатів живлення (games.json → appid → pw_stats → ключ умов → сходинка). Вибір найдешевшого
+    # ДОВЕДЕНОГО профілю: профілі не впорядковані строго за економністю (War in the North: «Продуктивний» без турбо
+    # 13 Вт проти 32 Вт з турбо при тих самих 60 FPS), а одиничні порівняння шумні (PoE2: 31,8 проти 35,0 Вт у сесії,
+    # а в старих tdp_w — навпаки) — тому лише після кількох незалежних чистих перевірок і за помітного виграшу
+    PV_WIN_S = 12           # вікно статистики (як у підборі живлення)
+    PV_MIN_S = 45           # перевірка кандидата — від стількох секунд чистої гри на ньому за сесію
+    PV_HELD = 0.85          # …і щонайменше стільки вікон тримають ≥ 95 % ліміту
+    PV_GPU_MIN = 30         # GPU менше завантажений — меню / пауза, не гра (War in the North: GPU 0–3 %)
+    PV_PROVEN = 2           # доведено — стільки незалежних (з різних сесій) успішних перевірок
+    PV_GAIN_W = 1.5         # перемикаємось на дешевший лише з виграшем щонайменше стільки ват APU
+    PV_LOW1_TOL = 0.90      # 1% low дешевшого — не нижче стількох від поточного…
+    PV_STUT_TOL = 1.0       # …і ривків щонайбільше на стільки за хвилину більше
+    PV_TRIAL_EVERY, PV_TRIAL_DAYS = 2, 1    # пауза між пробами кандидата (×n після невдалих)
+    PV_W_CAP_S = 1800       # вага давніх замірів — не більше за стільки секунд (новіші важать)
+
+    def _pv_cond(self):
+        """Умови статистики живлення: сходинка графіки, роздільність (рідна / 1440×900 / вибрана), множник MAKO."""
+        c = self._tune_cond()
+        lvl = getattr(self, "tune_level", None)
+        return f"g{lvl if lvl is not None else '-'}|r{c.get('res')}|m{c.get('mult')}"
+
+    def _pv_key(self):
+        """Ключ статистики: пристрій, джерело живлення, ліміт FPS (як tdp_key) + умови."""
+        return f"{self.tdp_key or self._tdp_saved_key()}|{self._pv_cond()}"
+
+    def _pv_table(self, key=None, create=False):
+        g = self.games.setdefault(str(self.appid), {}) if create else (self.games.get(str(self.appid)) or {})
+        pv = g.setdefault("pw_stats", {}) if create else (g.get("pw_stats") or {})
+        if not isinstance(pv, dict):
+            return {}
+        key = key or self._pv_key()
+        return pv.setdefault(key, {}) if create else (pv.get(key) or {})
+
+    def _pv_apu(self, lv_key, table=None):
+        """Вати APU сходинки: зі статистики, інакше зі старих замірів tdp_apu (сумісність до 1.0.5)."""
+        st = (table if table is not None else self._pv_table()).get(lv_key) or {}
+        if st.get("apu"):
+            return float(st["apu"])
+        old = ((self.games.get(str(self.appid)) or {}).get("tdp_apu") or {}).get(self._tdp_apu_key(), {})
+        v = old.get(lv_key) if isinstance(old, dict) else None
+        return float(v) if v else None
+
+    def _pv_tick(self, now):
+        """Вікно статистики кандидата (раз на PV_WIN_S): лише чиста гра — не меню / завантаження, не завмирання, не
+        перегрів, не одразу після перемикання сходинки; VRR без ліміту — ні (немає «тримає ліміт»)."""
+        if self.tdp_cur is None or now - getattr(self, "pv_t", 0.0) < self.PV_WIN_S or self._vrr():
+            return
+        self.pv_t = now
+        if getattr(self, "hung", False) or getattr(self, "hot", False) or now - self.tdp_last < 15 \
+                or not getattr(self, "base", 0):
+            return
+        ok, med, gpu = self._perf_window(now, span=self.PV_WIN_S)
+        if not ok or med is None or (gpu is not None and gpu < self.PV_GPU_MIN):
+            return
+        key, idx = self._pv_key(), self.tdp_cur
+        v = getattr(self, "pv", None)
+        if v and (v["idx"] != idx or v["key"] != key):
+            self._pv_close("зміна сходинки / умов")
+            v = None
+        if not v:
+            v = self.pv = {"idx": idx, "key": key, "t0": now, "n": 0, "held": 0, "fps": 0.0,
+                           "apu": 0.0, "apu_n": 0, "sys": 0.0, "sys_n": 0}
+        v["n"] += 1
+        v["fps"] += float(med)
+        v["held"] += 1 if med >= self.base * 0.95 else 0
+        apu = self._apu_watts()
+        if apu:
+            v["apu"] += float(apu)
+            v["apu_n"] += 1
+        if not getattr(self, "ac", False):
+            w, _wh, dis, _pc = self._battery_now()
+            if dis and w:
+                v["sys"] += float(w)
+                v["sys_n"] += 1
+
+    def _pv_close(self, why="", fail=False):
+        """Кінець перебування на сходинці: ≥ PV_MIN_S чистої гри — одна незалежна перевірка за сесію (успіх — тримала
+        ліміт ≥ PV_HELD вікон і кадри не «нерівні»). fail — проба не втримала (явно невдала перевірка)."""
+        v, self.pv = getattr(self, "pv", None), None
+        if not v or not getattr(self, "appid", None) or not self.pw.levels:
+            return None
+        secs = v["n"] * self.PV_WIN_S
+        if secs < self.PV_MIN_S and not fail:
+            return None
+        lv_key = self.pw.key(v["idx"])
+        done = self.__dict__.setdefault("pv_checked", set())
+        if (v["key"], lv_key) in done and not fail:
+            return None                              # незалежні перевірки — одна на сесію
+        done.add((v["key"], lv_key))
+        st = self._smooth(v["t0"])
+        verdict = C.smooth_verdict(st, self.base, strict=self._fg_strict(), min_secs=self.SM_MIN_S, mako=self._mako2())
+        held = v["held"] / v["n"] if v["n"] else 0.0
+        good = not fail and held >= self.PV_HELD and verdict != "bad"
+        t = self._pv_table(v["key"], create=True)
+        rec = t.setdefault(lv_key, {})
+        w_old = min(float(rec.get("s") or 0), self.PV_W_CAP_S)
+        w_new = float(secs)
+
+        def avg(k, val):
+            if val is None:
+                return
+            rec[k] = round((float(rec[k]) * w_old + val * w_new) / (w_old + w_new), 2) \
+                if rec.get(k) is not None and w_old else round(val, 2)
+        avg("apu", v["apu"] / v["apu_n"] if v["apu_n"] else None)
+        avg("sys", v["sys"] / v["sys_n"] if v["sys_n"] else None)
+        avg("fps", v["fps"] / v["n"] if v["n"] else None)
+        avg("held", held)
+        if st and st.get("secs"):
+            avg("low1", C.smooth_low(st, self._fg_strict()))
+            avg("stut", st.get("stutters_min"))
+        rec["s"] = int(float(rec.get("s") or 0) + secs)
+        rec["ok" if good else "bad"] = int(rec.get("ok" if good else "bad") or 0) + 1
+        rec["last_ok"], rec["t"] = good, int(time.time())
+        decky.logger.info(f"живлення {self.pw.label(v['idx'])}: перевірка {'вдалась' if good else 'не вдалась'} "
+                          f"({secs} с, ліміт тримався {held:.0%}, APU {rec.get('apu', '—')} Вт, плавність "
+                          f"{verdict or '—'}{', ' + why if why else ''}) — успішних {rec.get('ok', 0)}")
+        self._pv_trial_settle(lv_key, good)
+        self._save_games_bg()
+        return good
+
+    def _pv_proven(self, rec):
+        return bool(rec) and int(rec.get("ok") or 0) >= self.PV_PROVEN and bool(rec.get("last_ok")) \
+            and float(rec.get("held") or 0) >= self.PV_HELD
+
+    def _pv_smooth_ok(self, cand, ref):
+        """Дешевший не гірший за плавністю: 1% low не нижче PV_LOW1_TOL від поточного, ривків не більше на PV_STUT_TOL."""
+        if cand.get("low1") is not None and ref.get("low1") is not None \
+                and float(cand["low1"]) < float(ref["low1"]) * self.PV_LOW1_TOL:
+            return False
+        return not (cand.get("stut") is not None and ref.get("stut") is not None
+                    and float(cand["stut"]) > float(ref["stut"]) + self.PV_STUT_TOL)
+
+    def _pv_best(self, idx):
+        """Найдешевший ДОВЕДЕНИЙ кандидат замість сходинки idx (у межах тихого режиму): (сходинка, виграш Вт APU) або
+        None. Доведений — PV_PROVEN незалежних успішних перевірок, остання теж успішна; виграш ≥ PV_GAIN_W; плавність
+        не гірша. Турбо CPU, що додає вати без помітної користі, так і «вимикається»: дешевший той самий профіль без нього."""
+        t = self._pv_table()
+        ref_key = self.pw.key(idx)
+        ref_w = self._pv_apu(ref_key, t)
+        if not ref_w:
+            return None
+        ref = t.get(ref_key) or {}
+        best = None
+        for j in self._quiet_allowed():
+            if j == idx:
+                continue
+            rec = t.get(self.pw.key(j)) or {}
+            w = self._pv_apu(self.pw.key(j), t)
+            if not w or not self._pv_proven(rec) or ref_w - w < self.PV_GAIN_W or not self._pv_smooth_ok(rec, ref):
+                continue
+            if best is None or w < best[2]:
+                best = (j, ref_w - w, w)
+        return (best[0], round(best[1], 1)) if best else None
+
+    def _pv_trial_cand(self, idx):
+        """Кандидат на коротку пробу: за замірами APU дешевший щонайменше на PV_GAIN_W, ще не доведений, без перегріву
+        й пауза між пробами минула (×n після невдалих)."""
+        t = self._pv_table()
+        ref_w = self._pv_apu(self.pw.key(idx), t)
+        if not ref_w:
+            return None
+        best = None
+        for j in self._quiet_allowed():
+            if j == idx:
+                continue
+            k = self.pw.key(j)
+            rec = t.get(k) or {}
+            w = self._pv_apu(k, t)
+            if not w or ref_w - w < self.PV_GAIN_W or self._pv_proven(rec):
+                continue
+            m = rec.get("trial")
+            if isinstance(m, dict) and not C.mark_due(m, self._sess_n(), time.time(), self.PV_TRIAL_EVERY,
+                                                      self.PV_TRIAL_DAYS):
+                continue
+            if best is None or w < best[1]:
+                best = (j, w)
+        return best[0] if best else None
+
+    def _pv_trial_start(self, idx):
+        """Коротка проба дешевшого кандидата (одна проба за сесію, як пробний спуск): не втримає — одразу назад."""
+        if not self._probe_allowed():
+            return False
+        c = self._pv_trial_cand(idx)
+        if c is None:
+            return False
+        t = self._pv_table(create=True)
+        rec = t.setdefault(self.pw.key(c), {})
+        m = rec.get("trial") if isinstance(rec.get("trial"), dict) else {"n": 0}
+        rec["trial"] = {"t": int(time.time()), "s": self._sess_n(), "n": max(1, int(m.get("n") or 1))}
+        gain = (self._pv_apu(self.pw.key(idx), t) or 0) - (self._pv_apu(self.pw.key(c), t) or 0)
+        self.pv_trial = {"cand": c, "from": idx}
+        self.sess_probe = True
+        self.tdp_state = "settled"
+        decky.logger.info(f"живлення: проба {self.pw.label(c)} — за замірами на {gain:.1f} Вт APU дешевше за "
+                          f"{self.pw.label(idx)}; не втримає ліміт — одразу назад")
+        self._tdp_set(c, f"(проба дешевшого: −{gain:.1f} Вт APU)")
+        return True
+
+    def _pv_trial_fail(self):
+        """Проба дешевшого не втримала ліміт — назад одразу; наступна проба цього кандидата — рідше."""
+        tr, self.pv_trial = getattr(self, "pv_trial", None), None
+        if not tr:
+            return False
+        if getattr(self, "pv", None):
+            self._pv_close("проба не втримала", fail=True)
+        rec = self._pv_table(create=True).setdefault(self.pw.key(tr["cand"]), {})
+        m = rec.get("trial") if isinstance(rec.get("trial"), dict) else {}
+        rec["trial"] = {"t": int(time.time()), "s": self._sess_n(), "n": min(C.MARK_MAX_MULT, int(m.get("n") or 1) + 1)}
+        self.tdp_rescued = True
+        self.tdp_state = "settled"
+        self._tdp_set(tr["from"], "(проба дешевшого не втримала — повертаю)")
+        self.pv_note = f"Пробував {self.pw.label(tr['cand'])} — не втримав ліміт, повернув {self.pw.label(tr['from'])}"
+        decky.logger.info(f"живлення: {self.pv_note}")
+        self.tdp_samples = []
+        return True
+
+    def _pv_trial_settle(self, lv_key, good):
+        """Проба вдалась: кандидат доведений (PV_PROVEN перевірок) і дешевший — запам'ятати його для гри; ще ні — без
+        змін (наступна сесія — збережене, повторна проба після паузи)."""
+        tr = getattr(self, "pv_trial", None)
+        if not tr or self.pw.key(tr["cand"]) != lv_key or not good:
+            return
+        pick = self._pv_best(tr["from"])
+        if pick and pick[0] == tr["cand"]:
+            self.pv_trial = None
+            self._pv_switch(tr["from"], tr["cand"], pick[1], save_only=True)
+
+    def _pv_switch(self, frm, to, gain, save_only=False):
+        """Перейти на доведено дешевший профіль і запам'ятати його (журнал і картка «Остання гра»)."""
+        g = self.games.setdefault(str(self.appid), {})
+        g.setdefault("tdp", {})[self.tdp_key or self._tdp_saved_key()] = self.pw.key(to)
+        lf, lt = self.pw.levels[frm], self.pw.levels[to]
+        if lf.get("boost") and not lt.get("boost") and lf.get("profile") == lt.get("profile"):
+            self.pv_note = f"Турбо CPU вимкнено: без нього ліміт тримається, а APU споживає на {gain:.1f} Вт менше"
+        else:
+            self.pv_note = (f"Живлення: {self.pw.label(to)} замість {self.pw.label(frm)} — ліміт тримається, "
+                            f"APU на {gain:.1f} Вт менше")
+        decky.logger.info(f"живлення: {self.pv_note} (доведено {self.PV_PROVEN}+ перевірками)")
+        if not save_only:
+            self.tdp_state = "settled"
+            self._tdp_set(to, f"(доведено дешевше: −{gain:.1f} Вт APU)")
+        self._save_games()
+
+    def _pv_end(self):
+        """Кінець гри: закрити перебування на сходинці (одна перевірка за сесію)."""
+        self._pv_close("кінець гри")
+        self.pv_trial = None
+
     def _not_cheaper(self, nxt):
         """Нижча сходинка за замірами потужності APU не економить ≥0,5 Вт — тоді лишаємо запас FPS.
         0.95: за APU (hwmon amdgpu), а не за батареєю — та шумна (яскравість, решта системи) і мовчить на зарядці."""
@@ -3674,7 +3925,17 @@ class Plugin:
         if e.get("bound") != "gpu" or self._tdp_wanted() != "off":
             return                               # живленням (і турбо) уже керує підбір сходинок
         ab = self.games.setdefault(str(self.appid), {}).setdefault("boost", {"on": [], "off": []})
-        want = ab.get("pick") or ("off" if len(ab["off"]) <= len(ab["on"]) else "on")
+        pick = ab.get("pick")
+        if pick and ab.get("pick_cond") not in (None, self._boost_cond()):
+            # 1.0.5: вибір турбо прив'язаний до умов (роздільність, графіка, MAKO, ліміт) — умови інші: не підтверджено,
+            # порівнюємо знову (старі оцінки інших умов _boost_decide не змішує)
+            decky.logger.info(f"турбо CPU: вибір «{pick}» був для інших умов ({ab.get('pick_cond')}) — перевіряю знову")
+            ab.pop("pick", None)
+            pick = None
+        cur_c = self._boost_cond()
+        n_on = sum(1 for x in ab["on"] if x.get("cond") == cur_c)
+        n_off = sum(1 for x in ab["off"] if x.get("cond") == cur_c)
+        want = pick or ("off" if n_off <= n_on else "on")
         self.boost_variant = want
         tdp = self.pw.tdp
 
@@ -3716,36 +3977,73 @@ class Plugin:
         temp = (getattr(self, "telemetry", {}) or {}).get("temp")
         score = {"avg": round(sum(a for a, _p, _w in win) / len(win), 1),
                  "p5": round(sum(p for _a, p, _w in win) / len(win), 1), "temp": temp,
-                 "cond": f"{'ac' if self.ac else 'bat'}:{self._out_fps()}:{max(1, self.mult)}"}
+                 "cond": self._boost_cond()}
+        apu = (getattr(self, "sess", None) and self.sess.perf_summary().get("soc_w")) or None
+        if apu:
+            score["apu"] = round(float(apu), 2)      # 1.0.5: вати APU сесії — користь турбо на додатковий ват
         ab = self.games.setdefault(str(self.appid), {}).setdefault("boost", {"on": [], "off": []})
-        ab[var] = (ab.get(var, []) + [score])[-4:]
+        ab[var] = (ab.get(var, []) + [score])[-8:]
         if not ab.get("pick"):
-            pick = self._boost_decide(ab)
+            pick = self._boost_decide(ab, score["cond"])
             if pick:
-                ab["pick"] = pick
+                ab["pick"], ab["pick_cond"] = pick, score["cond"]
+                why = self._boost_why(ab, score["cond"]) if pick == "off" else ""
+                self.boost_note = ("Турбо CPU вимкнено для цієї гри" + (f": {why}" if why else ": без нього не гірше")
+                                   if pick == "off" else "Турбо CPU цій грі допомагає — лишаю увімкненим")
                 self._notify("AutoFPS: турбо CPU",
                              "Без турбо ця гра йде не гірше — вимикаю його для неї (холодніше, тихіше)"
                              if pick == "off" else "Турбо CPU цій грі допомагає — лишаю увімкненим")
         self._save_games()
 
+    BOOST_FPS_PER_W = 0.5   # 1.0.5: турбо корисне, якщо дає щонайменше стільки FPS на кожен додатковий ват APU…
+    BOOST_P5_GAIN = 1.05    # …або просідання (p5) кращі щонайменше на 5 %
+
+    def _boost_cond(self):
+        """Умови оцінки турбо CPU: джерело живлення, ліміт FPS на екрані, множник MAKO, сходинка графіки, роздільність."""
+        return f"{'ac' if self.ac else 'bat'}:{self._out_fps()}:{max(1, self.mult)}|{self._pv_cond()}"
+
     @staticmethod
-    def _boost_decide(ab):
+    def _boost_split(ab, cond=None):
         on, off = ab.get("on", []), ab.get("off", [])
-        conds = {x.get("cond") for x in on} & {x.get("cond") for x in off}
-        best = max(conds, key=lambda c: min(sum(1 for x in on if x.get("cond") == c),
-                                            sum(1 for x in off if x.get("cond") == c)), default=None)
-        on = [x for x in on if x.get("cond") == best]
-        off = [x for x in off if x.get("cond") == best]
+        if cond is None:
+            conds = {x.get("cond") for x in on} & {x.get("cond") for x in off}
+            cond = max(conds, key=lambda c: min(sum(1 for x in on if x.get("cond") == c),
+                                                sum(1 for x in off if x.get("cond") == c)), default=None)
+        return [x for x in on if x.get("cond") == cond], [x for x in off if x.get("cond") == cond]
+
+    @staticmethod
+    def _boost_m(xs, k):
+        v = [x[k] for x in xs if x.get(k) is not None]
+        return sum(v) / len(v) if v else None
+
+    @classmethod
+    def _boost_decide(cls, ab, cond=None):
+        """Турбо CPU за порівнянням сесій з ним і без (≥ 2 кожних, ті самі умови). Без турбо не гірше за середнім FPS
+        (≥ 98 %) і просіданнями — вимикаємо (менше Вт і °C). 1.0.5: і коли турбо додає вати APU (≥ 1,5 Вт), а на кожен
+        додатковий ват дає менше BOOST_FPS_PER_W FPS і просідання не кращі на 5 % — без помітної користі (GPU-bound:
+        турбо забирає спільний бюджет APU у відеокарти)."""
+        on, off = cls._boost_split(ab, cond)
         if len(on) < 2 or len(off) < 2:
             return None
-
-        def m(xs, k):
-            v = [x[k] for x in xs if x.get(k) is not None]
-            return sum(v) / len(v) if v else None
-        # без турбо не гірше за середнім FPS (≥ 98 %) і просіданнями — вимикаємо (менше Вт і °C)
+        m = cls._boost_m
         if m(off, "avg") >= m(on, "avg") * 0.98 and m(off, "p5") >= m(on, "p5") * 0.95:
             return "off"
+        w_on, w_off = m(on, "apu"), m(off, "apu")
+        if w_on is not None and w_off is not None and w_on - w_off >= 1.5:
+            gain = (m(on, "avg") - m(off, "avg")) / (w_on - w_off)
+            if gain < cls.BOOST_FPS_PER_W and m(on, "p5") < m(off, "p5") * cls.BOOST_P5_GAIN:
+                return "off"
         return "on"
+
+    @classmethod
+    def _boost_why(cls, ab, cond):
+        """Чому турбо вимкнено — для журналу й картки: скільки ват воно додавало і що давало."""
+        on, off = cls._boost_split(ab, cond)
+        m = cls._boost_m
+        w_on, w_off = m(on, "apu"), m(off, "apu")
+        if w_on is None or w_off is None or w_on - w_off < 0.5:
+            return ""
+        return f"+{w_on - w_off:.1f} Вт APU, а FPS {m(on, 'avg') or 0:.0f} проти {m(off, 'avg') or 0:.0f} без нього"
 
     def _tdp_label(self):
         return self.pw.label(self.tdp_cur)
@@ -3950,8 +4248,12 @@ class Plugin:
         self.tdp_good = self.tdp_edge = 0
         # профіль custom (TDP гравця) перевіряє перша задача _tdp_set у потоці io (знімок)
         q = self._quiet()
-        if q != "off" and self._qgame().get("quiet_turbo") and getattr(self, "game_bound", None) != "gpu":
-            self.quiet_turbo = True          # минулого разу без турбо ціль не трималась (упор у процесор)
+        qc = self._qgame().get("quiet_turbo_cond")
+        if q != "off" and self._qgame().get("quiet_turbo") and getattr(self, "game_bound", None) != "gpu" \
+                and qc in (None, self._pv_cond()):
+            # минулого разу без турбо ціль не трималась (упор у процесор); 1.0.5: лише за тих самих умов (графіка,
+            # роздільність, MAKO) — інакше не підтверджено, і турбо знову лише через підйом живлення при упорі в CPU
+            self.quiet_turbo = True
         if want == "off" and q != "off" and self.tuning and not self._vrr():
             # тихий режим: графіку міряємо на рівні тихого режиму і на зарядці — інакше підбір на профілі
             # гравця (8 Вт low-power чи 23 Вт + турбо) дав би графіку не для тихого живлення
@@ -4001,6 +4303,13 @@ class Plugin:
         if idx is not None:
             self.tdp_state = "settled"
             lim = self._tdp_clamp(idx)       # збережене з турбо / вище стелі — не обходить тихий режим
+            if lim == idx and want == "auto":
+                pick = self._pv_best(lim)    # 1.0.5: доведено дешевший профіль (2+ незалежні перевірки)
+                if pick:
+                    self._pv_switch(lim, pick[0], pick[1])
+                    return
+                if self._pv_trial_start(lim):
+                    return
             if lim == idx and self._tdp_probe_start(lim):
                 return
             self._tdp_set(lim, "(збережене для цієї гри)" if lim == idx else
@@ -4058,6 +4367,8 @@ class Plugin:
         """FPS просів, а живлення знижено нами — спершу додаємо потужність, а не знижуємо FPS.
         Тихий режим: max_quiet — графіка нижче з наступного запуску, зараз сходинка вгору лише в межах
         м'якої стелі (не запам'ятовуємо); на мінімальній графіці — сходинка вгору й нова пара."""
+        if getattr(self, "pv_trial", None) and self.tdp_cur is not None:
+            return self._pv_trial_fail()             # 1.0.5: проба дешевшого — назад на збережене
         if getattr(self, "tdp_probe", None) and self.tdp_state == "descending" and self.tdp_cur is not None:
             # 0.96: пробний спуск не втримав — живлення назад одразу, незалежно від навантаження GPU (інакше монітор
             # знизив би рівень FPS, а арбітр — графіку). Гаряче — пробу скасовано (живлення веде захист від перегріву)
@@ -4126,8 +4437,9 @@ class Plugin:
                     and self._cpu_bound(g0) and getattr(self.pw, "boost_ok", True):
                 # тихий режим: турбо CPU — лише коли гра впирається в процесор і без нього ціль не тримається
                 self.quiet_turbo = True
-                self.games.setdefault(str(self.appid), {})["quiet_turbo"] = True
-                decky.logger.info("тихий режим: гра впирається в процесор — дозволяю турбо CPU")
+                qg = self.games.setdefault(str(self.appid), {})
+                qg["quiet_turbo"], qg["quiet_turbo_cond"] = True, self._pv_cond()
+                decky.logger.info("тихий режим: гра впирається в процесор — дозволяю турбо CPU (для цих умов)")
                 nxt = self._tdp_up(self.tdp_cur)
             if nxt is None:
                 if q != "off":
@@ -4266,6 +4578,7 @@ class Plugin:
         self._thermal_tick(now)
         if self.tdp_state == "off" or self.phase not in ("locked", "manual"):
             return
+        self._pv_tick(now)                       # 1.0.5: статистика кандидатів живлення
         if now - getattr(self, "tdp_check_t", 0) > 30 and self.tdp_cur is not None:
             # Steam (або гравець у швидкому меню) міг змінити профіль — повертаємо наш рівень
             self.tdp_check_t = now
@@ -4317,6 +4630,9 @@ class Plugin:
             sharp = not self._vrr() and _med is not None and _med < self.base * 0.9
             if self.tdp_bad >= 2 or sharp:      # явне просідання — одразу, інакше два вікна
                 self.tdp_bad = 0
+                if getattr(self, "pv_trial", None):
+                    self._tdp_rescue()               # 1.0.5: проба дешевшого — назад одразу (не частота GPU)
+                    return
                 if not self._gpu_rescue("кадри нерівні" if rough else "FPS просів"):
                     self._tdp_rescue()
             return
@@ -6543,14 +6859,15 @@ class Plugin:
                                    ("замір графіки", save_short, ()),
                                    ("рівень FPS", self._level_session_end, ()),
                                    ("навчання", self._learn_session_end, ()),
+                                   ("статистика живлення", self._pv_end, ()),
                                    ("пам'ять", self._memory_check, ()),
                                    ("дія знижки текстур", self._mem_effect_end, ()),
                                    ("арбітр", self._arb_session_end, ()),
                                    ("падіння", self._crash_check, ()),
                                    ("уроки", self._lessons_end, (switch,)),
+                                   ("boost", self._boost_end, ()),         # 1.0.5: до радника (вати сесії, картка)
                                    ("радник", self._advisor_end, ()),
                                    ("ризик HLX", self._hlx_risk_check, ()),
-                                   ("boost", self._boost_end, ()),
                                    ("екран", self._restore_display, ()),
                                    ("живлення", self._tdp_restore, ()),
                                    ("частота GPU", self._gpu_restore, ()),
@@ -9078,7 +9395,8 @@ class Plugin:
             render = f"{round(w * frac)}x{round(h * frac)}"
         return {"plugin_version": self._plugin_meta()[0], "target": target,
                 **sess.perf_summary(target, sm, getattr(self, "sess_meas", None)), "res": res or None, "render": render,
-                "lim_cap": getattr(self, "sess_lim_cap", None), "thr_evt": getattr(self, "thr_evt", None)}
+                "lim_cap": getattr(self, "sess_lim_cap", None), "thr_evt": getattr(self, "thr_evt", None),
+                "power_note": getattr(self, "pv_note", None) or getattr(self, "boost_note", None)}   # 1.0.5
 
     def _last_game_sum(self, rec, row=None):
         """1.0.4: короткий підсумок гри для картки «Остання гра» (advice_state.json → games → appid → sum):
@@ -9110,7 +9428,10 @@ class Plugin:
             nxt = "текстури нижче (відеопам'ять)"
         if nxt:
             why.append(f"Наступний запуск — {nxt}")
-        return {"t": int(time.time()), "dur": rec.get("dur"), "fps": fps, "target": target,
+        power = getattr(self, "pv_note", None) or getattr(self, "boost_note", None)   # 1.0.5: живлення / турбо
+        if power:
+            decky.logger.info(f"остання гра {self.appid}: {power}")
+        return {"t": int(time.time()), "dur": rec.get("dur"), "fps": fps, "target": target, "power": power,
                 "low1": rec.get("fps_low1"), "held_pct": rec.get("held_pct"),
                 "soc_w": rec.get("soc_w"), "sys_w": (row or {}).get("sys"),
                 "gtt_peak": rec.get("gtt_peak"), "gtt_total_gb": round(g[1] / 2 ** 30, 1) if g else None,

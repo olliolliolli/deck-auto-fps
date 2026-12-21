@@ -48,6 +48,13 @@ describe("LastGameCard", () => {
     expect(r2.container.textContent).toBe("");
   });
 
+  it("1.0.5: рядок про живлення — скільки ват заощаджено / чому турбо вимкнено", () => {
+    render(<LastGameCard lg={{ fps: 40, target: 40, why: [], power: "Турбо CPU вимкнено: без нього ліміт тримається, а APU споживає на 3.2 Вт менше" }} />);
+    expect(screen.getByTestId("last-game-power").textContent).toMatch(/Турбо CPU вимкнено/);
+    const r2 = render(<LastGameCard lg={{ power: "Живлення: Збалансований замість Продуктивний — APU на 2.0 Вт менше" }} />);
+    expect(r2.container.querySelector('[data-testid="last-game-power"]')?.textContent).toMatch(/2.0 Вт менше/);
+  });
+
   it("ціль трималась — без жовтого знака, щонайбільше 2 рядки пояснення", () => {
     render(<LastGameCard lg={{ fps: 40, target: 40, why: ["Ціль 40 FPS трималась 96% часу", "a", "b"] }} />);
     expect(screen.queryByText(/⚠/)).toBeNull();
