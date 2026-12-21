@@ -2428,25 +2428,42 @@ SKIP_GTT = 0.85          # …відеопам'ять не вище (тиск п
 SKIP_GAIN = 1.03         # стрибок «допоміг», якщо виміряний FPS зріс щонайменше в стільки разів
 
 
+WEAK_KEYS = ("postprocess", "motionblur", "bloom", "lensflare", "depthoffield", "filmgrain", "chromatic", "vignette")
+
+
 def step_weak(ladder, i):
-    """Сходинка i+1 майже не легша за i: відрізняється щонайбільше одним параметром (або нічим — еквівалентні: правила
-    рушія вже вимкнули те, чим вони відрізнялись)."""
+    """Сходинка i+1 майже не легша за i: нічим не відрізняється (правила рушія вже вимкнули те, чим вони відрізнялись) або
+    лише ОДНИМ явно слабким параметром на один рівень (PostProcess тощо — WEAK_KEYS). Рев'ю H4: роздільність / масштаб
+    рендеру / режим апскейлера (ratio, scale, ResolutionQuality) — ніколи не «слабкі», навіть одним ключем."""
     if not ladder or i + 1 >= len(ladder):
         return False
     a, b = ladder[i], ladder[i + 1]
-    return sum(1 for k in set(a) | set(b) if str(a.get(k)) != str(b.get(k))) <= 1
+    diff = [k for k in set(a) | set(b) if str(a.get(k)) != str(b.get(k))]
+    if not diff:
+        return True
+    if len(diff) > 1:
+        return False
+    k = diff[0]
+    name = re.sub(r"[^a-z]", "", k.lower())
+    if not any(w in name for w in WEAK_KEYS):
+        return False
+    try:
+        return abs(int(float(a.get(k))) - int(float(b.get(k)))) == 1
+    except (TypeError, ValueError):
+        return False
 
 
 def skip_ok(entry, last, lvl, n, mv, m, target):
     """Усі умови пропуску: виміряний дефіцит > 15 % (вердикт fail за ≥ MEAS_MIN_S чистої гри), упор у GPU, живлення на
     дозволеній стелі, без тиску пам'яті, перегріву, власного нижчого ліміту й одночасної зміни роздільності."""
-    if mv != "fail" or m is None or m > target * SKIP_DEFICIT or entry.get("no_skip") or lvl + 2 > n - 1:
-        return False
+    if mv != "fail" or m is None or m >= target * SKIP_DEFICIT or entry.get("no_skip") or lvl + 2 > n - 1:
+        return False                                 # дефіцит строго > 15 %
     if not last or last.get("level") != lvl or last.get("lim") or last.get("hot") or last.get("res_chg"):
         return False
-    if last.get("pw_top") is not True or float(last.get("gtt") or 0) >= SKIP_GTT:
+    # рев'ю: лише актуальні докази цього заміру — живлення на стелі, GTT заміряно й нижче межі, GPU завантажений зараз
+    if last.get("pw_top") is not True or last.get("gtt") is None or float(last["gtt"]) >= SKIP_GTT:
         return False
-    return entry.get("bound") == "gpu" or float(last.get("gpu") or 0) >= SKIP_GPU
+    return float(last.get("gpu") or 0) >= SKIP_GPU
 
 
 def decide(entry, target, n, floor=0, quiet=False):
@@ -2584,9 +2601,10 @@ def decide(entry, target, n, floor=0, quiet=False):
     sk = entry.get("skip_from") if isinstance(entry.get("skip_from"), dict) else None
     if sk and int(sk.get("to", -1)) == lvl and fresh and shown is not None:
         entry.pop("skip_from", None)
-        if shown <= float(sk.get("m") or 0) * SKIP_GAIN:
+        if shown < float(sk.get("m") or 0) * SKIP_GAIN:
             # стрибок не дав FPS (або погіршив): графіка тут не допомагає — назад на попередню перевірену сходинку
-            back = int(sk["from"])
+            # (не вище за налаштування гравця)
+            back = max(int(sk["from"]), min(int(floor or 0), n - 1))
             entry.update(level=back, converged=True, no_skip=True)
             return back, (f"Стрибок на дві сходинки не додав FPS (≈{float(sk.get('m') or 0):.0f} → ≈{shown:.0f} при цілі "
                           f"{target}) — графіка тут не допомагає, повертаю сходинку {back + 1}/{n}")

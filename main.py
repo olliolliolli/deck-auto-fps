@@ -967,6 +967,7 @@ class Plugin:
         self.boost_note = None    # 1.0.5: рішення про турбо CPU цієї сесії (журнал, картка)
         self.boost_win = []       # 1.0.5: вікна гри для A/B турбо в ручному режимі
         self.low_win, self.low_trial, self.low_t0, self.low_note = [], None, 0.0, None   # 1.0.6: нижча ціль
+        self.low_up, self.low_up_decided, self.low_base_seen, self.low_last_logged = None, False, 0, False
         self.pv_checked = set()
         self.tm_log_t = 0.0
         self.ttm_t = self.hb_t = 0.0
@@ -2973,7 +2974,8 @@ class Plugin:
             return                                   # GTT не читається — нема з чим порівнювати
         dur = time.time() - float(self.game_started or 0)
         started = int(self.game_started or 0)
-        dropped = bool(getattr(self, "gtt_hit", False) or getattr(self, "mem_dropped_now", False))
+        # рев'ю: перевірка дії — лише коли знижку справді записано (mem_next), не саме спрацювання порога GTT
+        dropped = bool(getattr(self, "mem_next", False) or getattr(self, "mem_dropped_now", False))
         live = int(self._live_s())
         to90 = (getattr(self, "gtt_reach", None) or {}).get("0.9")
         res = {}
@@ -3171,7 +3173,7 @@ class Plugin:
             if frac >= thr and str(thr) not in reach:
                 reach[str(thr)] = int(live)
         last = float(getattr(self, "gtt_st_t", 0.0) or 0.0)
-        if frac >= 0.90 and last and 0 < now - last <= 10:
+        if frac >= 0.90 and last and 0 < now - last <= 10 and not getattr(self, "hung", False):
             self.gtt_hi_s = float(getattr(self, "gtt_hi_s", 0.0) or 0.0) + (now - last)
         self.gtt_st_t = now
         self.gtt_rate_hist = [x for x in (getattr(self, "gtt_rate_hist", None) or []) if now - x[0] <= self.GTT_RATE_S] \
@@ -3293,7 +3295,7 @@ class Plugin:
             e["mem_ok"] = 0
             info["noop"] = bool(e.get("mem_noop"))
             state = self._mem_state(e)
-            if old >= self.GTT_MAX_DROP or state in ("floor", "not_applied"):
+            if old >= self.GTT_MAX_DROP or state in ("floor", "not_applied", "noop"):
                 # 1.0.6: далі знижувати марно — текстури вже на безпечному мінімумі / знижка не застосовується
                 info["exhausted"] = state or "max"
                 e["mem_exhausted"] = {"t": t, "why": info["exhausted"], "drop": old}
@@ -3315,6 +3317,9 @@ class Plugin:
             decky.logger.info(f"відеопам'ять: далі текстури не знижую — {self.MEM_EXHAUSTED.get(ex, ex)}")
         if ex in ("floor", "max"):
             nxt = ("Текстури вже знижено до безпечного мінімуму — далі знижувати марно. Знизь у грі роздільність рендеру "
+                   "або увімкни апскейлер")
+        elif ex == "noop":
+            nxt = ("Налаштувань текстур, які AutoFPS може знизити, у цій грі немає — знизь у грі роздільність рендеру "
                    "або увімкни апскейлер")
         elif ex == "not_applied":
             nxt = ("Знижка текстур у грі не застосувалась (гра, схоже, перезаписує налаштування) — знизь текстури в меню "
@@ -5973,8 +5978,9 @@ class Plugin:
         ring = [x for x in (getattr(self, "ctx_ring", None) or []) if now - x["t"] <= self.CTX_S]
         if not ring or now - ring[-1]["t"] >= 1.0:
             e = getattr(self, "energy_last", None) or {}
-            psi = self._psi_full_s() if not ring or now - ring[-1]["t"] >= 2.0 or ring[-1].get("psi") is None \
-                else ring[-1]["psi"]
+            if now - float(getattr(self, "psi_t", 0.0) or 0.0) >= 2.0 or not ring:
+                self.psi_t, self.psi_v = now, self._psi_full_s()      # рев'ю: справжнє читання — не копія попереднього
+            psi = getattr(self, "psi_v", None)
             ring.append({"t": now, "gtt": float(getattr(self, "gtt_frac", 0.0) or 0.0), "psi": psi,
                          "pwr": e.get("throttle") == "power" and now - float(e.get("t", 0) or 0) <= 10})
         self.ctx_ring = ring
@@ -6017,7 +6023,7 @@ class Plugin:
         cls = {k: int(v) for k, v in (getattr(self, "spike_cls", None) or {}).items() if v}
         n = sum(cls.values())
         dom = max(cls, key=cls.get) if cls else None
-        if not (n >= 5 and dom and dom != "unknown" and cls[dom] * 2 >= n):
+        if not (n >= 5 and dom and dom != "unknown" and cls[dom] * 2 > n):      # нічия — без «переважно»
             dom = None
         return cls, dom, n
 
@@ -6035,7 +6041,7 @@ class Plugin:
         # 1.0.6: лише недавнє — класи ривків за SM_KEEP_S і GTT за кільцевим буфером (CTX_S); старий пік сесії (а
         # з ним і давні ривки) пізніших ривків уже не пояснює
         now = time.time()
-        recent = [c for t, c in (getattr(self, "spike_log", None) or []) if now - t <= self.SM_KEEP_S]
+        recent = [c for t, c in (getattr(self, "spike_log", None) or []) if now - t <= self.CTX_S]   # рев'ю: недавні
         spk, spk_mem = len(recent), sum(1 for c in recent if c == "mem")
         ev, ev_mem = int(st.get("events") or 0), int(st.get("events_mem") or 0)
         ring = [x["gtt"] for x in (getattr(self, "ctx_ring", None) or []) if now - x["t"] <= self.CTX_S]
@@ -7456,6 +7462,8 @@ class Plugin:
                     self.phase, self.message = "manual", f"VRR: до {base} FPS, частота екрана йде за грою"
                 elif self.mult > 1:
                     self.phase, self.message = "manual", f"Вручну: {self.base} FPS гри (з генерацією ×{self.mult} на екрані {self.base * self.mult})"
+                elif base != int(mode):
+                    self.phase, self.message = "manual", f"Нижча ціль: {base} FPS (ліміт гри {mode} не тримається)"
                 else:
                     self.phase, self.message = "manual", f"Вручну: {base} FPS"
                 self._apply()
@@ -7464,6 +7472,8 @@ class Plugin:
                 if vrr:
                     self._notify(f"AutoFPS: VRR до {base} FPS",
                                  "Без жорсткого ліміту: екран підлаштовується під FPS гри, картинка плавна")
+                elif base != int(mode):
+                    decky.logger.info(f"нижча ціль: діє {base} FPS замість {mode}")
                 elif getattr(self, "limit_live", None) is not False or not getattr(self, "limit_note", ""):
                     self._notify(f"AutoFPS: {base} FPS", "Фіксований рівень, вибраний вручну" +
                                  (" — через обмежувач MAKO" if self._use_mako_cap() else ""))
@@ -7643,53 +7653,100 @@ class Plugin:
             return
         ws = window_stats(vals)
         self._sess_meas_add(ws["avg"], self._tm_cap())
-        self.low_win = (getattr(self, "low_win", None) or [])[-359:] + [
-            (now, ws["avg"], sum(gpus) / len(gpus) if gpus else None)]   # 1.0.6: адаптивна нижча ціль
+        if not (getattr(self, "hot", False) or self._probe_active()):    # 1.0.6: адаптивна нижча ціль
+            self.low_win = (getattr(self, "low_win", None) or [])[-359:] + [
+                (now, ws["avg"], sum(gpus) / len(gpus) if gpus else None)]
         if getattr(self, "boost_variant", None):
             # рев'ю H8: оцінка A/B турбо в ручному режимі — ті самі 10-с вікна гри (sess_win тут не ведеться: він про
             # рівень FPS «Авто»)
             self.boost_win = (getattr(self, "boost_win", None) or [])[-719:] + [(ws["avg"], ws["p5"], None)]
 
-    # 1.0.6: адаптивна нижча ціль — ОПЦІЙНО для гри з фіксованим лімітом («40, дозволити до 35»). Гра після доступних
-    # корекцій (графіка на мінімумі / підібрана, живлення на стелі) стійко не тримає ліміт — наступна дозволена сходинка
-    # ліміту; запам'ятовуємо лише коли на ній ціль справді тримається рівно; запас з'явився — назад угору (гістерезис)
+    # 1.0.6: адаптивна нижча ціль — ОПЦІЙНО для гри з фіксованим лімітом («40, дозволити до 35»). Дозвіл і результат —
+    # окремо для джерела живлення й самого ліміту (games.json low → "bat:40" → {floor, base, up}). Гра після доступних
+    # корекцій (графіка підібрана / на мінімумі, живлення на стелі) стійко не тримає ліміт — наступна дозволена сходинка;
+    # запам'ятовуємо лише коли там кадри справді рівні («good»); назад угору — контрольна проба ліміту гравця раз на кілька
+    # сесій. Під час підбору графіки — завжди ліміт гравця (заміри щодо нормальної цілі, без «упору у власний ліміт»)
     LOW_STEPS = (36, 35, 32, 30)
     LOW_WIN = 12            # вікна по 10 с: 2 хв чистої гри для рішення
+    LOW_STAB_S = 20         # після зміни ліміту вікна — лише через стільки секунд (перехідне)
     LOW_MISS = 0.5          # менше стількох вікон ≥ 95 % ліміту — «стійко не тримає»
     LOW_HELD = 0.85         # на нижчій цілі: ≥ стількох вікон ≥ 95 % — тримає
-    LOW_UP_EST = 1.05       # назад угору: оцінка запасу ≥ стільки від початкового ліміту…
-    LOW_UP_S = 300          # …за ≥ стільки секунд чистої гри сесії
+    LOW_TRIAL_MAX_S = 300   # проба без підтвердження довше (кадри нерівні) — назад
+    LOW_UP_EVERY, LOW_UP_DAYS = 3, 2   # контрольна проба ліміту гравця — раз на стільки сесій / днів (×n після невдалих)
+
+    def _low_key(self, fixed, ac=None):
+        ac = bool(getattr(self, "ac", False)) if ac is None else bool(ac)
+        return f"{'ac' if ac else 'bat'}:{int(fixed)}"
+
+    def _low_cfg(self, fixed, appid=None, ac=None, create=False):
+        """Дозвіл і результат нижчої цілі для цього ліміту й джерела живлення (або None / новий словник)."""
+        a = str(appid or getattr(self, "appid", "") or "")
+        g = (self.games.setdefault(a, {}) if create else (getattr(self, "games", None) or {}).get(a)) or {}
+        low = g.setdefault("low", {}) if create else g.get("low")
+        if not isinstance(low, dict):
+            return None
+        k = self._low_key(fixed, ac)
+        return low.setdefault(k, {}) if create else (low.get(k) if isinstance(low.get(k), dict) else None)
 
     def _low_opts(self, target, appid=None):
-        """Дозволені нижчі сходинки ліміту для цілі target: нижче цілі, з MAKO — вихід у межах VRR екрана (48–max Гц)."""
+        """Дозволені нижчі сходинки ліміту для цілі target: нижче цілі; з MAKO — вихід у межах VRR екрана (нижня й
+        верхня межі); телевізор без VRR — лише рівні дільники частоти."""
         try:
             target = int(target)
         except (TypeError, ValueError):
             return []
+        dev = getattr(self, "device", None) or {}
         m = max(1, int(getattr(self, "sfg", 0) or 0)) if not appid or str(appid) == str(self.appid or "") else 1
-        lo = ((getattr(self, "device", None) or {}).get("vrr_range") or [48])[0]
-        hz = int((getattr(self, "device", None) or {}).get("max_hz") or 120)
-        return [x for x in self.LOW_STEPS if x < target and x * m <= hz and (m < 2 or x * m >= lo)]
+        lo, hi = (list(dev.get("vrr_range") or [48, int(dev.get("max_hz") or 120)]) + [None])[:2]
+        hz = min(int(dev.get("max_hz") or 120), int(hi or dev.get("max_hz") or 120))
+        out = [x for x in self.LOW_STEPS if x < target and x * m <= hz and (m < 2 or x * m >= lo)]
+        if dev.get("tv") and not dev.get("vrr"):
+            try:
+                out = [x for x in out if x in self._tv_bases()]
+            except Exception:  # noqa: BLE001
+                out = []
+        return out
+
+    def _low_ok(self, fixed, x):
+        cfg = self._low_cfg(fixed)
+        try:
+            return bool(cfg and cfg.get("floor") and int(cfg["floor"]) <= int(x) < int(fixed)
+                        and int(x) in self._low_opts(fixed))
+        except (TypeError, ValueError):
+            return False
 
     def _low_base(self, fixed):
-        """Ліміт, що діє: проба нижчої сходинки в цій сесії, або збережена нижча (не нижче дозволеної межі), або ліміт гравця."""
+        """Ліміт, що діє: під час підбору графіки — ліміт гравця; проба нижчої сходинки (лише якщо дозвіл чинний для цього
+        ліміту й джерела живлення); контрольна проба ліміту гравця; збережена нижча; інакше ліміт гравця."""
+        fixed = int(fixed)
+        if getattr(self, "tuning", False):
+            return fixed                             # рев'ю H5: підбір графіки — щодо нормальної цілі
         tr = getattr(self, "low_trial", None)
-        if tr and int(tr.get("fixed") or 0) == int(fixed):
+        if tr and (tr.get("key") != self._low_key(fixed) or not self._low_ok(fixed, tr["to"])):
+            self.low_trial = None                    # рев'ю H1/H2: дозвіл відкликано / інший ліміт — проба недійсна
+            tr = None
+        if tr:
             return int(tr["to"])
-        g = (getattr(self, "games", None) or {}).get(str(self.appid)) or {}
-        fl, lb = g.get("low_floor"), g.get("low_base")
-        try:
-            if fl and lb and int(fl) <= int(lb) < int(fixed) and int(lb) in self._low_opts(fixed):
-                return int(lb)
-        except (TypeError, ValueError):
-            pass
-        return int(fixed)
+        cfg = self._low_cfg(fixed)
+        lb = (cfg or {}).get("base")
+        if not lb or not self._low_ok(fixed, lb):
+            return fixed
+        up = getattr(self, "low_up", None)
+        if up is None and not getattr(self, "low_up_decided", False):
+            self.low_up_decided = True
+            m = cfg.get("up") if isinstance(cfg.get("up"), dict) else None
+            if m and C.mark_due(m, self._sess_n(), time.time(), self.LOW_UP_EVERY, self.LOW_UP_DAYS):
+                self.low_up = up = {"key": self._low_key(fixed), "fixed": fixed}
+                decky.logger.info(f"нижча ціль: контрольна проба ліміту гравця {fixed} (зараз {lb})")
+        if up and up.get("key") == self._low_key(fixed):
+            return fixed                             # рев'ю H3: контрольна проба ліміту гравця
+        return int(lb)
 
     def _low_exhausted(self):
-        """Доступні корекції вичерпано: графіка підібрана / на мінімумі / не впливає (або автопідбір вимкнено) і живлення
-        на стелі (або ним не керуємо); не під час проби живлення, перегріву, завмирання."""
-        if getattr(self, "hung", False) or getattr(self, "hot", False) or getattr(self, "pv_trial", None) \
-                or getattr(self, "tuning", False):
+        """Доступні корекції вичерпано: графіка підібрана / на мінімумі / не впливає (або автопідбір вимкнено) і живлення на
+        фактичній дозволеній стелі (або ним не керуємо); не під час проб живлення / частоти GPU, перегріву, завмирання."""
+        if getattr(self, "hung", False) or getattr(self, "hot", False) or getattr(self, "tuning", False) \
+                or self._probe_active() or getattr(self, "pv_trial_wait", None) is not None:
             return False
         te = self._tune_entry() or {}
         if self.settings.get("autotune", True) and te.get("applied_level") is not None:
@@ -7697,7 +7754,7 @@ class Plugin:
             if not (te.get("converged") or te.get("ineffective") or te.get("parked")
                     or int(te.get("applied_level") or 0) >= steps - 1):
                 return False
-        if getattr(self, "tdp_state", "off") not in ("off", "max"):
+        if getattr(self, "tdp_state", "off") != "off":
             try:
                 if self.tdp_cur is None or int(self.tdp_cur) < int(self._tdp_top()):
                     return False
@@ -7705,88 +7762,130 @@ class Plugin:
                 return False
         return True
 
+    def _low_windows(self):
+        """Вікна саме поточної бази після стабілізації (рев'ю: не змішувати бази, перегрів, проби)."""
+        t0 = float(getattr(self, "low_t0", 0.0) or 0.0) + self.LOW_STAB_S
+        return [x for x in (getattr(self, "low_win", None) or []) if x[0] >= t0]
+
+    def _low_set_t0(self, now, why=""):
+        self.low_t0 = now
+        if why:
+            decky.logger.info(f"нижча ціль: {why}")
+
     def _low_tick(self, now, fixed):
         """Раз на 10-с вікно ручного режиму: рішення про нижчу сходинку ліміту (лише з дозволу гравця)."""
-        g = (getattr(self, "games", None) or {}).get(str(self.appid)) or {}
-        if not g.get("low_floor"):
+        if getattr(self, "tuning", False):
             return
-        win = [x for x in (getattr(self, "low_win", None) or []) if x[0] >= float(getattr(self, "low_t0", 0.0) or 0.0)]
+        cfg = self._low_cfg(fixed)
+        if not cfg or not cfg.get("floor"):
+            return
+        base = int(self.base or fixed)
+        if base != int(getattr(self, "low_base_seen", 0) or 0):
+            self.low_base_seen = base                # база змінилась — вікна з нуля
+            self._low_set_t0(now)
+            return
+        win = self._low_windows()
         if len(win) < self.LOW_WIN or now - float(getattr(self, "low_chk_t", 0.0) or 0.0) < 10:
             return
         self.low_chk_t = now
         last = win[-self.LOW_WIN:]
-        base = int(self.base or fixed)
         held = sum(1 for _t, a, _g in last if a >= base * 0.95) / len(last)
         avg = sum(a for _t, a, _g in last) / len(last)
+        st = self._smooth(max(float(getattr(self, "low_t0", 0.0) or 0.0) + self.LOW_STAB_S, now - 600))
+        v = C.smooth_verdict(st, base, strict=self._fg_strict(base), min_secs=self.SM_MIN_S, mako=self._mako2())
+        up = getattr(self, "low_up", None)
+        if up and base == int(fixed):
+            if held >= self.LOW_HELD and avg >= base * 0.97 and v == "good":
+                cfg.pop("base", None)
+                cfg.pop("up", None)
+                self.low_up = None
+                self.low_note = f"Контрольна проба: {fixed} FPS знову тримається рівно — повертаю ліміт {fixed}"
+                decky.logger.info(f"нижча ціль: {self.low_note}")
+                self._save_games_bg()
+            elif held < self.LOW_MISS or v == "bad" \
+                    or now - float(getattr(self, "low_t0", 0.0) or 0.0) > self.LOW_TRIAL_MAX_S:
+                m = cfg.get("up") if isinstance(cfg.get("up"), dict) else {}
+                cfg["up"] = {"t": int(time.time()), "s": self._sess_n(),
+                             "n": min(C.MARK_MAX_MULT, int(m.get("n") or 1) + 1)}
+                self.low_up = None
+                self.low_note = f"Контрольна проба: {fixed} FPS досі не тримається — лишаю {cfg.get('base')}"
+                decky.logger.info(f"нижча ціль: {self.low_note}")
+                self._save_games_bg()
+            return
         tr = getattr(self, "low_trial", None)
         if tr:
-            st = self._smooth(float(tr["t0"]))
-            v = C.smooth_verdict(st, base, strict=self._fg_strict(base), min_secs=self.SM_MIN_S, mako=self._mako2())
-            if held >= self.LOW_HELD and avg >= base * 0.97 and v not in (None, "bad"):
+            # рев'ю: зберігаємо лише «good» (не «mid»); стабільно нерівні кадри / задовго без підтвердження — назад
+            if held >= self.LOW_HELD and avg >= base * 0.97 and v == "good":
                 self.low_trial = None
-                self.games.setdefault(str(self.appid), {})["low_base"] = base
+                self.low_up_decided = True           # контрольна проба — не в цій самій сесії
+                cfg["base"] = base
+                cfg["up"] = {"t": int(time.time()), "s": self._sess_n(), "n": 1}
                 self.low_note = (f"Ліміт {base} замість {fixed}: {fixed} гра не тримала навіть після підбору графіки й "
                                  f"живлення, а {base} тримає рівно")
                 decky.logger.info(f"нижча ціль: {self.low_note} — запам'ятав")
                 self._save_games_bg()
                 return
+            if held >= self.LOW_HELD and v != "bad" and now - float(tr["t0"]) < self.LOW_TRIAL_MAX_S:
+                return                               # плавність ще не «good» — чекаємо (обмежено)
             if held >= self.LOW_HELD:
-                return                               # плавність ще не заміряна — чекаємо
+                self.low_trial = None
+                self.low_note = f"Пробував ліміт {base} — кадри нерівні, повертаю {tr.get('from', fixed)}"
+                decky.logger.info(f"нижча ціль: {self.low_note}")
+                return
         if held >= self.LOW_MISS or avg >= base * 0.95 or not self._low_exhausted():
             return
-        nxt = max([x for x in self._low_opts(fixed) if x < base and x >= int(g["low_floor"])] or [0])
+        nxt = max([x for x in self._low_opts(fixed) if x < base and self._low_ok(fixed, x)] or [0])
         if not nxt:
             if not getattr(self, "low_last_logged", False):
                 self.low_last_logged = True
-                decky.logger.info(f"нижча ціль: {base} не тримається, а нижче дозволеної межі {g['low_floor']} не йду")
+                decky.logger.info(f"нижча ціль: {base} не тримається, а нижче дозволеної межі {cfg['floor']} не йду")
             return
-        self.low_trial = {"fixed": int(fixed), "to": nxt, "t0": now}
-        self.low_t0 = now
+        self.low_trial = {"key": self._low_key(fixed), "to": nxt, "from": base, "t0": now}
         decky.logger.info(f"нижча ціль: {base} FPS стійко не тримається ({held:.0%} вікон, середнє {avg:.1f}) після "
-                          f"підбору графіки й живлення — пробую {nxt} (дозволено до {g['low_floor']})")
+                          f"підбору графіки й живлення — пробую {nxt} (дозволено до {cfg['floor']})")
         self.low_note = f"Пробую ліміт {nxt}: {base} гра стійко не тримала"
 
     def _low_session_end(self):
-        """Кінець гри: запас на нижчій збереженій цілі — з наступного запуску знову ліміт гравця (гістерезис: оцінка запасу
-        ≥ LOW_UP_EST від початкового ліміту за ≥ LOW_UP_S с чистої гри, GPU не впритул)."""
-        g = (getattr(self, "games", None) or {}).get(str(getattr(self, "appid", "") or "")) or {}
-        lb, mode = g.get("low_base"), self._mode() if getattr(self, "appid", None) else "auto"
-        self.low_trial = None
-        if not lb or not str(mode).isdigit() or int(self.base or 0) != int(lb):
-            return
-        win = [x for x in (getattr(self, "low_win", None) or []) if x[2] is not None]
-        if len(win) * 10 < self.LOW_UP_S:
-            return
-        avg = sum(a for _t, a, _g in win) / len(win)
-        gpu = percentile([g_ for _t, _a, g_ in win], 0.5)
-        est = avg * min(1.4, 97.0 / max(gpu, 60.0)) if avg >= int(lb) * 0.95 else avg
-        if est >= int(mode) * self.LOW_UP_EST:
-            g.pop("low_base", None)
-            self.low_note = f"Запас з'явився (≈{est:.0f} FPS) — з наступного запуску знову ліміт {mode}"
-            decky.logger.info(f"нижча ціль: {self.low_note}")
-            self._save_games_bg()
+        """Кінець гри: проби нижчої цілі / ліміту гравця — лише в межах сесії."""
+        self.low_trial, self.low_up, self.low_up_decided = None, None, False
 
-    async def set_game_low_floor(self, appid, floor=None):
-        """1.0.6: «дозволити нижче до N» для гри з фіксованим лімітом (games.json low_floor); None — вимкнено."""
+    async def set_game_low_floor(self, appid, floor=None, ac=None):
+        """1.0.6: «дозволити нижче до N» для гри зі СВОЇМ фіксованим лімітом — для поточного (або вказаного) джерела живлення
+        й саме цього ліміту; None — вимкнено. Рев'ю H1: несумісна активна проба одразу скасовується."""
         a = str(appid or "")
         if not a or a == "0":
             return False
-        g = self.games.setdefault(a, {})
+        ac = bool(getattr(self, "ac", False)) if ac is None else bool(ac)
+        g = self.games.get(a) if isinstance(self.games.get(a), dict) else None
+        mode, src = C.limit_mode(self.settings, g, ac)
+        if src != "game" or not str(mode).isdigit():
+            return False                             # лише свій фіксований ліміт гри
+        fixed = int(mode)
         if floor in (None, "", 0, "0"):
-            g.pop("low_floor", None)
-            g.pop("low_base", None)
+            cfg = self._low_cfg(fixed, a, ac)
+            if cfg is not None:
+                self.games[a]["low"].pop(self._low_key(fixed, ac), None)
         else:
             try:
                 f = int(floor)
             except (TypeError, ValueError):
                 return False
-            if f not in self.LOW_STEPS:
+            if f not in self.LOW_STEPS or f >= fixed:
                 return False
-            g["low_floor"] = f
-            if g.get("low_base") and int(g["low_base"]) < f:
-                g.pop("low_base", None)
+            cfg = self._low_cfg(fixed, a, ac, create=True)
+            cfg["floor"] = f
+            if cfg.get("base") and int(cfg["base"]) < f:
+                cfg.pop("base", None)
+        if a == str(self.appid or "") and ac == bool(getattr(self, "ac", False)):
+            tr = getattr(self, "low_trial", None)
+            if tr and not self._low_ok(fixed, tr["to"]):
+                self.low_trial = None
+                self.low_note = None
+            self._low_set_t0(time.time())
         self._save_games_bg()
-        decky.logger.info(f"нижча ціль гри {a}: {('до ' + str(g['low_floor'])) if g.get('low_floor') else 'вимкнено'}")
+        cfg = self._low_cfg(fixed, a, ac)
+        decky.logger.info(f"нижча ціль гри {a} ({'зарядка' if ac else 'батарея'}, {fixed}): "
+                          f"{('до ' + str(cfg['floor'])) if cfg and cfg.get('floor') else 'вимкнено'}")
         return True
 
     def _parked_session_end(self):
@@ -8173,9 +8272,11 @@ class Plugin:
             out[f"all_{k}"] = C.limit_all(self.settings, a)
         out["now"], out["src"] = out["ac" if ac else "bat"], out["ac_src" if ac else "bat_src"]
         # 1.0.6: адаптивна нижча ціль (лише для фіксованого ліміту гри)
-        out["low_floor"] = (g or {}).get("low_floor")
-        out["low_base"] = (g or {}).get("low_base")
-        out["low_opts"] = self._low_opts(out["now"], prof_app) if str(out["now"]).isdigit() else []
+        cfg = self._low_cfg(out["now"], prof_app) if out["src"] == "game" and str(out["now"]).isdigit() else None
+        out["low_floor"] = (cfg or {}).get("floor")
+        out["low_base"] = (cfg or {}).get("base")
+        out["low_opts"] = self._low_opts(out["now"], prof_app) if out["src"] == "game" and str(out["now"]).isdigit() \
+            else []
         return out
 
     async def _get_status(self, appid=None):
@@ -9103,6 +9204,11 @@ class Plugin:
             return False
         self._uninstall_undo()
         key = C.LIMIT_KEYS[bool(ac)]
+        low = (self.games.get(a) or {}).get("low") if isinstance(self.games.get(a), dict) else None
+        if isinstance(low, dict):                # 1.0.6 (рев'ю H2): нижча ціль — лише для того ліміту, для якого дозволена
+            pre = "ac:" if ac else "bat:"
+            for k in [k for k in low if k.startswith(pre) and k != f"{pre}{own}"]:
+                low.pop(k, None)
         if own is None:
             g = self.games.get(a)
             if isinstance(g, dict):
@@ -9866,7 +9972,7 @@ class Plugin:
                 **sess.perf_summary(target, sm, getattr(self, "sess_meas", None)), "res": res or None, "render": render,
                 "lim_cap": getattr(self, "sess_lim_cap", None), "thr_evt": getattr(self, "thr_evt", None),
                 "power_note": getattr(self, "pv_note", None) or getattr(self, "boost_note", None),   # 1.0.5
-                "spikes_by": self._spike_summary()[0], "spike_cause": self._spike_summary()[1],     # 1.0.6
+                **dict(zip(("spikes_by", "spike_cause"), self._spike_summary()[:2])),              # 1.0.6
                 "gtt": self._gtt_session(), "low_note": getattr(self, "low_note", None)}
 
     def _last_game_sum(self, rec, row=None):

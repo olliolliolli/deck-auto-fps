@@ -120,6 +120,20 @@ def skip_entry(**last):
 
 
 class SkipWeakStep(unittest.TestCase):
+    def test_render_scale_never_weak(self):
+        """Рев'ю H4: роздільність / масштаб рендеру / режим апскейлера — не «слабка» сходинка, навіть одним ключем."""
+        self.assertFalse(AT.step_weak([{"ratio": "1.50"}, {"ratio": "1.70"}, {"ratio": "2.00"}], 0))
+        self.assertFalse(AT.step_weak([{"sg.ResolutionQuality": "67"}, {"sg.ResolutionQuality": "59"}], 0))
+        self.assertFalse(AT.step_weak([{"scale": "80"}, {"scale": "70"}], 0))
+        self.assertFalse(AT.step_weak([{"sg.ShadowQuality": "3"}, {"sg.ShadowQuality": "2"}], 0))
+        self.assertFalse(AT.step_weak([{"sg.PostProcessQuality": "3"}, {"sg.PostProcessQuality": "1"}], 0))
+        self.assertTrue(AT.step_weak([{"sg.PostProcessQuality": "3"}, {"sg.PostProcessQuality": "2"}], 0))
+        self.assertTrue(AT.step_weak([{"a": "1"}, {"a": "1"}], 0))      # рівноцінні
+        e = skip_entry()
+        e["ladder_vals"] = AT.pack_ladder([{"ratio": "1.50"}, {"ratio": "1.70"}, {"ratio": "2.00"}, {"ratio": "3.00"}])
+        self.assertEqual(AT.decide(e, 40, 4)[0], 1)
+
+
     def test_romeo_postprocess_only_step_skipped(self):
         e = skip_entry()
         lvl, note = AT.decide(e, 40, 4)
@@ -135,8 +149,12 @@ class SkipWeakStep(unittest.TestCase):
             lvl, _ = AT.decide(e, 40, 4)
             self.assertLessEqual(lvl, 1, bad)
         e = skip_entry(gpu=70)
-        e.pop("bound")
-        self.assertEqual(AT.decide(e, 40, 4)[0], 1)              # упор у GPU не підтверджено
+        self.assertEqual(AT.decide(e, 40, 4)[0], 1)              # старий bound=gpu, а GPU зараз 70 % — ні
+        e = skip_entry()
+        e["last"].pop("gtt")
+        self.assertEqual(AT.decide(e, 40, 4)[0], 1)              # GTT не заміряно — ні
+        e = skip_entry(m=34.0)
+        self.assertEqual(AT.decide(e, 40, 4)[0], 1)              # рівно 15 % — ще не «понад 15 %»
 
     def test_strong_step_not_skipped(self):
         e = skip_entry(level=1)
@@ -186,8 +204,11 @@ class LowTarget(unittest.TestCase):
         p.settings = dict(main.DEFAULT_SETTINGS, quality_target="40")
         p.device = {"id": "legion_go_s", "max_hz": 120, "vrr_range": [48, 120], "quality_target": 40,
                     "tiers": [30, 40, 60]}
-        p.games = {APP: {"low_floor": floor}} if floor else {APP: {}}
-        p.phase, p.tdp_state, p.tuning, p.hot, p.hung = "manual", "off", False, False, False
+        g = {"limit_bat": "40"}
+        if floor:
+            g["low"] = {"bat:40": {"floor": floor}}
+        p.games = {APP: g}
+        p.ac, p.phase, p.tdp_state, p.tuning, p.hot, p.hung = False, "manual", "off", False, False, False
         p._just_resumed = lambda now: False
         p._vrr = lambda: False
         p._qgame = lambda: None
@@ -196,25 +217,73 @@ class LowTarget(unittest.TestCase):
         p._save_games_bg = quiet
         return p
 
-    def play(self, p, fps, n=12, t0=1000.0, gpu=95.0):
+    def cfg(self, p, key="bat:40"):
+        return p.games[APP]["low"][key]
+
+    def play(self, p, fps, n=15, t0=1000.0, gpu=95.0, verdict="good"):
+        """Ручна гілка _tick: ліміт з _low_base, вікна _manual_meas, рішення _low_tick."""
         t = t0
-        for _ in range(n):
-            p.samples = [(t + i, fps, gpu) for i in range(11)]
-            p._manual_meas(t + 10.5)
-            p._low_tick(t + 10.5, 40)
-            t += 11.0
+        with mock.patch.object(C, "smooth_verdict", lambda *a, **k: verdict):
+            for _ in range(n):
+                p.base = p._low_base(40)
+                p.samples = [(t + i, fps, gpu) for i in range(11)]
+                p._manual_meas(t + 10.5)
+                p._low_tick(t + 10.5, 40)
+                t += 11.0
         return t
 
-    def test_steps_down_then_confirms(self):
+    def test_steps_down_then_confirms_good_only(self):
         p = self.plugin()
         t = self.play(p, 36.5)                                   # 40 стійко не тримається
         self.assertEqual(p.low_trial["to"], 36)
-        self.assertEqual(p._low_base(40), 36)                    # ручна гілка поставить 36
-        p.base = 36
-        with mock.patch.object(C, "smooth_verdict", lambda *a, **k: "good"):
-            self.play(p, 36.0, t0=t)
-        self.assertEqual(p.games[APP]["low_base"], 36)          # 36 тримається рівно — запам'ятав
+        t = self.play(p, 36.0, t0=t, verdict="mid")              # «mid» — ще не підтвердження
+        self.assertNotIn("base", self.cfg(p))
+        self.play(p, 36.0, t0=t)
+        self.assertEqual(self.cfg(p)["base"], 36)               # «good» — запам'ятав
         self.assertIn("Ліміт 36 замість 40", p.low_note)
+
+    def test_trial_bad_smoothness_reverts(self):
+        p = self.plugin()
+        t = self.play(p, 36.5)
+        self.play(p, 36.0, t0=t, verdict="bad")
+        self.assertIsNone(p.low_trial)
+        self.assertNotIn("base", self.cfg(p))
+
+    def test_revoke_during_trial(self):
+        """Рев'ю H1: «Ні» посеред проби — одразу ліміт гравця; підняття межі вище за пробу — теж."""
+        import asyncio
+        p = self.plugin(floor=30)
+        self.play(p, 30.5)
+        self.assertEqual(p.low_trial["to"], 36)
+        self.assertTrue(asyncio.run(p.set_game_low_floor(APP, None)))
+        self.assertIsNone(p.low_trial)
+        self.assertEqual(p._low_base(40), 40)
+        p2 = self.plugin(floor=30)
+        p2.low_trial = {"key": "bat:40", "to": 32, "from": 35, "t0": 0.0}
+        self.assertTrue(asyncio.run(p2.set_game_low_floor(APP, 35)))
+        self.assertEqual(p2._low_base(40), 40)
+
+    def test_other_limit_or_power_source(self):
+        """Рев'ю H2: нижча ціль для 40 від батареї не діє від зарядки з 60 і після зміни ліміту гри."""
+        import asyncio
+        p = self.plugin()
+        self.cfg(p)["base"] = 36
+        self.assertEqual(p._low_base(40), 36)
+        p.ac = True
+        self.assertEqual(p._low_base(60), 60)                    # від зарядки — свій ліміт без дозволу
+        p.ac = False
+        self.assertTrue(asyncio.run(p.set_game_limit(APP, False, "45")))
+        self.assertNotIn("bat:40", p.games[APP].get("low", {}))
+        self.assertEqual(p._low_base(45), 45)
+
+    def test_tuning_uses_player_limit(self):
+        """Рев'ю H5: під час підбору графіки — ліміт гравця (заміри щодо нормальної цілі, без «упору у власний ліміт»)."""
+        p = self.plugin()
+        self.cfg(p)["base"] = 36
+        p.tuning = True
+        self.assertEqual(p._low_base(40), 40)
+        p.tuning = False
+        self.assertEqual(p._low_base(40), 36)
 
     def test_without_permission_unchanged(self):
         p = self.plugin(floor=None)
@@ -228,7 +297,7 @@ class LowTarget(unittest.TestCase):
         self.play(p, 30.0)
         self.assertIsNone(p.low_trial)
         p2 = self.plugin()
-        p2.tdp_state, p2.tdp_cur, p2._tdp_top = "settled", 2, (lambda: 4)   # живлення не на стелі
+        p2.tdp_state, p2.tdp_cur, p2._tdp_top = "max", 2, (lambda: 4)      # «max», але сходинка не на стелі
         self.play(p2, 30.0)
         self.assertIsNone(p2.low_trial)
 
@@ -236,19 +305,25 @@ class LowTarget(unittest.TestCase):
         p = self.plugin(floor=36)
         t = self.play(p, 30.0)
         self.assertEqual(p.low_trial["to"], 36)
-        p.base = 36
         self.play(p, 30.0, t0=t)                                 # і 36 не тримається — нижче межі не йде
         self.assertEqual(p.low_trial["to"], 36)
 
-    def test_up_again_with_headroom(self):
+    def test_control_probe_returns_up(self):
+        """Рев'ю H3: повернення — контрольною пробою ліміту гравця (60 → 36 теж можливе, без межі оцінки ×1,4)."""
         p = self.plugin()
-        p.games[APP]["low_base"] = 36
-        p.base = 36
-        p._mode = lambda: "40"
-        self.play(p, 36.0, n=31, gpu=60.0)                       # 36 з GPU 60 % — запас ≈50 FPS
-        p._low_session_end()
-        self.assertNotIn("low_base", p.games[APP])
-        self.assertIn("знову ліміт 40", p.low_note)
+        self.cfg(p).update(base=36, up={"t": 0, "s": -10, "n": 1})
+        self.assertEqual(p._low_base(40), 40)                    # пора — сесія з лімітом гравця
+        self.play(p, 40.0)
+        self.assertNotIn("base", self.cfg(p))
+        self.assertIn("повертаю ліміт 40", p.low_note)
+
+    def test_control_probe_fails_keeps_lower(self):
+        p = self.plugin()
+        self.cfg(p).update(base=36, up={"t": 0, "s": -10, "n": 1})
+        self.play(p, 33.0)
+        self.assertEqual(self.cfg(p)["base"], 36)
+        self.assertEqual(self.cfg(p)["up"]["n"], 2)              # наступна проба — рідше
+        self.assertEqual(p._low_base(40), 36)
 
     def test_options_and_callable(self):
         import asyncio
@@ -257,11 +332,19 @@ class LowTarget(unittest.TestCase):
         self.assertEqual(p._low_opts(40), [36, 35, 32, 30])       # з MAKO ×2 — вихід 72 / 70 / 64 / 60 у межах VRR
         self.assertEqual(p._low_opts(30), [])
         self.assertEqual(p._low_opts(36), [35, 32, 30])
-        self.assertTrue(asyncio.run(p.set_game_low_floor(APP, 32)))
-        self.assertEqual(p.games[APP]["low_floor"], 32)
-        self.assertFalse(asyncio.run(p.set_game_low_floor(APP, 33)))
-        self.assertTrue(asyncio.run(p.set_game_low_floor(APP, None)))
-        self.assertNotIn("low_floor", p.games[APP])
+        p.device["vrr_range"] = [48, 70]
+        self.assertEqual(p._low_opts(40), [35, 32, 30])           # верхня межа VRR
+        p.device.update(tv=True, vrr=False, max_hz=60)
+        p.sfg = 1
+        self.assertEqual(p._low_opts(40), [30])                   # телевізор без VRR — рівні дільники
+        p2 = self.plugin(floor=None)
+        self.assertTrue(asyncio.run(p2.set_game_low_floor(APP, 32)))
+        self.assertEqual(self.cfg(p2)["floor"], 32)
+        self.assertFalse(asyncio.run(p2.set_game_low_floor(APP, 33)))
+        self.assertTrue(asyncio.run(p2.set_game_low_floor(APP, None)))
+        self.assertNotIn("bat:40", p2.games[APP]["low"])
+        p2.games[APP].pop("limit_bat")
+        self.assertFalse(asyncio.run(p2.set_game_low_floor(APP, 35)))   # «як для всіх ігор» — не можна
 
 
 # ------------------------------------------------------------------ №4 відеопам'ять
