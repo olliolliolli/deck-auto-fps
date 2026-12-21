@@ -1030,6 +1030,10 @@ def _install(appid, install_path, name="", log=print, offline=False, risk=False,
             g["ratio"] = prev["ratio"]
         except Exception as e:  # noqa: BLE001
             log(f"HLX: рендер апскейлера не повернуто: {e}")
+    try:
+        _sync_mode(appid, g, log)
+    except Exception as e:  # noqa: BLE001
+        log(f"HLX: режим апскейлера: {e!r}")
     save_game(appid, g)
     log(f"HLX FSR 4 Lite {ver} у {name or appid}: {a['route']}" + (" + REFramework" if a["ref"] else ""))
     return g
@@ -1113,6 +1117,68 @@ def set_ll(appid, on):
         if not on:
             _apply_ll(g, None)
             g["ll_active"] = 0
+        save_game(str(appid), g)
+        return g
+
+
+# Режим апскейлера (як пресет DLSS / FSR у меню гри), примусово через OptiScaler — працює й у грі, де в меню
+# немає потрібного пресету. «game» — як вибрала гра (наш override прибрано).
+UPSCALE_MODES = {"game": 0.0, "quality": 1.5, "balanced": 1.7, "performance": 2.0, "ultra": 3.0}
+
+
+def upscale_mode(appid, g=None):
+    """(режим, звідки): свій для гри (g['ratio_mode']) або загальний (налаштування upscale_mode)."""
+    g = g if g is not None else load_game(str(appid))
+    m = g.get("ratio_mode")
+    if m in UPSCALE_MODES:
+        return m, "game"
+    try:
+        m = C.settings_for(str(appid)).get("upscale_mode") or "game"
+    except Exception:  # noqa: BLE001
+        m = "game"
+    return (m if m in UPSCALE_MODES else "game"), "all"
+
+
+def _sync_mode(appid, g, log=print):
+    """Привести OptiScaler.ini до режиму апскейлера. Без зміни — нічого не пише. True — змінено."""
+    if g.get("route") != "scaler" or not os.path.isfile(os.path.join(g.get("dir", ""), "OptiScaler.ini")):
+        return False
+    m, src = upscale_mode(appid, g)
+    cur = float(g.get("ratio") or 0)
+    if m == "game":
+        # явно «як у грі» для цієї гри або загальний режим щойно повернули на «як у грі» — прибрати наш override;
+        # інакше (успадковано «як у грі») роздільність веде підбір AutoFPS / порада — не чіпаємо
+        if (src == "game" or g.get("ratio_by") == "mode") and cur:
+            _apply_ratio(g, 0)
+            g["ratio"] = 0
+            g.pop("ratio_by", None)
+            log("HLX: режим апскейлера — як вибрала гра")
+            return True
+        if g.pop("ratio_by", None):
+            return True
+        return False
+    want = UPSCALE_MODES[m]
+    if abs(cur - want) > 0.01 or g.get("ratio_by") != "mode":
+        _apply_ratio(g, want)
+        g["ratio"] = want
+        g["ratio_by"] = "mode"
+        log(f"HLX: режим апскейлера {m} (рендер {round(100 / want)} %)")
+        return True
+    return False
+
+
+def set_mode(appid, mode):
+    """Режим апскейлера окремої гри; mode None — як для всіх ігор."""
+    with LOCK:
+        g = load_game(str(appid))
+        if mode in (None, "", "all"):
+            g.pop("ratio_mode", None)
+        elif mode in UPSCALE_MODES:
+            g["ratio_mode"] = mode
+        else:
+            raise ValueError(f"невідомий режим {mode!r}")
+        if g.get("enabled"):
+            _sync_mode(str(appid), g)
         save_game(str(appid), g)
         return g
 
@@ -1734,6 +1800,12 @@ def _ensure(appid, log=print, deadline=None):
             g["ll_active"] = 0
             save_game(appid, g)
             log(f"HLX: обмежувач OptiScaler: {e!r}")
+    if g.get("route") == "scaler":
+        try:
+            if _sync_mode(appid, g, log):
+                save_game(appid, g)
+        except Exception as e:  # noqa: BLE001
+            log(f"HLX: режим апскейлера: {e!r}")
     return (",".join(stems) or None), "hlx-" + g.get("route", "")
 
 
@@ -1816,6 +1888,7 @@ def status(appid=None, install_path="", name=""):
                        "why": a["why"], "helixsr": a["helixsr"], "anticheat": a["anticheat"],
                        "engine": a["engine"], "verdict": verdict(appid),
                        "ratio": g.get("ratio", 0), "ac_risk": g.get("ac_risk", ""),
+                       "ratio_mode": g.get("ratio_mode") or "", "mode_eff": upscale_mode(appid, g)[0],
                        "ll": bool(g.get("ll_limit")), "ll_base": ll_base(appid),
                        "preset_auto": bool((C.game_preset(appid).get("hlx") or {}).get("auto")),
                        "vk": bool(g.get("vk") if g.get("enabled") else a.get("vk")),

@@ -229,6 +229,7 @@ DEFAULT_SETTINGS = {
     "skip_intros": False,      # пропуск вступних заставок (відомі ігри + загальний спосіб Unreal)
     "unity_tweak": True,       # твік boot.config для ігор на Unity
     "quality_target": "auto",  # базовий FPS, під який підбирається графіка
+    "upscale_mode": "game",    # режим апскейлера (OptiScaler) для всіх ігор: game | quality | balanced | performance | ultra
     "respect_manual_graphics": False,  # True — ручні зміни в меню гри зупиняють підбір
     "lowres_for_quality": False,       # екран 1080p+: пробувати рендер ≈HD, якщо так графіка вища
     "quiet": "max_quiet",      # тихий режим: off | quiet (стеля «Продуктивний» без турбо, APU ≤ 80 °C)
@@ -248,6 +249,7 @@ SETTING_CHOICES = {
     "mode": _FPS_MODES, "bat_mode": ("same",) + _FPS_MODES, "ac_mode": ("same",) + _FPS_MODES,
     "auto_tdp": ("battery", "always", "off"), "fg_tool": ("mako", "none"), "fg_mode": ("external",),
     "quality_target": ("auto",), "quiet": C.QUIET_MODES, "update_channel": ("stable", "test"),
+    "upscale_mode": ("game", "quality", "balanced", "performance", "ultra"),
 }
 SETTING_DIGITS = {"mode": (15, 240), "bat_mode": (15, 240), "ac_mode": (15, 240), "quality_target": (20, 120)}
 SETTING_RANGE = {"headroom": (0.5, 1.0), "drop_ratio": (0.5, 1.0), "warmup_s": (0, 600), "probe_s": (5, 600),
@@ -8354,6 +8356,22 @@ class Plugin:
                     e.pop("applied_level", None)
             self._modify_tune(str(appid), fn)
             return {"ok": True, "ratio": g.get("ratio", 0)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
+    async def hlx_set_mode(self, appid, mode=None):
+        """Режим апскейлера окремої гри (None — як для всіх ігор). Діє з наступного запуску."""
+        if str(self.appid) == str(appid):
+            return {"ok": False, "error": "гра зараз запущена — закрий її й зміни ще раз"}
+        try:
+            g = await self._blocking(H.set_mode, str(appid), mode or None)
+            if H.upscale_mode(str(appid), g)[0] != "game":
+                def fn(e):
+                    if e.get("engine") == "opti_ratio":
+                        e.update(disabled=True, note="Режим апскейлера вибрано вручну — підбір роздільності вимкнено")
+                        e.pop("applied_level", None)
+                self._modify_tune(str(appid), fn)
+            return {"ok": True, "ratio_mode": g.get("ratio_mode") or "", "ratio": g.get("ratio", 0)}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
 

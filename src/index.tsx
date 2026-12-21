@@ -12,7 +12,7 @@ import {
 } from "@decky/ui";
 import { addEventListener, callable, definePlugin, removeEventListener, toaster } from "@decky/api";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { FaCloud, FaCog, FaDesktop, FaLeaf, FaRocket, FaTachometerAlt } from "react-icons/fa";
+import { FaCloud, FaCog, FaDesktop, FaGamepad, FaLayerGroup, FaLeaf, FaMagic, FaRocket, FaTachometerAlt } from "react-icons/fa";
 import {
   addWrapper,
   hasWrapper,
@@ -256,6 +256,8 @@ type HlxGame = {
   capcom: boolean;
   busy?: string;
   ratio?: number;
+  ratio_mode?: string;
+  mode_eff?: string;
   verdict: { ok: boolean; detail: string } | null;
 };
 type HlxStatus = {
@@ -313,7 +315,16 @@ const hlxEnable = callable<[appid: number, risk?: boolean], { ok: boolean; error
 const hlxDisable = callable<[appid: number], { ok: boolean; error?: string }>("hlx_disable");
 const hlxUpdate = callable<[], { ok: boolean; error?: string; version?: string }>("hlx_update");
 const hlxSetLl = callable<[appid: number, on: boolean], { ok: boolean; error?: string; ll?: boolean; base?: number | null }>("hlx_set_ll");
-const hlxSetRatio = callable<[appid: number, ratio: number], { ok: boolean; error?: string; ratio?: number }>("hlx_set_ratio");
+const hlxSetMode = callable<[appid: number, mode: string | null], { ok: boolean; error?: string; ratio_mode?: string }>("hlx_set_mode");
+/** Режим апскейлера (як пресет DLSS / FSR у меню гри) — примусово через OptiScaler. */
+const UPSCALE: { data: string; label: string }[] = [
+  { data: "game", label: "Як вибрала гра" },
+  { data: "quality", label: "Якість · рендер 67 %" },
+  { data: "balanced", label: "Баланс · рендер 59 %" },
+  { data: "performance", label: "Продуктивність · рендер 50 %" },
+  { data: "ultra", label: "Ультра-продуктивність · рендер 33 %" },
+];
+const upLabel = (m: string) => UPSCALE.find((o) => o.data === m)?.label.split(" · ")[0] ?? m;
 const makoStatus = callable<[force?: boolean], MakoInfo>("mako_status");
 const audioState = callable<[appid?: number | null], { latency: number; known: boolean; speakers_awake: boolean; boost?: number; boost_choices?: number[] }>("audio_state");
 const setSpeakerBoost = callable<[db: number], { ok: boolean; boost: number; error?: string }>("set_speaker_boost");
@@ -601,9 +612,9 @@ function ScalingSection() {
 
 
 const TABS = [
-  { id: "game", label: "Гра" },
-  { id: "fsr", label: "FSR 4" },
-  { id: "mako", label: "MAKO" },
+  { id: "game", label: "Гра", Icon: FaGamepad },
+  { id: "fsr", label: "FSR 4", Icon: FaMagic },
+  { id: "mako", label: "MAKO", Icon: FaLayerGroup },
   { id: "mode", label: "Режим", Icon: FaTachometerAlt },
   { id: "gfx", label: "Графіка", Icon: FaDesktop },
   { id: "svc", label: "Сервіс", Icon: FaCloud },
@@ -654,7 +665,7 @@ function TabBar({ tab, setTab }: { tab: string; setTab: (t: string) => void }) {
                 color: tab === t.id ? "#fff" : "#b3b0d6",
               }}
             >
-              {"Icon" in t && t.Icon ? <t.Icon size={12} /> : null}
+              <t.Icon size={12} />
               {t.label}
             </FButton>
           ))}
@@ -1217,7 +1228,7 @@ function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, val
 
 // ------------------------------------------------------------------ вкладка «FSR 4» (HLX FSR 4 Lite)
 
-function FsrTab() {
+function FsrTab({ st: status, update }: { st: Status; update: (key: keyof Settings, value: unknown) => Promise<boolean> }) {
   const appid = useSelected();
   const [st, setSt] = useState<HlxStatus | null>(null);
   const [loadErr, setLoadErr] = useState("");
@@ -1388,20 +1399,26 @@ function FsrTab() {
           </PanelSectionRow>
         )}
         {appid !== null && g && g.enabled && g.route === "scaler" && (
-          <PanelSectionRow>
-            <AToggle
-              label={(g.ratio ?? 0) > 0 && g.ratio !== 2 ? `Рендер ${Math.round(100 / (g.ratio ?? 1))} % (підбирає AutoFPS)` : "Більше FPS: рендер 50 %"}
-              description="Гра рендерить у половині роздільності по кожній стороні (у 4 рази менше пікселів), FSR 4 Lite добудовує до повної. Коли графіка вже на мінімумі, а FPS не вистачає. З наступного запуску гри"
-              checked={(g.ratio ?? 0) > 0}
-              disabled={!!busy}
-              onChange={(v: boolean) =>
+          <>
+            <Label>Режим апскейлера · для цієї гри</Label>
+            <Select
+              title="Режим апскейлера для цієї гри"
+              placeholder="Як для всіх ігор"
+              options={[{ data: "all", label: `Як для всіх ігор (${upLabel(status.settings.upscale_mode ?? "game")})` }, ...UPSCALE]}
+              value={g.ratio_mode || "all"}
+              onPick={(m) =>
                 run("…", async () => {
-                  must(await hlxSetRatio(appid, v ? 2.0 : 0));
-                  toaster.toast({ title: "AutoFPS", body: v ? "Рендер 50 % — з наступного запуску" : "Рендер як вибрала гра" });
+                  must(await hlxSetMode(appid, m === "all" ? null : m));
+                  toaster.toast({ title: "AutoFPS", body: "Режим апскейлера — з наступного запуску гри" });
                 })
               }
             />
-          </PanelSectionRow>
+            <Note>
+              {`Замінює пресет DLSS / FSR / XeSS, вибраний у меню гри, — навіть якщо потрібного там немає. Діє: ${upLabel(g.mode_eff ?? "game")}`}
+              {(g.mode_eff ?? "game") === "game" && (g.ratio ?? 0) > 0 ? ` · зараз рендер ${Math.round(100 / (g.ratio ?? 1))} % (підбирає AutoFPS)` : ""}
+              {". З наступного запуску"}
+            </Note>
+          </>
         )}
         {appid !== null && g && g.enabled && g.route === "scaler" && (
           <PanelSectionRow>
@@ -1424,6 +1441,20 @@ function FsrTab() {
           </PanelSectionRow>
         )}
       </PanelSection>
+      <PanelSection title={`Режим апскейлера · ${ALL}`}>
+        <Select
+          title="Режим апскейлера для всіх ігор"
+          placeholder="Як вибрала гра"
+          options={UPSCALE}
+          value={status.settings.upscale_mode ?? "game"}
+          onPick={(m) => void update("upscale_mode", m).then((ok) => ok && toaster.toast({ title: "AutoFPS", body: `${upLabel(m)} — для всіх ігор з FSR 4 через OptiScaler, з наступного запуску` }))}
+        />
+        <Note>
+          Ставить пресет апскейлера в усіх іграх з FSR 4 Lite через OptiScaler — замість вибраного в меню гри. «Як вибрала гра» —
+          не втручається. Для окремої гри можна вибрати інший режим вище
+        </Note>
+      </PanelSection>
+
       <PanelSection title={`Версія FSR 4 Lite · ${ALL}`}>
         <div style={C.card}>
           <div style={{ fontSize: "13px" }}>{ver}</div>
@@ -3001,7 +3032,7 @@ function Content() {
         <TabBar tab={tab} setTab={setTab} />
       </PanelSection>
       {tab === "game" && <GameTab st={st} update={update} />}
-      {tab === "fsr" && <FsrTab />}
+      {tab === "fsr" && <FsrTab st={st} update={update} />}
       {tab === "mako" && <MakoTab st={st} />}
       {tab === "mode" && <ModeTab st={st} update={update} />}
       {tab === "gfx" && <GfxTab st={st} update={update} />}
