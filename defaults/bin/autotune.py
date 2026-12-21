@@ -2025,7 +2025,7 @@ def ineffective_retest(entry):
     entry["ineffective_runs"] = int(entry.get("ineffective_runs") or 0) + 1
     if entry["ineffective_runs"] < INEFFECTIVE_RETEST:
         return False
-    for k in ("ineffective", "ineffective_runs", "converged", "history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "last"):
+    for k in ("ineffective", "ineffective_runs", "converged", "history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "skip_from", "no_skip", "last"):
         entry.pop(k, None)
     return True
 
@@ -2107,7 +2107,7 @@ def quiet_plan(value, target, lvl, steps, hist=None, native=True, res_ok=False, 
     return "lower_gfx"
 
 
-SIG_STATE = ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "ineffective", "last", "start_scaled",
+SIG_STATE = ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "skip_from", "no_skip", "converged", "ineffective", "last", "start_scaled",
              "quiet_fail", "ladder_vals", "level", "failed_sus", "drift")
 SIG_ARCHIVE_N = 3
 
@@ -2162,6 +2162,12 @@ def unpack_ladder(p):
 
 
 def ladder_remap(entry, old, ladder):
+    if old and old != ladder:
+        entry.pop("skip_from", None)                 # 1.0.6: номери сходинок спеціального стрибка вже не ті
+    return _ladder_remap(entry, old, ladder)
+
+
+def _ladder_remap(entry, old, ladder):
     """Сходинки драбини змінились (правило злило однакові, тихий режим обрізав рендер): номери в замірах і
     межах — за ЗНАЧЕННЯМИ старих сходинок (найближча нова сходинка), а не стирання історії."""
     if not old or old == ladder:
@@ -2420,7 +2426,73 @@ def measured_fps(recs, target=None):
     return sum(float(h["m"]) * x for h, x in zip(use, w)) / sum(w)
 
 
-def decide(entry, target, n, floor=0, quiet=False):
+# 1.0.6: пропуск слабкої проміжної сходинки — лише за суворих умов (Romeo: 0 → 1 знижує лише PostProcess, а дефіцит
+# 20–24 %). Стрибок не дав FPS — повертаємо попередню перевірену сходинку (графіка тут не допомагає)
+SKIP_DEFICIT = 0.85      # виміряний FPS ≤ стільки від цілі (дефіцит > 15 %)…
+SKIP_GPU = 90            # …GPU завантажений щонайменше стільки (упор у відеокарту)…
+SKIP_GTT = 0.85          # …відеопам'ять не вище (тиск пам'яті — не графіка)
+SKIP_GAIN = 1.03         # стрибок «допоміг», якщо виміряний FPS зріс щонайменше в стільки разів
+
+
+WEAK_KEYS = ("postprocess", "motionblur", "bloom", "lensflare", "depthoffield", "filmgrain", "chromatic", "vignette")
+
+
+RENDER_WORDS = ("ratio", "scale", "resolution", "render", "fsr", "dlss", "xess", "upscal", "superres")
+
+
+def render_sig(st):
+    """Параметри роздільності / масштабу рендеру / апскейлера сходинки."""
+    return {k: str(v) for k, v in (st or {}).items() if any(w in re.sub(r"[^a-z]", "", k.lower()) for w in RENDER_WORDS)}
+
+
+def cap_render_jump(ladder, lvl, want):
+    """Рев'ю-2 H9: стрибок униз через кілька сходинок (прогноз чи пропуск) не змінює роздільність / рендер / апскейлер без
+    звичайного покрокового заміру — зупиняємось перед першою сходинкою, де вони інші (або це одна наступна сходинка)."""
+    if not ladder or want <= lvl + 1 or want >= len(ladder):
+        return want
+    base = render_sig(ladder[lvl])
+    for j in range(lvl + 1, want + 1):
+        if render_sig(ladder[j]) != base:
+            return max(lvl + 1, j - 1)
+    return want
+
+
+def step_weak(ladder, i):
+    """Сходинка i+1 майже не легша за i: нічим не відрізняється (правила рушія вже вимкнули те, чим вони відрізнялись) або
+    лише ОДНИМ явно слабким параметром на один рівень (PostProcess тощо — WEAK_KEYS). Рев'ю H4: роздільність / масштаб
+    рендеру / режим апскейлера (ratio, scale, ResolutionQuality) — ніколи не «слабкі», навіть одним ключем."""
+    if not ladder or i + 1 >= len(ladder):
+        return False
+    a, b = ladder[i], ladder[i + 1]
+    diff = [k for k in set(a) | set(b) if str(a.get(k)) != str(b.get(k))]
+    if not diff:
+        return True
+    if len(diff) > 1:
+        return False
+    k = diff[0]
+    name = re.sub(r"[^a-z]", "", k.lower())
+    if not any(w in name for w in WEAK_KEYS):
+        return False
+    try:
+        return abs(int(float(a.get(k))) - int(float(b.get(k)))) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+def skip_ok(entry, last, lvl, n, mv, m, target):
+    """Усі умови пропуску: виміряний дефіцит > 15 % (вердикт fail за ≥ MEAS_MIN_S чистої гри), упор у GPU, живлення на
+    дозволеній стелі, без тиску пам'яті, перегріву, власного нижчого ліміту й одночасної зміни роздільності."""
+    if mv != "fail" or m is None or m >= target * SKIP_DEFICIT or entry.get("no_skip") or lvl + 2 > n - 1:
+        return False                                 # дефіцит строго > 15 %
+    if not last or last.get("level") != lvl or last.get("lim") or last.get("hot") or last.get("res_chg"):
+        return False
+    # рев'ю: лише актуальні докази цього заміру — живлення на стелі, GTT заміряно й нижче межі, GPU завантажений зараз
+    if last.get("pw_top") is not True or last.get("gtt") is None or float(last["gtt"]) >= SKIP_GTT:
+        return False
+    return float(last.get("gpu") or 0) >= SKIP_GPU
+
+
+def decide(entry, target, n, floor=0, quiet=False, ladder=None):
     """Повертає (нова_сходинка, пояснення). Змінює entry на місці.
     quiet — тихий режим (0.91): сходинки з quiet_fail (на стелі тихого живлення не тримали ціль або
     APU довго був гарячіший за ціль) теж «не тягнуть»; без тихого режиму ці позначки не діють.
@@ -2463,7 +2535,7 @@ def decide(entry, target, n, floor=0, quiet=False):
     if last and last.get("level") == lvl:
         rec = {"level": lvl, "p10": round(float(last["p10"]), 1)}
         # 0.95: умови заміру (MAKO, роздільність, тихий режим…); 1.0.4: виміряне (m, held, cs) окремо від прогнозу
-        for k in ("c", "gpu", "capped", "m", "held", "cs", "src", "lim", "cap"):
+        for k in ("c", "gpu", "capped", "m", "held", "cs", "src", "lim", "cap", "pw_top", "gtt", "hot", "res_chg"):
             if last.get(k) is not None:
                 rec[k] = last[k]
         if last.get("src") and last.get("target") is not None:
@@ -2552,6 +2624,16 @@ def decide(entry, target, n, floor=0, quiet=False):
     # 0.96.1: «нерівні» — лише коли саме плавність вирішила (середнє тягне); не тягне за FPS — про FPS і пишемо
     low = f", але кадри нерівні (1% low {float(last['low1']):.0f})"         if lvl in rough and r >= 0.95 and last and last.get("low1") is not None else ""
 
+    sk = entry.get("skip_from") if isinstance(entry.get("skip_from"), dict) else None
+    if sk and int(sk.get("to", -1)) == lvl and fresh and shown is not None:
+        entry.pop("skip_from", None)
+        if shown < float(sk.get("m") or 0) * SKIP_GAIN:
+            # стрибок не дав FPS (або погіршив): графіка тут не допомагає — назад на попередню перевірену сходинку
+            # (не вище за налаштування гравця)
+            back = max(int(sk["from"]), min(int(floor or 0), n - 1))
+            entry.update(level=back, converged=True, no_skip=True)
+            return back, (f"Стрибок на дві сходинки не додав FPS (≈{float(sk.get('m') or 0):.0f} → ≈{shown:.0f} при цілі "
+                          f"{target}) — графіка тут не допомагає, повертаю сходинку {back + 1}/{n}")
     want = predict_level(hist, target, n, lvl, entry.get("eng_gain"))
     lo = min(n - 1, max(failed) + 1) if failed else 0   # вище за якістю — вже не тягнули (не за драбину)
     lo = max(lo, min(int(floor or 0), n - 1))       # вище за налаштування гравця — ніколи
@@ -2565,6 +2647,20 @@ def decide(entry, target, n, floor=0, quiet=False):
         want = lvl                                  # уже на налаштуваннях гравця — вище не йдемо
     if want < lvl and mv in ("few", "limited", "edge"):
         want = lvl                                  # 1.0.4: вище за якістю — лише з вердиктом за виміряним
+    # рев'ю-3 H9: драбина цього запуску (після ladder_remap номери сходинок — уже за нею); без неї — збережена
+    lad = ladder if ladder is not None else unpack_ladder(entry.get("ladder_vals"))
+    if want > lvl + 1:
+        if lad and len(lad) == n:
+            want = cap_render_jump(lad, lvl, want)  # рев'ю-2 H9: роздільність — лише покроково
+        else:
+            want = lvl + 1                          # склад сходинок невідомий — без стрибка (роздільність не ризикуємо)
+    if want == lvl + 1 and lvl + 1 not in ok and skip_ok(entry, last, lvl, n, mv, shown, target) \
+            and step_weak(lad, lvl) and lad and len(lad) == n and cap_render_jump(lad, lvl, lvl + 2) == lvl + 2:
+        want = lvl + 2                              # 1.0.6: слабку проміжну сходинку пропускаємо (з відкатом)
+        entry["skip_from"] = {"from": lvl, "to": want, "m": round(float(shown), 1), "t": int(time.time())}
+        entry["level"] = want
+        return want, (f"≈{shown:.0f} FPS на сходинці {lvl + 1} при цілі {target}: сходинка {lvl + 2} майже не легша — "
+                      f"знижую одразу до {want + 1}/{n} (не допоможе — поверну {lvl + 1})")
     indep = lvl in failed or lvl in qf or lvl in rough     # незалежний підтверджений негативний сигнал
     if mv == "limited" and not indep:
         # рев'ю-2: власний ліміт нижчий за ціль — сходинку не змінюємо в жоден бік (ні через failed, ні через прогноз);
@@ -3139,7 +3235,7 @@ def run(appid, args, device=None, log=print):
                     H.set_ratio(str(appid), 0)
             except Exception as e:  # noqa: BLE001
                 log(f"opti ratio → {adapter.engine}: {e!r}")
-        for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "ineffective", "last", "original", "applied_values",
+        for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "skip_from", "no_skip", "converged", "ineffective", "last", "original", "applied_values",
                   "applied_level", "start_scaled", "summary", "ladder_sig", "bound", "bound_vote",
                   "cpu_tried", "decision_note", "user_level", "write_failures", "pre_preset",
                   "restore_original"):
@@ -3307,7 +3403,7 @@ def run(appid, args, device=None, log=print):
             # 1.0.2: знизив у меню (напр. текстури 0 через нестачу відеопам'яті) — теж нова стеля, нижча
             raised, lowered = user_ceiling_levels(entry, adapter.read(cfg), applied)
             if raised or lowered:
-                for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "ineffective", "last",
+                for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "skip_from", "no_skip", "converged", "ineffective", "last",
                           "start_scaled", "track", "native_result", "lowres_done"):
                     entry.pop(k, None)
                 manual_note = ("Ти підвищив графіку в меню — це нова стеля, підбираю від неї. " if raised else
@@ -3362,7 +3458,7 @@ def run(appid, args, device=None, log=print):
         entry.pop("eng_gain", None)
     allow_low = bool(settings.get("lowres_for_quality", False))   # як у DEFAULT_SETTINGS main.py
     if not allow_low and entry.get("track") == "lowres":
-        for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "ineffective", "last", "track",
+        for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "skip_from", "no_skip", "converged", "ineffective", "last", "track",
                   "native_result", "lowres_done"):
             entry.pop(k, None)
     if entry.get("target") != target:
@@ -3450,7 +3546,7 @@ def run(appid, args, device=None, log=print):
         log(f"{appid}: «налаштування не впливають» — перевіряю заново")
     quiet = C.quiet_for(settings, game) != "off"
     level, note = decide(entry, target, len(ladder), max(int(entry.get("user_level") or 0), int(entry.get("eco_min") or 0)),
-                         quiet=quiet)
+                         quiet=quiet, ladder=ladder)
     if adapter.engine == "opti_ratio" and "процесор" in (note or ""):
         note = ("FPS не залежить від роздільності рендеру — гра впирається в процесор (орди). "
                 "Допоможе нижча дальність і ефекти в меню гри")
@@ -3464,7 +3560,7 @@ def run(appid, args, device=None, log=print):
         if r_nat >= min_gain and adapter.res_scale(nat) >= scale + 15:
             entry["native_result"] = {"level": level, "rank": r_nat,
                                       "res": adapter.res_scale(nat), "note": note}
-            for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "converged", "last"):
+            for k in ("history", "failed", "ok", "rough", "edge_n", "measured", "parked", "limited_n", "skip_from", "no_skip", "converged", "last"):
                 entry.pop(k, None)
             track = entry["track"] = "lowres"
             ladder = build_ladder(adapter, entry["original"], scale, device, rules)

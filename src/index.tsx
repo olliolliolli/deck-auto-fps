@@ -30,6 +30,7 @@ import { gameImage, gameNames, gameTitle, runningAppId } from "./steamApps";
 import type { Energy, Game, Settings, Status } from "./types";
 import { ProfileCard } from "./ui/ProfileCard";
 import { LastGameCard } from "./ui/LastGameCard";
+import { LowFloor } from "./ui/LowFloor";
 import { C } from "./ui/theme";
 import { Ue5CrashNote, Ue5Section } from "./ui/Ue5Section";
 import { LessonsNote } from "./ui/LessonsNote";
@@ -1162,6 +1163,9 @@ function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, val
               ? `Діє ${fpsLabel(own)} — своє значення для цієї гри (${ac ? "від зарядки" : "від батареї"})`
               : `Діє ${fpsLabel(allMode)} — загальний ліміт для всіх ігор`}
           </Note>
+          {own && /^\d+$/.test(own) && stFor && (st.limit?.low_opts?.length ?? 0) > 0 && (
+            <LowFloor appid={String(appid)} own={own} limit={st.limit!} />
+          )}
           {s.stable_mode && mode === "vrr" && <Note>Увімкнено «Стабільно й економно»: замість VRR діє рівний ліміт «Авто» і найнижче живлення, що його тримає</Note>}
         </>
       )}

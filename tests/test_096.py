@@ -695,6 +695,7 @@ class MemEffect(Base):
         p = self.plugin("off")
         self.entry(mem_check=None)
         p.gtt_peak, p.gtt_hit = 0.91, True
+        p.mem_next = True              # 1.0.6: перевірка дії — лише коли знижку справді записано
         p._mem_effect_end()
         self.assertEqual(self.tune()[KEY]["mem_check"]["peak"], 0.91)
 
