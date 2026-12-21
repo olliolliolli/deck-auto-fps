@@ -29,6 +29,7 @@ import { followRunning, nothingSelected, selectedGame, selectGame, selListeners,
 import { gameImage, gameNames, gameTitle, runningAppId } from "./steamApps";
 import type { Energy, Game, Settings, Status } from "./types";
 import { ProfileCard } from "./ui/ProfileCard";
+import { LastGameCard } from "./ui/LastGameCard";
 import { C } from "./ui/theme";
 import { Ue5CrashNote, Ue5Section } from "./ui/Ue5Section";
 import { LessonsNote } from "./ui/LessonsNote";
@@ -1118,6 +1119,7 @@ function GameTab({ st, update }: { st: Status; update: (key: keyof Settings, val
         </div>
       )}
       {appid !== null && stFor && <ProfileCard st={st} />}
+      {appid !== null && stFor && <LastGameCard lg={st.last_game} />}
 
       {appid !== null && (
         <>

@@ -418,6 +418,7 @@ class Drift(Base):
         p = self.plugin()
         self.entry(drift={"lo": 1, "pts": [33.0], "t": 1})
         p.hang_seen = True
+        p.freeze_severe = True       # 1.0.4: не рахується лише серйозне зависання (стартове / тимчасове — test_104_freeze)
         self.session(p, 33.0)
         self.assertTrue(self.tune()[KEY]["converged"])
 

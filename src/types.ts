@@ -108,6 +108,8 @@ export type Status = {
   };
   graphics_target?: number;
   graphics_target_why?: string;
+  /** 1.0.4: картка «Остання гра» вибраної гри (виміряне за минулу сесію) */
+  last_game?: LastGame | null;
   /** плавність кадрів за останні ~2 хв чистої гри (0.90) */
   smooth?: { avg: number; low1: number; stutters_min: number; verdict: "good" | "mid" | "bad" | null; secs: number } | null;
   /** порада про генерацію кадрів MAKO (0.90) */
@@ -128,6 +130,27 @@ export type Status = {
     /** 0.95: 1440×900 очікувалась, а гра (OptiScaler.log) виводить рідну — пояснення замість «гра йде в 1440×900» */
     res_note?: string | null;
   };
+};
+
+/** 1.0.4: підсумок останньої гри (advice_state.json → sum): усе виміряне, без прогнозів */
+export type LastGame = {
+  t?: number;
+  dur?: number | null;
+  /** виміряний FPS гри (середній за чисту гру) і ціль */
+  fps?: number | null;
+  target?: number | null;
+  low1?: number | null;
+  held_pct?: number | null;
+  /** вати APU (і від мережі) / системи (лише від батареї) */
+  soc_w?: number | null;
+  sys_w?: number | null;
+  /** пік заповнення відеопам'яті (частка) і її обсяг, ГБ */
+  gtt_peak?: number | null;
+  gtt_total_gb?: number | null;
+  res?: string | null;
+  render?: string | null;
+  /** 1–2 рядки пояснення */
+  why?: string[];
 };
 
 export type GameLimit = {

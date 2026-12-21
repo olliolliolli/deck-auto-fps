@@ -49,15 +49,28 @@ class SessAgg:
         self.t0 = t0 or time.time()
         self.bins = {}
         self.n_bat = self.n_ac = self.n_ac_dis = 0
-        self.thr = {"power": 0, "hot": 0}
+        self.thr = {"power": 0, "hot": 0, "hot_flag": 0}   # 1.0.4: hot — підтверджено температурою
         self.mako = []
         self.prev = None
         self.bl_pairs = []
         self.charge = []
+        # 1.0.4: продуктивність — і від мережі (вати лише коли відомі); у пам'яті лише зразки раз на 5 с, без кадрів
+        self.perf = {"fps": [], "temp": [], "soc": [], "power": 0, "hot": 0, "hot_flag": 0}
+
+    def _add_perf(self, s):
+        p = self.perf
+        if s.get("fps") is not None:
+            p["fps"].append(float(s["fps"]))
+        for k in ("temp", "soc"):
+            if s.get(k) is not None:
+                p[k].append(float(s[k]))
+        if s.get("throttle") in ("power", "hot", "hot_flag"):
+            p[s["throttle"]] += 1
 
     def add(self, s, now=None):
-        """s: prof, ac, dis, sys, soc, gfx, cpu, misc, rest, fps, gpu, br, throttle, charge_w."""
+        """s: prof, ac, dis, sys, soc, gfx, cpu, misc, rest, fps, gpu, br, throttle, charge_w, temp."""
         now = now or time.time()
+        self._add_perf(s)
         if s.get("ac"):
             self.n_ac += 1
             if s.get("dis"):
@@ -83,6 +96,33 @@ class SessAgg:
     def add_mako(self, share):
         if share is not None and 0 <= share <= 1:
             self.mako.append(share)
+
+    def perf_summary(self, target=None, smooth=None):
+        """1.0.4: агрегати продуктивності сесії (батарея й мережа): clean_s, fps_avg / fps_p10 (з 5-с зразків чистої
+        гри), held_pct (частка зразків ≥ 95 % цілі), fps_low1 / stutters_min (з плавності кадрів), температура APU,
+        секунди упору в ліміт потужності, середні вати APU."""
+        p = self.perf
+        fps = sorted(p["fps"])
+        out = {"clean_s": len(fps) * SAMPLE_S}
+        if fps:
+            out["fps_avg"] = round(sum(fps) / len(fps), 1)
+            out["fps_p10"] = round(fps[int(0.10 * (len(fps) - 1))], 1)
+            if target:
+                out["held_pct"] = round(100.0 * sum(1 for x in fps if x >= target * 0.95) / len(fps))
+        sm = smooth or {}
+        if sm.get("low1") is not None:
+            out["fps_low1"] = round(float(sm["low1"]), 1)
+        if sm.get("stutters_min") is not None:
+            out["stutters_min"] = round(float(sm["stutters_min"]), 1)
+        if p["temp"]:
+            out["temp_avg"] = round(sum(p["temp"]) / len(p["temp"]))
+            out["temp_max"] = round(max(p["temp"]))
+        if p["soc"]:
+            out["soc_w"] = round(sum(p["soc"]) / len(p["soc"]), 2)
+        out["power_limited_s"] = p["power"] * SAMPLE_S
+        out["hot_s"] = p["hot"] * SAMPLE_S
+        out["hot_flag_s"] = p["hot_flag"] * SAMPLE_S
+        return out
 
     def finalize(self, info, now=None):
         """info: base, mult, mode, tune{level,steps,bound,user_level,mem_drop,engine,converged},

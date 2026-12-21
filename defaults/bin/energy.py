@@ -243,6 +243,7 @@ def snapshot(bat_w=None, discharging=False):
     soc = soc_power() or gm.get("socket_w")
     out = {"soc": soc, "gfx": gm.get("gfx_w"), "cpu": gm.get("cpu_w"), "misc": gm.get("soc_w"),
            "throttle": throttle_kind(gm.get("throttle")), "br": backlight_pct(),
-           "sys": bat_w if discharging else None}
+           "sys": bat_w if discharging else None,
+           "thr_raw": gm.get("throttle")}       # 1.0.4: сирий throttle_status (діагностика «гаряче»)
     out["rest"] = round(bat_w - soc, 2) if discharging and bat_w and soc else None
     return out
