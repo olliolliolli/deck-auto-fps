@@ -90,6 +90,7 @@
     "clean_picture": "off",
     "unity_tweak": "off",
     "intro_skip": "off",
+    "force_ini": "off",
     "hlx": "risk_only"
    }
   },
