@@ -594,3 +594,31 @@ class ReviewTwoMedium(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------------ рев'ю-3: плавність відносно фактичного ліміту
+
+class SmoothVsCap(unittest.TestCase):
+    """MAKO ×2 з базою 30 при цілі графіки 40: рівний кадр 33,34 мс (≈29,99 FPS) — не «кадри нерівні»."""
+    def plug(self, phase="locked", base=30, mult=2, vrr=False):
+        p = object.__new__(main.Plugin)
+        p.phase, p.base, p.mult = phase, base, mult
+        p.device = {"max_hz": 120, "vrr": vrr}
+        p._vrr = lambda: vrr
+        return p
+
+    def test_target_is_cap_when_limited(self):
+        self.assertEqual(self.plug()._smooth_target(40), 30.0)
+
+    def test_target_unchanged_without_lower_cap(self):
+        self.assertEqual(self.plug(base=40)._smooth_target(40), 40)
+        self.assertEqual(self.plug(phase="probe")._smooth_target(40), 40)
+
+    def test_even_frames_on_cap_not_bad(self):
+        st = {"secs": 300, "low1": 29.99, "low1_raw": 29.99, "stutters_min": 0.0, "events": 0, "avg": 30.0,
+              "chunks": []}
+        t = self.plug()._smooth_target(40)
+        for strict in (False, True):
+            self.assertNotEqual(C.smooth_verdict(st, t, strict=strict, min_secs=60, mako=True), "bad")
+        # а відносно цілі 40 той самий кадр був би «нерівним» (саме це й ламало підбір)
+        self.assertEqual(C.smooth_verdict(st, 40, strict=True, min_secs=60, mako=True), "bad")

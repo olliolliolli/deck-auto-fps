@@ -2608,9 +2608,10 @@ class Plugin:
         # плавність — лише на поточній сходинці живлення (після _quiet_power_up — заново)
         since = max(getattr(self, "game_started", 0.0), getattr(self, "sm_power_t", 0.0))
         st = self._smooth(since, span=self.SM_KEEP_S)
-        rough = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S,
+        sm_t = self._smooth_target(target)                  # 1.0.4: плавність — відносно фактичного ліміту
+        rough = C.smooth_verdict(st, sm_t, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S,
                                  mako=self._mako2()) == "bad" \
-            and not self._rough_excuse(st, target, value)        # 0.96.1: ривки від пам'яті — не «графіка нижче»
+            and not self._rough_excuse(st, sm_t, value)        # 0.96.1: ривки від пам'яті — не «графіка нижче»
         tg = getattr(self, "tm_gpu", [])
         gpu = percentile(tg, 0.5) if len(tg) >= 3 else None
         nxt = self._quiet_next_power(self.tdp_cur, gpu) \
@@ -5027,6 +5028,15 @@ class Plugin:
             return float(self.base) if self.base else None
         return None
 
+    def _smooth_target(self, target):
+        """1.0.4 (рев'ю-3): з чим порівнювати 1% low для вердикту плавності графіки. Власний ліміт нижчий за ціль
+        графіки (напр. MAKO ×2 з базою 30 при цілі 40) — з фактичним лімітом: рівний кадр 33,3 мс на ліміті 30 не
+        «нерівний відносно 40». Ривки рахуються як і раніше; «тримає ціль» за цим не підтверджується."""
+        cap = self._tm_cap()
+        if cap and target and cap < target * self.MEAS_LIMIT_FRAC:
+            return cap
+        return target
+
     TM_POWER_SETTLE_S = 12  # після зміни сходинки живлення вікна заміру графіки відкидаємо (перехідне)
 
     def _tm_paused(self, now):
@@ -5327,10 +5337,11 @@ class Plugin:
             # 0.90: сходинка проходить, лише якщо й кадри рівні — 1% low і ривки за всю чисту гру сесії
             # (графіка за сесію не змінюється; ривки через підкачку не враховуються)
             st = self._smooth(getattr(self, "game_started", 0.0), span=self.SM_KEEP_S)
-            v = C.smooth_verdict(st, target, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S,
+            sm_t = self._smooth_target(target)              # 1.0.4: плавність — відносно фактичного ліміту
+            v = C.smooth_verdict(st, sm_t, strict=self._fg_strict(target), min_secs=self.SM_TUNE_MIN_S,
                                  mako=self._mako2())
             if v is not None:
-                excuse = self._rough_excuse(st, target, p10) if v == "bad" else None
+                excuse = self._rough_excuse(st, sm_t, p10) if v == "bad" else None
                 entry["last"].update(low1=round(C.smooth_low(st, self._fg_strict(target)), 1),
                                      stut=round(st["stutters_min"], 1),
                                      smooth=v != "bad" or bool(excuse))
