@@ -12,7 +12,8 @@ import subprocess
 import unittest
 from unittest import mock
 
-import _home  # noqa: E402,F401  тимчасова домашня тека — до імпорту модулів плагіна
+import _home  # noqa: E402  тимчасова домашня тека — до імпорту модулів плагіна
+_home.isolate()
 import test_096 as T  # noqa: E402  заглушка decky, main, тимчасові файли (Base)
 
 main, C, AT = T.main, T.C, T.AT
@@ -28,8 +29,10 @@ def quiet(*_a, **_k):
 
 class MeasuredVerdict(unittest.TestCase):
     def entry(self, **last):
-        return {"level": 1, "history": [{"level": 0, "p10": 49.5, "capped": True}],
-                "last": dict({"level": 1, "p10": 45.0, "capped": True}, **last)}
+        base = {"level": 1, "p10": 45.0, "capped": True, "target": 40}
+        if last:
+            base["src"] = "m1"                                      # замір формату 1.0.4
+        return {"level": 1, "history": [{"level": 0, "p10": 49.5, "capped": True}], "last": dict(base, **last)}
 
     def test_romeo_estimate_45_measured_368_not_held(self):
         """Прогноз 45 при цілі 40, а виміряно 36,8 — сходинка НЕ тримає ціль (раніше — «ok»)."""
@@ -56,8 +59,72 @@ class MeasuredVerdict(unittest.TestCase):
 
     def test_too_little_clean_play(self):
         e = self.entry(m=40.0, held=1.0, cs=60)
-        AT.decide(e, 40, 4)
+        lvl, note = AT.decide(e, 40, 4)
         self.assertNotIn(1, e["ok"])                                 # «тримає» — лише з достатнім геймплеєм
+        self.assertNotIn("converged", e)                             # рев'ю №1: few → не «Готово»
+        self.assertEqual(lvl, 1)
+        self.assertIn("замало", note)
+
+    def test_edge_rechecked_then_final_without_lowering(self):
+        e = self.entry(m=39.2, held=0.6, cs=300)
+        lvl, note = AT.decide(e, 40, 4)
+        self.assertNotIn("converged", e)                             # на межі — перевіряю ще раз
+        self.assertEqual(lvl, 1)
+        for _ in range(AT.EDGE_MAX - 1):
+            e["last"] = {"level": 1, "p10": 45.0, "capped": True, "target": 40, "src": "m1", "m": 39.2, "held": 0.6,
+                         "cs": 300}
+            lvl, note = AT.decide(e, 40, 4)
+        self.assertTrue(e.get("converged"))                          # явне рішення після EDGE_MAX
+        self.assertEqual(lvl, 1)
+        self.assertNotIn(1, e["failed"])                             # на межі графіку не знижуємо
+
+    def test_three_short_sessions_add_up(self):
+        e = self.entry(m=40.0, held=1.0, cs=40)
+        AT.decide(e, 40, 4)
+        for _ in range(2):
+            e["last"] = {"level": 1, "p10": 45.0, "capped": True, "target": 40, "src": "m1", "m": 39.9, "held": 1.0,
+                         "cs": 40}
+            AT.decide(e, 40, 4)
+        self.assertIn(1, e["ok"])                                    # 3 × 40 с = 120 с чистої гри
+
+    def test_target_change_keeps_held_apart(self):
+        """Заміри при цілі 60 (45 FPS, held 0) після зміни цілі на 40 — не «не тягне» для 40."""
+        e = self.entry(m=45.0, held=0.0, cs=300, target=60)
+        AT.decide(e, 60, 4)
+        self.assertIn(1, e["failed"])
+        e.pop("failed")
+        e.pop("converged", None)
+        lvl, note = AT.decide(e, 40, 4)
+        self.assertNotIn(1, e.get("failed", []))
+        self.assertNotIn("converged", e)
+        self.assertEqual(e["history"][-1]["tg"], 60)
+
+    def test_short_unlimited_probe_is_not_confirmation(self):
+        """«Авто»: коротка проба без ліміту (новий формат, 20 с) — не підтверджує сходинку за p10, як старий запис."""
+        e = self.entry(m=48.0, held=1.0, cs=20, src="probe")
+        AT.decide(e, 40, 4)
+        self.assertNotIn(1, e["ok"])
+        self.assertNotIn("converged", e)
+        e2 = self.entry(src="m1")                                    # новий формат, але виміряного немає
+        AT.decide(e2, 40, 4)
+        self.assertNotIn(1, e2["ok"])
+
+    def test_own_limit_below_target_is_limited(self):
+        """MAKO ×2, база 30, ціль 40, GPU 65 %: гра впирається у ВЛАСНИЙ ліміт — не «не тягне», графіку не знижуємо."""
+        e = self.entry(lim=True, lim_s=180, cap=30.0, cs=0, p10=42.0)
+        lvl, note = AT.decide(e, 40, 4)
+        self.assertEqual(lvl, 1)
+        self.assertNotIn(1, e["failed"])
+        self.assertNotIn("converged", e)
+        self.assertIn("ліміт FPS нижчий", note)
+
+    def test_last_level_measured_in_note(self):
+        e = {"level": 3, "history": [], "last": {"level": 3, "p10": 45.0, "capped": True, "target": 40, "src": "m1",
+                                                 "m": 36.8, "held": 0.3, "cs": 300}}
+        lvl, note = AT.decide(e, 40, 4)
+        self.assertEqual(lvl, 3)
+        self.assertIn("≈37 FPS", note)                               # виміряне, не прогноз 45
+        self.assertNotIn("45", note)
 
     def test_legacy_entries_as_before(self):
         e = self.entry()                                             # запис до 1.0.4: без виміряного
@@ -67,13 +134,34 @@ class MeasuredVerdict(unittest.TestCase):
 
     def test_plugin_measured_from_clean_windows(self):
         p = main.Plugin.__new__(main.Plugin)
-        p.tm_windows = [(40.0, 52.0, True, 40.0), (40.0, 51.0, True, 39.8), (33.0, 33.0, False, 33.0),
-                        (36.0, 47.0, True, 36.5)]
+        p.tm_windows = [(40.0, 52.0, True, 40.0, 40.0), (40.0, 51.0, True, 39.8, 40.0), (33.0, 33.0, False, 33.0, 40.0),
+                        (36.0, 47.0, True, 36.5, 40.0)]
         p.tm_good = list(p.tm_windows)
         m = p._tm_measured(40)
         self.assertEqual(m, {"m": 37.3, "m_med": 38.1, "held": 0.5, "cs": 40})
         p.tm_windows = []                                            # вікна скинуто (нова сходинка)
         self.assertIsNone(p._tm_measured(40))
+
+    def test_windows_at_own_lower_limit(self):
+        """Ліміт 30 при цілі 40, гра в нього впирається — вікна «обмежено», не виміряне «не тягне»."""
+        p = main.Plugin.__new__(main.Plugin)
+        p.tm_windows = [(30.0, 42.0, True, 30.0, 30.0)] * 3 + [(29.0, 29.0, False, 28.5, 30.0)]
+        p.tm_good = list(p.tm_windows)
+        m = p._tm_measured(40)
+        self.assertEqual((m["cs"], m["lim_s"], m["cap"], m["m"]), (10, 30, 30.0, 28.5))   # не дотягнула й до 30 — рахуємо
+        p.tm_windows = p.tm_good = [(30.0, 42.0, True, 30.0, 30.0)] * 4
+        self.assertTrue(p._tm_measured(40)["lim"])
+
+    def test_exit_saves_windows_after_last_record(self):
+        p = main.Plugin.__new__(main.Plugin)
+        p.tuning, p.tm_over = True, []
+        p.tm_pending, p.tm_saved_n = (39.0, 12), 10                  # 120 с гри, у tune.json — 100 с
+        self.assertTrue(p._tm_exit_due())
+        p.tm_saved_n = 12
+        self.assertFalse(p._tm_exit_due())
+        p.tm_saved_n, p.tm_over = 12, [50.0] * 12                    # замір «вище ліміту» — свої вікна
+        p.tm_pending = (39.0, 14)
+        self.assertFalse(p._tm_exit_due())
 
 
 class MeasuredDrift(T.Base):
@@ -88,6 +176,33 @@ class MeasuredDrift(T.Base):
         p.sess_win = [(35.0, 35.0, None)] * 60
         p._learn_session_end()
         self.assertEqual(self.tune()[KEY]["drift"]["lo"], 1)
+
+    def test_drift_not_lowered_by_own_limit(self):
+        """Сесія впритул у власний ліміт 30 (None у sess_meas) при цілі 40 — підбір не відкривається «нижче»."""
+        p = self.plugin()
+        e = {"applied_level": 3, "level": 3, "steps": 12, "converged": True, "engine": "unreal", "user_level": 0,
+             "history": [{"level": 3, "p10": 45.0}], "ok": [3], "target": 40, "drift": {"lo": 1, "pts": [30.0], "t": 1}}
+        self.put(e)
+        p.sess_est = [30.0] * 60
+        p.sess_meas = [None] * 60
+        p.sess_win = [(30.0, 30.0, None)] * 60
+        p._learn_session_end()
+        e = self.tune()[KEY]
+        self.assertTrue(e.get("converged"))
+        self.assertNotIn("drift_reopen", e)
+
+    def test_forecast_toast_uses_measured(self):
+        """Остання сходинка: прогноз 45, виміряно 36,8 — тост «недосяжна» з виміряним FPS."""
+        p = self.plugin()
+        self.put({"applied_level": 3, "level": 3, "steps": 4, "engine": "unreal", "target": 40,
+                  "history": [], "last": {"level": 3, "p10": 45.0, "capped": True, "target": 40, "src": "m1",
+                                          "m": 36.8, "held": 0.3, "cs": 300}})
+        p.appid, p.tm_saved_n = T.APP, 10
+        p._quiet_capped = lambda: False
+        p._tm_forecast(45.0)
+        bodies = " ".join(e.get("body", "") for e in p.events)
+        self.assertIn("≈37 FPS при цілі 40", bodies)
+        self.assertNotIn("≈45", bodies)
 
 
 # ------------------------------------------------------------------ №2 класи завмирань
@@ -170,8 +285,10 @@ class SessionTelemetry(unittest.TestCase):
         for i in range(10):
             a.add({"ac": i < 6, "prof": "p", "fps": 40.0 if i % 2 else 36.0, "temp": 70 + i, "soc": 20.0,
                    "throttle": "power" if i < 4 else None}, now=i * 5)
-        s = a.perf_summary(40, {"low1": 28.04, "stutters_min": 2.84})
-        self.assertEqual(s["clean_s"], 50)                           # і від мережі
+        # FPS — з тих самих чистих 10-с вікон, що й підбір (рев'ю №7); None — вікно впритул у власний ліміт
+        s = a.perf_summary(40, {"low1": 28.04, "stutters_min": 2.84, "secs": 600},
+                           [40.0, 36.0, 40.0, 36.0, None])
+        self.assertEqual((s["clean_s"], s["limited_s"], s["smooth_s"]), (50, 10, 600))
         self.assertEqual(s["fps_avg"], 38.0)
         self.assertEqual(s["fps_p10"], 36.0)
         self.assertEqual(s["held_pct"], 50)
@@ -193,11 +310,15 @@ class SessionTelemetry(unittest.TestCase):
         p._tdp_top = lambda: 4
         p.thr_evt = None
         a = ADV.SessAgg("7", 0)
-        a.add({"ac": True, "fps": 36.8, "temp": 80}, now=5)
+        a.add({"ac": True, "fps": 36.8, "temp": 80, "top": True}, now=5)
+        p.sess_meas = [36.8]
         x = p._session_extra("7", a)
         self.assertRegex(x["plugin_version"], r"^\d+\.\d+\.\d+")
-        self.assertEqual((x["res"], x["render"], x["power_top"], x["target"]), ("1440x900", "720x450", True, 40))
-        self.assertEqual((x["fps_avg"], x["fps_low1"], x["clean_s"]), (36.8, 26.4, 5))
+        self.assertEqual((x["res"], x["render"], x["target"], x["top_s"]), ("1440x900", "720x450", 40, 5))
+        self.assertEqual((x["fps_avg"], x["fps_low1"], x["clean_s"]), (36.8, 26.4, 10))
+        p.qres = {"display": "1440xabc"}                             # зіпсований рядок — без ValueError
+        p._render_frac = lambda a: 0.5
+        self.assertIsNone(p._session_extra("7", a)["res"])
         p2 = main.Plugin.__new__(main.Plugin)
         p2._reset_game_state()
         self.assertEqual(set(p2._freeze_stats()), {"freeze_count", "freeze_max_s", "freeze_recovered", "hang_severe"})
@@ -212,6 +333,14 @@ class Thermal(unittest.TestCase):
         p.thr_evt, p.game_started = None, 100.0
         p.gpu_clk_hist = [(140.0, 1963), (141.0, 1960)]
         return p
+
+    def test_unknown_temperature_flag(self):
+        p = self.plugin(None)
+        s = {"throttle": "hot", "thr_raw": 0x10}
+        with self.assertLogs(main.decky.logger.name, "INFO") as lg:
+            p._thermal_classify(s, 145.0)
+        self.assertEqual(s["throttle"], "hot_flag")
+        self.assertIn("температура APU невідома", " ".join(lg.output))
 
     def test_flag_without_hot_apu_is_not_overheat(self):
         p = self.plugin(70)
@@ -262,7 +391,9 @@ class LaunchMs(unittest.TestCase):
         self.assertIn('log "$(_lms_line)"', s)
         body = s[s.index("_now_ms() {"):s.index("_lms_line() {")]
         self.assertNotIn("python", body)
+        self.assertNotIn("date", body)                               # запас — секунди bash, без зовнішніх команд
         self.assertIn("EPOCHREALTIME", body)
+        self.assertIn("^[0-9]{1,18}$", body)                         # арифметика — лише над цифрами
 
     @unittest.skipUnless(T.BASH_OK, "bash")
     def test_line_format(self):
@@ -271,6 +402,9 @@ class LaunchMs(unittest.TestCase):
         script = defs + '\n_now_ms; LMS_T0=$_MS; LMS_MARK=$_MS; LMS=""; LMS_SUM=0\n' \
             '_lms_mark; sleep 0.05; _lms rules\nsleep 0.02\n_lms_mark; sleep 0.05; _lms tune\n_lms_line\n'
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=20).stdout.strip()
+        bad = subprocess.run(["bash", "-c", defs + '\nEPOCHREALTIME=abc; _now_ms; echo "ok $_MS"\n'],
+                             capture_output=True, text=True, timeout=20).stdout.strip()
+        self.assertRegex(bad, r"^ok \d+$")                            # нецифровий час — без арифметичної помилки
         m = re.fullmatch(r"launch_ms total=(\d+) rules=(\d+) tune=(\d+) other=(-?\d+)", out)
         self.assertIsNotNone(m, out)
         tot, r, t, o = (int(x) for x in m.groups())
@@ -284,19 +418,41 @@ class LaunchMs(unittest.TestCase):
 class LastGameCard(unittest.TestCase):
     def plugin(self):
         p = main.Plugin.__new__(main.Plugin)
-        p.mem_dropped_now, p.gtt_hit = False, False
+        p.mem_dropped_now, p.gtt_hit, p.mem_next, p.arb = False, False, False, None
         p._gtt = lambda: (7 * 2 ** 30, 8 * 2 ** 30)
         return p
 
     def test_not_held_on_max_power_and_next_run(self):
         p = self.plugin()
-        p.mem_dropped_now = True
+        p.mem_next = True                                            # зниження текстур справді записано
         rec = {"dur": 420, "fps_avg": 36.8, "target": 40, "fps_low1": 26.4, "held_pct": 62, "soc_w": 24.7,
-               "gtt_peak": 0.925, "res": "1440x900", "render": "720x450", "power_top": True}
+               "gtt_peak": 0.925, "res": "1440x900", "render": "720x450", "top_s": 400, "top_fps": 36.5,
+               "clean_s": 400}
         sm = p._last_game_sum(rec, {"sys": 35.49})
         self.assertEqual(sm["why"], ["Гра не тримає ціль 40 навіть на максимальному живленні",
                                      "Наступний запуск — текстури нижче (відеопам'ять)"])
         self.assertEqual((sm["fps"], sm["target"], sm["sys_w"], sm["gtt_total_gb"]), (36.8, 40, 35.49, 8.0))
+
+    def test_power_raised_just_before_exit(self):
+        """15 хв на тихому живленні з 33 FPS, остання хвилина на максимумі — не «навіть на максимальному»."""
+        p = self.plugin()
+        sm = p._last_game_sum({"fps_avg": 33.0, "target": 40, "top_s": 60, "top_fps": 40.0, "clean_s": 900})
+        self.assertEqual(sm["why"], ["Гра не тримала ціль 40 FPS"])
+
+    def test_next_run_only_planned(self):
+        """Журнал рішень сесії (дії, вже зроблені в цій сесії) — не «наступний запуск»; GTT без запису — теж ні."""
+        p = self.plugin()
+        p.gtt_hit = True
+        sm = p._last_game_sum({"fps_avg": 40.0, "target": 40, "held_pct": 96,
+                               "decision": "частота GPU 1500 МГц — після гри знову авто"})
+        self.assertEqual(sm["why"], ["Ціль 40 FPS трималась 96% часу"])
+        p.arb = {"kind": "gfx", "why": "x"}
+        self.assertIn("Наступний запуск — графіка нижче", p._last_game_sum({"fps_avg": 35.0, "target": 40})["why"])
+
+    def test_own_limit_explained(self):
+        sm = self.plugin()._last_game_sum({"fps_avg": None, "target": 40, "clean_s": 300, "limited_s": 280,
+                                           "lim_cap": 30.0})
+        self.assertEqual(sm["why"], ["Ліміт FPS (30) нижчий за ціль графіки 40 — гра впиралась у ліміт"])
 
     def test_held(self):
         sm = self.plugin()._last_game_sum({"fps_avg": 40.0, "target": 40, "held_pct": 96})

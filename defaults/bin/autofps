@@ -40,7 +40,9 @@ BUDGET_T0=$SECONDS
 #     у wrapper.log рядок «launch_ms total=… check=… rules=… cap=… tune=… res=… ue=… intro=… hlx=… other=…»
 _now_ms() {
   local t="${EPOCHREALTIME:-}"
-  if [ -n "$t" ]; then t="${t/[.,]/}"; _MS=$(( 10#$t / 1000 )); else _MS=$(( $(date +%s) * 1000 )); fi
+  t="${t/[.,]/}"
+  # лише цифри — інакше арифметика bash могла б обірвати обгортку; запас — секунди bash (без зовнішніх команд)
+  if [[ "$t" =~ ^[0-9]{1,18}$ ]]; then _MS=$(( 10#$t / 1000 )); else _MS=$(( SECONDS * 1000 )); fi
 }
 _now_ms; LMS_T0=$_MS; LMS_MARK=$_MS; LMS=""; LMS_SUM=0
 _lms_mark() { _now_ms; LMS_MARK=$_MS; }
